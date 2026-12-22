@@ -1,0 +1,8 @@
+.gsd/
+bazel-*
+_build/
+deps/
+.env
+.env.*
+*.pem
+*.key
