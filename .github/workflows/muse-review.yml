@@ -98,11 +98,12 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      # Held at the last reviewed pin (ultrathink #551): the proposed bump to
-      # d88edb35 is not merged until its muse-ci.ts diff has been reviewed.
-      # 81afbfd7 was checked and not taken: its `-c diff.external=` override
-      # makes every review's `git diff` fail.
-      REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
+      # The last reviewed pin (ultrathink #551, 5a16401) plus #544, which lets
+      # an admin's or maintainer's disposition marker count. It sits on the
+      # ultrathink branch pin/reviewer-5a16401-waivers. 81afbfd7 from
+      # ultrathink main was checked and not taken: its `-c diff.external=`
+      # override makes every review's `git diff` fail.
+      REVIEWER_REF: "c197f778745e74c09e8d1b6b810bb0ca454d851d"
       # Five-bot hierarchy driver (ultrathink #551, src/ship/review-hierarchy.ts):
       # Muse > Claude > DeepSeek > Qwen > OpenRouter on any failure. Claude and
       # DeepSeek call their APIs; at this pin a leg whose secret is absent is
@@ -435,7 +436,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           # MUSE_SECURITY_AI_HIERARCHY is deliberately not set: REVIEWER_REF
-          # (5a16401) does not honor it, so it would give no protection. Add it
+          # (c197f778) does not honor it, so it would give no protection. Add it
           # only together with a REVIEWER_REF bump to a commit that does.
           SUBSTRATE_URL: ${{ secrets.SUBSTRATE_URL }}
           SUBSTRATE_TOKEN: ${{ secrets.SUBSTRATE_TOKEN }}
