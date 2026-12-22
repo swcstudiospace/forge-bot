@@ -45,7 +45,8 @@
 # downloads are HTTPS-only with time and size limits, the omp binary is
 # verified here against a pinned sha256 instead of running a remote install
 # script, and inline Python runs isolated (-I) so the PR tree cannot shadow
-# the standard library.
+# the standard library. Tool installs run outside the PR tree, and only
+# authors with write access are reviewed.
 name: Muse Review
 
 on:
@@ -157,6 +158,17 @@ jobs:
             echo "PR #$pr comes from a fork: it is not reviewed beside this job's secrets" >&2
             exit 1
           fi
+          # Only authors who can already write here are reviewed beside the
+          # job's secrets. Fail, never skip: a skipped required check passes.
+          opened_by="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json author --jq .author.login)"
+          access="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$opened_by/permission" --jq .permission)"
+          case "$access" in
+            admin | write) ;;
+            *)
+              echo "PR #$pr author has no write access: not reviewed beside this job's secrets" >&2
+              exit 1
+              ;;
+          esac
           { echo "number=$pr"; echo "ref=$ref"; echo "sha=$sha"; echo "author=$author"; } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -274,6 +286,8 @@ jobs:
       # for org workflows that check out ./.org-ci. Nothing these steps write
       # lands in the workspace, so the exclude list above needs no additions.
       - name: Install Qwen CLI
+        # Outside the PR tree, so no file in it configures this tool.
+        working-directory: ${{ runner.temp }}
         env:
           QWEN_VERSION: "0.28.6"
         run: |
@@ -284,6 +298,8 @@ jobs:
       # Pinned binary install: the release asset is verified here against the
       # sha256 below. Bump OMP_VERSION and OMP_SHA256 together.
       - name: Install Omp CLI
+        # Outside the PR tree, so no file in it configures this tool.
+        working-directory: ${{ runner.temp }}
         env:
           OMP_VERSION: "19.4.11"
           OMP_SHA256: "677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7"
@@ -310,6 +326,8 @@ jobs:
       # secret the step is a no-op note and the driver still fails closed
       # (REQ-MR-04). MUSE_OAUTH_TOKEN remains the driver's own token gate.
       - name: Install Muse credentials
+        # Outside the PR tree, so no file in it configures this tool.
+        working-directory: ${{ runner.temp }}
         env:
           MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
         run: |
