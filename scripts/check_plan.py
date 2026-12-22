@@ -9,12 +9,16 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{20}|sk-[A-Za-z0-9]{20}|BEGIN [A-Z ]*PRIVATE KEY")
+SECRET = re.compile(
+    r"gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}"
+    r"|sk-(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20}|sk-[A-Za-z0-9]{20}"
+    r"|BEGIN [A-Z ]*PRIVATE KEY"
+)
 OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
 PRIVATE = re.compile(
     # Tailnet host names, any non-loopback IPv4 address, any personal e-mail address.
     r"[a-z0-9-]+\.ts\.net"
-    rf"|(?<![\w.])(?!127\.0\.0\.1(?!\d)|0\.0\.0\.0(?!\d))(?:{OCTET}\.){{3}}{OCTET}(?!\w|\.\d)"
+    rf"|(?<![\w.])(?!127\.(?:{OCTET}\.){{2}}{OCTET}(?!\d)|0\.0\.0\.0(?!\d))(?:{OCTET}\.){{3}}{OCTET}(?!\w|\.\d)"
     r"|[\w.+-]+@(?!users\.noreply\.github\.com\b|anthropic\.com\b)(?:[\w-]+\.)+[A-Za-z]{2,}\b"
 )
 LINK = re.compile(r"\]\((?!https?:|mailto:|#)([^)#]+)")

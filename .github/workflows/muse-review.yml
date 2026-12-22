@@ -24,7 +24,8 @@
 #     reads are NOT at top level - the driver's write grants sit at job level
 #     under this read-only top level (ultrathink policy W-R2/W-R4).
 # (2) Job timeout-minutes is 120 (never 360).
-# (3) The job carries the same-repo fork-PR guard in its `if:`.
+# (3) The job fails a fork PR in its first step and never skips it, because
+#     GitHub counts a skipped required check as passed.
 # (4) Steps open with an actions/checkout (fetch-depth 0), then a
 #     host-facts step running scripts/ci_host_facts.sh, then Resolve, then
 #     the pinned-SHA checkout. The host-facts step is guarded by
@@ -34,8 +35,10 @@
 #     credentials before the driver decides to run it:
 #     - the opening checkout takes the base revision and keeps no
 #       credentials, so host-facts is the reviewed script, never the PR's;
-#     - Resolve refuses a fork PR named through workflow_dispatch (the
-#       job-level guard reads only the pull_request payload);
+#     - Resolve refuses a fork PR named through workflow_dispatch (the first
+#       step reads only the pull_request payload) and takes the head branch,
+#       commit and author from the PR itself, never from dispatch inputs;
+#     - the reviewer is installed and run from a copy outside the PR tree;
 #     - the driver starts with an empty Bun config and no env file, because
 #       its working directory is the PR tree and Bun would otherwise load
 #       that tree's bunfig.toml (`preload` is code execution) and .env.
@@ -45,8 +48,8 @@
 # downloads are HTTPS-only with time and size limits, the omp binary is
 # verified here against a pinned sha256 instead of running a remote install
 # script, and inline Python runs isolated (-I) so the PR tree cannot shadow
-# the standard library. Tool installs run outside the PR tree, and only
-# authors with write access are reviewed.
+# the standard library. Tool and reviewer installs run outside the PR tree,
+# fork PRs fail, and only authors with write access are reviewed.
 name: Muse Review
 
 on:
@@ -59,15 +62,15 @@ on:
         required: true
         type: number
       head_ref:
-        description: "PR head branch (resolved from the PR when empty)"
+        description: "Ignored: the head branch is read from the PR"
         required: false
         type: string
       head_sha:
-        description: "PR head SHA (resolved from the PR when empty)"
+        description: "Ignored: the head SHA is read from the PR"
         required: false
         type: string
       head_author:
-        description: "PR author login (resolved from the PR when empty)"
+        description: "Ignored: the author is read from the PR"
         required: false
         type: string
 
@@ -84,7 +87,6 @@ concurrency:
 jobs:
   muse-review:
     name: Ultrathink Muse Review
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # The driver's write grants, job-scoped: push fix-loop commits, post the
@@ -98,12 +100,21 @@ jobs:
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
       # Held at the last reviewed pin (ultrathink #551): the proposed bump to
       # d88edb35 is not merged until its muse-ci.ts diff has been reviewed.
+      # 81afbfd7 was checked and not taken: its `-c diff.external=` override
+      # makes every review's `git diff` fail.
       REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
       # Five-bot hierarchy driver (ultrathink #551, src/ship/review-hierarchy.ts):
       # Muse > Claude > DeepSeek > Qwen > OpenRouter on any failure. Claude and
       # DeepSeek call their APIs; at this pin a leg whose secret is absent is
       # skipped ("<leg>: skipped (no <KEY>)", covered by review-hierarchy.test.ts).
     steps:
+      # Fail, never skip: a skipped required check counts as passed.
+      - name: Refuse fork pull requests
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "fork pull requests are not reviewed beside this job's secrets" >&2
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The base revision, not the default PR merge commit: the host-facts
@@ -113,7 +124,8 @@ jobs:
           persist-credentials: false
 
       - name: Host facts
-        if: hashFiles('scripts/ci_host_facts.sh') != ''
+        # Only on pull_request: the checkout above is then the base revision.
+        if: github.event_name == 'pull_request' && hashFiles('scripts/ci_host_facts.sh') != ''
         run: scripts/ci_host_facts.sh
 
       - name: Resolve pull request
@@ -122,45 +134,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_PR: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr_number }}
-          INPUT_REF: ${{ inputs.head_ref }}
-          INPUT_SHA: ${{ inputs.head_sha }}
-          INPUT_AUTHOR: ${{ inputs.head_author }}
           EVENT_REF: ${{ github.event.pull_request.head.ref }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
           pr="${EVENT_PR:-$INPUT_PR}"
-          ref="${EVENT_REF:-$INPUT_REF}"
-          sha="${EVENT_SHA:-$INPUT_SHA}"
-          author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
-          if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            # Name the repo explicitly (the runner always sets
-            # GITHUB_REPOSITORY) or the call dies with "not a git repository"
-            # on workflow_dispatch runs that rely on this fallback.
-            if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
-              echo "could not resolve PR #$pr with gh" >&2
-              exit 1
-            fi
-            read -r resolved_ref resolved_sha resolved_author <<< "$pr_tsv"
-            if [ -z "$ref" ]; then ref="$resolved_ref"; fi
-            if [ -z "$sha" ]; then sha="$resolved_sha"; fi
-            if [ -z "$author" ]; then author="$resolved_author"; fi
-          fi
-          if [ -z "$pr" ] || [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            echo "unresolved PR coordinates: number, ref, sha and author must all be non-empty" >&2
+          if [ -z "$pr" ]; then
+            echo "no pull request number" >&2
             exit 1
           fi
-          # A workflow_dispatch can name any PR number, a fork's included, and
-          # the job-level fork guard reads only the pull_request payload.
-          cross="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json isCrossRepository --jq .isCrossRepository)"
+          # The PR itself is the only source of its coordinates. The dispatch
+          # inputs head_ref, head_sha and head_author are still accepted and
+          # never read: they could name another commit, branch or login.
+          # The repo is named explicitly or the call dies with "not a git
+          # repository" on workflow_dispatch runs.
+          if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author,isCrossRepository --jq '[.headRefName, .headRefOid, .author.login, (.isCrossRepository | tostring)] | @tsv')"; then
+            echo "could not resolve PR #$pr with gh" >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r ref sha opened_by cross <<< "$pr_tsv"
+          # A workflow_dispatch can name any PR number, a fork's included.
           if [ "$cross" != "false" ]; then
             echo "PR #$pr comes from a fork: it is not reviewed beside this job's secrets" >&2
             exit 1
           fi
           # Only authors who can already write here are reviewed beside the
           # job's secrets. Fail, never skip: a skipped required check passes.
-          opened_by="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json author --jq .author.login)"
           access="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$opened_by/permission" --jq .permission)"
           case "$access" in
             admin | write) ;;
@@ -169,6 +169,14 @@ jobs:
               exit 1
               ;;
           esac
+          # A pull_request run reviews the commit that triggered it.
+          ref="${EVENT_REF:-$ref}"
+          sha="${EVENT_SHA:-$sha}"
+          author="${EVENT_AUTHOR:-$opened_by}"
+          if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
+            echo "unresolved PR coordinates: ref, sha and author must all be non-empty" >&2
+            exit 1
+          fi
           { echo "number=$pr"; echo "ref=$ref"; echo "sha=$sha"; echo "author=$author"; } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -273,9 +281,16 @@ jobs:
         run: |
           printf '.muse-reviewer/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\nmuse-url.txt\n' >> .git/info/exclude
 
+      # Installed and run from a copy outside the PR tree: inside it, Bun
+      # would find that tree's bunfig.toml, .env and package.json above the
+      # reviewer.
       - name: Install reviewer dependencies
-        working-directory: .muse-reviewer
-        run: bun install --frozen-lockfile
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cp -a "$GITHUB_WORKSPACE/.muse-reviewer" "$RUNNER_TEMP/muse-reviewer"
+          cd "$RUNNER_TEMP/muse-reviewer"
+          bun install --frozen-lockfile
 
       # Fallback review bots (five-bot hierarchy: Muse > Claude > DeepSeek >
       # Qwen > OpenRouter; docs/three-bot-review.md). Claude and DeepSeek are
@@ -382,14 +397,14 @@ jobs:
           PY
           echo "Qwen credentials installed from the QWEN_AUTH_JSON secret (no preflight; failures fall through to OpenRouter)."
 
-      # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
+      # The gate end to end (the reviewer copy's src/ship/muse-ci.ts, run with
       # cwd = this repository's root): review, fix loop to 5/5 with pushes to
       # the PR branch, verdict check run, then GitHub auto-merge. Exit 0 only
       # when the PR merged or auto-merge is armed on a passing gate.
       - name: Run Muse review + fix loop
-        # Defense in depth beside the job-level guard: the step that holds every
+        # Defense in depth beside the first step: the step that holds every
         # credential re-checks the same-repo condition itself, so a future edit
-        # to the job `if:` cannot silently expose it to fork PRs.
+        # to that step cannot silently expose it to fork PRs.
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
@@ -432,4 +447,4 @@ jobs:
           # bunfig.toml and .env files into this step (proven on Bun 1.4.0:
           # a `preload` entry runs before the driver, with every secret above).
           : > "$RUNNER_TEMP/bunfig.toml"
-          bun --config="$RUNNER_TEMP/bunfig.toml" --env-file=/dev/null ./.muse-reviewer/src/ship/muse-ci.ts
+          bun --config="$RUNNER_TEMP/bunfig.toml" --env-file=/dev/null "$RUNNER_TEMP/muse-reviewer/src/ship/muse-ci.ts"
