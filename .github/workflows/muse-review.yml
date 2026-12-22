@@ -41,6 +41,11 @@
 #       that tree's bunfig.toml (`preload` is code execution) and .env.
 #     (4)'s guard and (5) are the deliberate deviations from agent-swarm's
 #     literal caller shape.
+# Forge hardening over the organisation template (do not revert on sync):
+# downloads are HTTPS-only with time and size limits, the omp binary is
+# verified here against a pinned sha256 instead of running a remote install
+# script, and inline Python runs isolated (-I) so the PR tree cannot shadow
+# the standard library.
 name: Muse Review
 
 on:
@@ -196,9 +201,9 @@ jobs:
         run: |
           set -euo pipefail
           base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
-          curl -fsSL "$base" -o manifest.json
-          python3 - <<'PY'
-          import json, os, sys, urllib.request
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 --max-filesize 5000000 "$base" -o manifest.json
+          python3 -I - <<'PY'
+          import json, os, sys
           from pathlib import Path
           manifest = json.loads(Path("manifest.json").read_text())
           def candidates(node):
@@ -227,9 +232,10 @@ jobs:
               print(f"::error::muse manifest sha256 {pick[1]} does not match pinned MUSE_SHA256", file=sys.stderr)
               sys.exit(1)
           print("muse manifest sha256 matches pin; downloading artifact", file=sys.stderr)
-          Path("muse-download").write_bytes(urllib.request.urlopen(pick[0]).read())
+          Path("muse-url.txt").write_text(pick[0])
           Path("muse-sha.txt").write_text(pick[1])
           PY
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 1000000000 -o muse-download "$(cat muse-url.txt)"
           sha256sum -c <<< "$(cat muse-sha.txt)  muse-download"
           mkdir -p "$RUNNER_TEMP/bin"
           install -m0755 muse-download "$RUNNER_TEMP/bin/muse"
@@ -253,7 +259,7 @@ jobs:
       # as fixer changes, so both are excluded from this clone's git status.
       - name: Exclude reviewer artifacts from the target tree
         run: |
-          printf '.muse-reviewer/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\n' >> .git/info/exclude
+          printf '.muse-reviewer/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\nmuse-url.txt\n' >> .git/info/exclude
 
       - name: Install reviewer dependencies
         working-directory: .muse-reviewer
@@ -275,15 +281,21 @@ jobs:
           npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
           qwen --version
 
-      # Pinned binary install: the installer verifies the sha256 against
-      # the release signed manifest for v19.4.11 before installing.
+      # Pinned binary install: the release asset is verified here against the
+      # sha256 below. Bump OMP_VERSION and OMP_SHA256 together.
       - name: Install Omp CLI
+        env:
+          OMP_VERSION: "19.4.11"
+          OMP_SHA256: "677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7"
         run: |
           set -euo pipefail
-          curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v19.4.11
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-          omp --version
+          asset="https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/omp-linux-x64"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 500000000 -o "$RUNNER_TEMP/omp-download" "$asset"
+          echo "${OMP_SHA256}  $RUNNER_TEMP/omp-download" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/omp-download" "$RUNNER_TEMP/bin/omp"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          [ "$("$RUNNER_TEMP/bin/omp" --version)" = "omp/${OMP_VERSION}" ]
 
       # Subscription auth for the headless CLI is its credentials FILE: the
       # muse CLI reads ~/.config/muse/auth.json and does not read
@@ -330,7 +342,7 @@ jobs:
             echo "No QWEN_AUTH_JSON secret: the Qwen fallback bot is unavailable; Muse-only runs are unaffected."
             exit 0
           fi
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import json, os, sys
           from pathlib import Path
           try:

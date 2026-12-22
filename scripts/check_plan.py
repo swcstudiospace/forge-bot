@@ -10,10 +10,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{20}|sk-[A-Za-z0-9]{20}|BEGIN [A-Z ]*PRIVATE KEY")
+OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
 PRIVATE = re.compile(
+    # Tailnet host names, any non-loopback IPv4 address, any personal e-mail address.
     r"[a-z0-9-]+\.ts\.net"
-    r"|\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b"
-    r"|[\w.+-]+@(?!users\.noreply\.|anthropic\.com)[\w-]+\.(?:com|io|net|org)\b"
+    rf"|(?<![\w.])(?!127\.0\.0\.1(?!\d)|0\.0\.0\.0(?!\d))(?:{OCTET}\.){{3}}{OCTET}(?!\w|\.\d)"
+    r"|[\w.+-]+@(?!users\.noreply\.github\.com\b|anthropic\.com\b)(?:[\w-]+\.)+[A-Za-z]{2,}\b"
 )
 LINK = re.compile(r"\]\((?!https?:|mailto:|#)([^)#]+)")
 
@@ -67,18 +69,21 @@ def files() -> list[Path]:
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT, check=True, capture_output=True,
     ).stdout.decode().split("\0")
-    return [ROOT / name for name in listed if name and (ROOT / name).is_file()]
+    return [ROOT / name for name in listed if name]
 
 
 def links_and_secrets() -> list[str]:
     errors: list[str] = []
     for path in files():
-        text = path.read_text(encoding="utf-8", errors="replace")
         name = path.relative_to(ROOT)
-        if path != Path(__file__).resolve():
-            if SECRET.search(text):
-                errors.append(f"{name}: looks like it holds a secret")
-            errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
+        if not path.is_file():
+            # Fail closed: a listed file that cannot be read has not been scanned.
+            errors.append(f"{str(name)!r}: listed by git but not a readable file")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if SECRET.search(text):
+            errors.append(f"{name}: looks like it holds a secret")
+        errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
         if path.suffix == ".md":
             errors += [
                 f"{name}: broken link {target}"
