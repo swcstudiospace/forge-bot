@@ -6,3 +6,5 @@ deps/
 .env.*
 *.pem
 *.key
+# Source reviews describe running systems; they stay local.
+.planning/research/
