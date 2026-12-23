@@ -18,7 +18,7 @@
 
 ### Core
 
-- [ ] **CORE-01**: The core and host exchange versioned, length-framed frames, and the JSON parser returns a value or an error for every input
+- [x] **CORE-01**: The core and host exchange versioned, length-framed frames, and the JSON parser returns a value or an error for every input
 - [ ] **CORE-02**: A turn follows the specified order and ends with exactly one reason from the closed set
 - [ ] **CORE-03**: Every tool call gets exactly one result row in call order, including skipped, denied, cancelled and truncated calls
 - [ ] **CORE-04**: The same snapshot and event sequence always produces the same effects
@@ -106,7 +106,7 @@
 | FND-01, FND-02, FND-03 | 1 | Pending |
 | SPK-01 | 2 | Pending |
 | SPK-02 | 3 | Pending |
-| CORE-01 | 4 | In review |
+| CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Pending |
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Pending |
 | EXEC-01, EXEC-02 | 7 | Pending |

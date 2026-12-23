@@ -48,14 +48,17 @@ jobs:
 
   bazel:
     name: Bazel test
-    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # Only the runner pool has the Rattle compiler, so this job runs there whatever CI_RUNNER says.
+    # It runs the pull request's own code: each job gets a new VM that is deleted afterwards, the job
+    # token can only read, and an outside contributor's run waits for a maintainer's approval.
+    runs-on: [self-hosted, ci-pool]
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Forge's tests.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A self-hosted runner has no Bazel of its own, so both kinds get the same pinned Bazelisk.
+      # The job installs its own pinned Bazelisk and uses no other.
       - name: Install Bazelisk
         env:
           BAZELISK_VERSION: "1.31.0"
@@ -69,8 +72,16 @@ jobs:
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
-      # Loads and analyses every target, core/ included, which needs no compiler.
-      - run: bazel build --nobuild //...
-      # Not //core: Rattle publishes no compiler, and building it takes hours on far more memory
-      # than this runner has. Core crates are tested on a host with toolchain/test.sh.
-      - run: bazel test -- //... -//core/...
+      # Rattle publishes no compiler, so the pool's image holds one for each pinned commit. The commit
+      # is the one that the checked source is at. Without the compiler the job fails, so it never
+      # passes with core/ left out.
+      - name: Use the Rattle compiler
+        run: |
+          set -euo pipefail
+          compiler="/opt/rattle/$(git -C .rattle rev-parse --verify HEAD)/rattle"
+          if [[ ! -x "$compiler" ]]; then
+            echo "::error::No Rattle compiler at $compiler in this runner's image"
+            exit 1
+          fi
+          toolchain/use-rattle.sh "$compiler"
+      - run: toolchain/test.sh

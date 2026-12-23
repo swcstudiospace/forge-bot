@@ -14,7 +14,7 @@ toolchain/use-rattle.sh /path/to/rattle       # a compiler built from that commi
 toolchain/test.sh                             # every test on this host
 ```
 
-Rattle publishes no compiler binary. Build one from the pinned commit as its README says, which takes hours. CI therefore tests everything except `core/`.
+Rattle publishes no compiler binary. Build one from the pinned commit as its README says, which takes hours. CI's Bazel job runs on a self-hosted runner pool whose image holds that compiler at `/opt/rattle/<commit>/rattle`, so it builds, proves and tests `core/` too, and fails if the compiler is missing.
 
 Erlang/OTP and Elixir are downloaded at pinned versions. `MODULE.bazel.lock` is enforced: after editing `MODULE.bazel`, run `bazel mod deps --lockfile_mode=update`.
 
