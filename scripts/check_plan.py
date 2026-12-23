@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Origin: forge
 """Fail when the plan is inconsistent: requirement traceability, links, secrets."""
 
 from __future__ import annotations
@@ -87,7 +88,9 @@ def links_and_secrets() -> list[str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         if SECRET.search(text):
             errors.append(f"{name}: looks like it holds a secret")
-        errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
+        # Bazel writes the lockfile, and its module versions can look like IP addresses.
+        if str(name) != "MODULE.bazel.lock":
+            errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
         if path.suffix == ".md":
             errors += [
                 f"{name}: broken link {target}"

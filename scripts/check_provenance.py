@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# Origin: forge
+"""Fail when a source file has no recorded origin, or is ported from a source not cleared for it.
+
+Every code file says where it came from in a comment among its first five lines:
+
+    Origin: forge                  written here
+    Origin: <source>:<path>        ported from <path> of a source in sources.toml
+
+The gate fails closed: a code file without that line, or one it cannot read, is an error.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path, PurePosixPath
+
+ROOT = Path(__file__).resolve().parent.parent
+CODE = frozenset(
+    ".antt .bazel .bzl .c .cc .cpp .erl .ex .exs .go .h .hrl .js .jsx .lua .nix .proto .py .rs .rt .sh .sql .tf .ts .tsx".split()
+)
+HEAD_LINES = 5
+ORIGIN = re.compile(r"^\s*(?:#|//!?|--|%%?)\s*Origin:\s*(\S+)\s*$")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def load_sources(text: str) -> tuple[dict[str, dict], list[str]]:
+    """The manifest, and what is wrong with it."""
+    sources = tomllib.loads(text)
+    errors: list[str] = []
+    for name, source in sources.items():
+        if not isinstance(source, dict):
+            errors.append(f"sources.toml: {name}: not a table")
+            continue
+        if not str(source.get("url", "")).startswith("https://"):
+            errors.append(f"sources.toml: {name}: url is not https")
+        if not COMMIT.fullmatch(str(source.get("commit", ""))):
+            errors.append(f"sources.toml: {name}: commit is not a full 40-digit hash")
+        if source.get("use") not in ("code", "ideas"):
+            errors.append(f"sources.toml: {name}: use is neither 'code' nor 'ideas'")
+        if not source.get("licence"):
+            errors.append(f"sources.toml: {name}: no licence")
+        elif source["licence"] == "NONE" and source.get("use") != "ideas":
+            errors.append(f"sources.toml: {name}: no licence, so its use must be 'ideas'")
+    return sources, errors
+
+
+def origin_of(text: str) -> str | None:
+    for line in text.split("\n", HEAD_LINES)[:HEAD_LINES]:
+        if found := ORIGIN.match(line):
+            return found[1]
+    return None
+
+
+def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | None:
+    """Why this origin is not allowed, or None."""
+    if origin == "forge":
+        return None
+    name, _, path = origin.partition(":")
+    source = sources.get(name)
+    if not isinstance(source, dict):
+        return f"unknown source {name!r}"
+    if source.get("use") != "code":
+        return f"{name} is cleared for ideas only, not for ported files"
+    parts = PurePosixPath(path).parts
+    if not parts or parts[0] == "/" or ".." in parts:
+        return f"{name}: give the path of the ported file inside the source"
+    for excluded in source.get("excluded", []):
+        if PurePosixPath(path).is_relative_to(excluded):
+            return f"{name}: {excluded} is excluded from porting"
+    if str(source.get("url")) not in notice:
+        return f"{name} is not named in NOTICE"
+    return None
+
+
+def check(root: Path, names: list[str]) -> list[str]:
+    sources, errors = load_sources((root / "sources.toml").read_text(encoding="utf-8"))
+    notice_path = root / "NOTICE"
+    notice = notice_path.read_text(encoding="utf-8") if notice_path.is_file() else ""
+    for name in names:
+        path = root / name
+        if path.suffix not in CODE:
+            continue
+        if not path.is_file():
+            errors.append(f"{name!r}: listed by git but not a readable file")
+            continue
+        origin = origin_of(path.read_text(encoding="utf-8", errors="replace"))
+        if origin is None:
+            errors.append(f"{name}: no 'Origin:' comment in its first {HEAD_LINES} lines")
+        elif reason := check_origin(origin, sources, notice):
+            errors.append(f"{name}: {reason}")
+    return errors
+
+
+def listed(root: Path) -> list[str]:
+    """Only what git would publish: tracked files and new ones it does not ignore."""
+    output = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root, check=True, capture_output=True,
+    ).stdout.decode()
+    return [name for name in output.split("\0") if name]
+
+
+def main() -> int:
+    errors = check(ROOT, listed(ROOT))
+    for error in errors:
+        print(error)
+    print("provenance check:", "FAIL" if errors else "ok")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

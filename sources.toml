@@ -1,0 +1,41 @@
+# Every upstream source that Forge may take from, at the commit it takes it from (FND-03).
+# `use = "code"`: files may be ported, with their origin recorded in the file and in NOTICE.
+# `use = "ideas"`: behaviour may be re-implemented in our own words; no file is ported.
+
+[omega-prime]
+url = "https://github.com/swcstudiospace/Omega-Prime"
+commit = "861e2bf76bde1d79dab3f34977014d1ea54d162b"
+licence = "AGPL-3.0"
+use = "code"
+
+[oh-my-pi]
+url = "https://github.com/can1357/oh-my-pi"
+commit = "be147d68974acc08927a1f8597ede6ca68c3dc1d"
+licence = "MIT"
+use = "code"
+# Nothing under this is ported until its licence history has been checked (SPEC section 2).
+excluded = ["crates/shell/src/bash"]
+
+[prime-agent]
+url = "https://github.com/PrimeIntellect-ai/prime-agent"
+commit = "b386e18e8d4f3e261cdee2a0d4790a2eceaee0cd"
+licence = "MIT"
+use = "code"
+
+[hermes-agent]
+url = "https://github.com/NousResearch/hermes-agent"
+commit = "6875b4abf467bcc9d9cda51573fb33b1f6d741da"
+licence = "MIT"
+use = "code"
+
+[evot]
+url = "https://github.com/evotai/evot"
+commit = "cebe8a5e530ac4206ed0304efbc8746d14f2061a"
+licence = "NONE"
+use = "ideas"
+
+[rattle]
+url = "https://github.com/anthropics/rattle"
+commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+licence = "Apache-2.0"
+use = "code"

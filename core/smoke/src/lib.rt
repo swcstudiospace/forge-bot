@@ -1,0 +1,27 @@
+// Origin: forge
+
+//! A crate that exists to prove the toolchain: unproved, and used by nothing.
+
+/// The largest frame that the core protocol allows, in bytes (SPEC section 4).
+pub const MAX_FRAME: u32 = 1_048_576;
+
+/// The body length in a frame's 4-byte big-endian prefix, if the protocol allows it.
+pub fn frame_length(prefix: [u8; 4]) -> Option<u32> {
+    let length = u32::from_be_bytes(prefix);
+    if length <= MAX_FRAME {
+        Some(length)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn reads_a_big_endian_prefix() {
+    assert!(matches!(frame_length([0, 0, 1, 0]), Some(256)));
+}
+
+#[test]
+fn allows_the_largest_frame_and_no_more() {
+    assert!(matches!(frame_length([0, 16, 0, 0]), Some(MAX_FRAME)));
+    assert!(matches!(frame_length([0, 16, 0, 1]), None));
+}
