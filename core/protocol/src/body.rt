@@ -273,15 +273,45 @@ impl<'a> Reader<'a> {
     }
 
     fn unfinished(self, at: usize) -> Option<Unfinished> {
-        let members = self.object(at, &[b"id", b"name", b"started"])?;
+        let members = self.object(at, &[b"id", b"name", b"started", b"ok"])?;
         let id = self.name(find(&members, b"id")?)?;
         let name = self.name(find(&members, b"name")?)?;
         let started = self.flag(find(&members, b"started")?)?;
-        Some(Unfinished { id, name, started })
+        // Only a call that started can have an outcome.
+        let ok = match find(&members, b"ok") {
+            Some(value) if started => Some(self.flag(value)?),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(Unfinished { id, name, started, ok })
+    }
+
+    fn queued(self, at: usize) -> Option<Input> {
+        let members = self.object(at, &[b"id", b"lane", b"source"])?;
+        self.entry(&members)
+    }
+
+    /// The fields that place an input in the queue.
+    fn entry(self, members: &[Member<'a>]) -> Option<Input> {
+        let id = self.name(find(members, b"id")?)?;
+        let lane = match self.text(find(members, b"lane")?)? {
+            b"steering" => Lane::Steering,
+            b"aside" => Lane::Aside,
+            b"follow_up" => Lane::FollowUp,
+            b"continuation" => Lane::Continuation,
+            _ => return None,
+        };
+        let source = match self.text(find(members, b"source")?)? {
+            b"operator" => Source::Operator,
+            b"runtime" => Source::Runtime,
+            _ => return None,
+        };
+        Some(Input { id, lane, source })
     }
 
     fn open(self, at: usize) -> Option<Event> {
-        let known: &[&[u8]] = &[b"tools", b"hooks", b"max_model_calls", b"unfinished"];
+        let known: &[&[u8]] =
+            &[b"tools", b"hooks", b"max_model_calls", b"unfinished", b"queued", b"resume"];
         let members = self.object(at, known)?;
         let limit = self.number(find(&members, b"max_model_calls")?)?;
         // There is always a limit.
@@ -324,32 +354,36 @@ impl<'a> Reader<'a> {
                 unfinished.push(call);
             }
         }
+        let mut queued: Vec<Input> = Vec::new();
+        if let Some(value) = find(&members, b"queued") {
+            for item in self.items(value, MAX_LIST)? {
+                let input = self.queued(item)?;
+                for existing in &queued {
+                    if existing.id == input.id {
+                        return None;
+                    }
+                }
+                queued.push(input);
+            }
+        }
+        let resume = match find(&members, b"resume") {
+            Some(value) => self.flag(value)?,
+            None => false,
+        };
         let max_model_calls = match u32::try_from(limit) {
             Ok(limit) => limit,
             Err(_) => return None,
         };
         let config = Config { tools, before_model, before_tool, before_stop, max_model_calls };
-        Some(Event::Open { config, unfinished })
+        Some(Event::Open { config, unfinished, queued, resume })
     }
 
     fn input(self, at: usize) -> Option<Event> {
         let members = self.object(at, &[b"id", b"lane", b"source", b"content"])?;
-        let id = self.name(find(&members, b"id")?)?;
-        let lane = match self.text(find(&members, b"lane")?)? {
-            b"steering" => Lane::Steering,
-            b"aside" => Lane::Aside,
-            b"follow_up" => Lane::FollowUp,
-            b"continuation" => Lane::Continuation,
-            _ => return None,
-        };
-        let source = match self.text(find(&members, b"source")?)? {
-            b"operator" => Source::Operator,
-            b"runtime" => Source::Runtime,
-            _ => return None,
-        };
+        let input = self.entry(&members)?;
         // The content is the host's to keep. The turn needs only that there is some.
         find(&members, b"content")?;
-        Some(Event::Input(Input { id, lane, source }))
+        Some(Event::Input(input))
     }
 
     fn model_done(self, at: usize) -> Option<Event> {

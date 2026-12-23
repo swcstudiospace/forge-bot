@@ -1,0 +1,18 @@
+# SPEC 8: a turn that a dead process left is taken up again. The queue comes whole,
+# the outcome the host recorded is kept, and each input waits for its own lane.
+{"in":{"type":"open","body":{"tools":[{"name":"write","class":"write","decision":"allow"}],"max_model_calls":8,"unfinished":[{"id":"c1","name":"write","started":true,"ok":true},{"id":"c2","name":"write","started":true,"ok":false},{"id":"c3","name":"write","started":true}],"queued":[{"id":"f1","lane":"follow_up","source":"operator"},{"id":"s1","lane":"steering","source":"operator"}],"resume":true}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"result","id":"c1","name":"write","status":"ok"},{"row":"result","id":"c2","name":"write","status":"failed"},{"row":"result","id":"c3","name":"write","status":"unknown"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"input","id":"s1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"input","id":"f1","lane":"follow_up","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":4}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

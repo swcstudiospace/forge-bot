@@ -3,10 +3,10 @@ gsd_state_version: '1.0'
 status: executing
 progress:
   total_phases: 25
-  completed_phases: 3
-  total_plans: 3
-  completed_plans: 3
-  percent: 12
+  completed_phases: 4
+  total_plans: 4
+  completed_plans: 4
+  percent: 16
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-22)
 
 **Core value:** A session given to Forge is carried through to the end, on its own machine, surviving any crash without losing or repeating work.
-**Current focus:** Phase 6
+**Current focus:** Phase 7
 
 ## Current Position
 
-Phase: 6 of 25 (OTP host and journal)
+Phase: 7 of 25 (Guest executor and end to end)
 Plan: none yet
 Status: Ready to plan
-Last activity: 2026-12-24 — phase 5: the turn loop and its twelve invariant transcripts
+Last activity: 2026-12-24 — phase 6: sessions, their journal and recovery after a kill
 
-Progress: [█░░░░░░░░░] 12%
+Progress: [██░░░░░░░░] 16%
 
 ## Accumulated Context
 
@@ -42,6 +42,6 @@ See PROJECT.md Key Decisions.
 
 ## Session Continuity
 
-Last session: 2026-12-23
-Stopped at: phase 4 complete; phase 5 not planned
+Last session: 2026-12-24
+Stopped at: phase 6 complete; phase 7 not planned
 Resume file: None

@@ -20,7 +20,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [ ] **Phase 3: Asterinas guest boot** - Prove the guest on this server
 - [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
 - [x] **Phase 5: Turn state machine** - The merged loop and its invariants
-- [ ] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
+- [x] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
 - [ ] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [ ] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [ ] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
@@ -107,7 +107,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. Killing the core or host at each journal boundary loses no input and repeats no tool
   2. A crash loop is given up and stays down after a restart
   3. Queued steering and follow-ups are delivered after a restart
-**Plans**: TBD
+**Plans**: 1 plan (06-01)
 
 #### Phase 7: Guest executor and end to end
 **Goal**: The executor protocol on a Linux stand-in, and one session from prompt to result
@@ -316,7 +316,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 | 3. Asterinas guest boot | v1.0 | 0/TBD | Not started | - |
 | 4. Core protocol | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 5. Turn state machine | v1.0 | 1/1 | Complete | 2026-12-24 |
-| 6. OTP host and journal | v1.0 | 0/TBD | Not started | - |
+| 6. OTP host and journal | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 7. Guest executor and end to end | v1.0 | 0/TBD | Not started | - |
 | 8. Coding tools | v2.0 | 0/TBD | Not started | - |
 | 9. Policy and approvals | v2.0 | 0/TBD | Not started | - |

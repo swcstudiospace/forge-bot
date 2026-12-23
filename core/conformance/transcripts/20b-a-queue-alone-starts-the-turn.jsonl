@@ -1,0 +1,12 @@
+# SPEC 5.3: with nothing left to answer, the queue that comes with `open` starts the
+# turn, steering first. A refused `open` changes nothing.
+{"in":{"type":"open","body":{"tools":[],"max_model_calls":8,"queued":[{"id":"s1","lane":"steering","source":"operator"},{"id":"s1","lane":"aside","source":"operator"}]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"open","body":{"tools":[],"max_model_calls":8,"unfinished":[{"id":"c1","name":"write","started":false,"ok":true}]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"open","body":{"tools":[],"max_model_calls":8,"queued":[{"id":"g1","lane":"continuation","source":"runtime"},{"id":"s1","lane":"steering","source":"operator"}]}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"s1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"cancel","body":{}}}
+{"out":{"type":"turn.end","body":{"reason":"interrupted","completed":false,"unadmitted":["g1"]}}}

@@ -25,10 +25,10 @@
 
 ### Host
 
-- [ ] **HOST-01**: The assistant call row is durable before its first tool starts
-- [ ] **HOST-02**: Killing the core or host at any journal boundary loses no accepted input and repeats no side effect
-- [ ] **HOST-03**: A crash-looping session is given up durably and is not revived on boot
-- [ ] **HOST-04**: Steering, aside, follow-up and continuation inputs are delivered at their boundaries and survive restart
+- [x] **HOST-01**: The assistant call row is durable before its first tool starts
+- [x] **HOST-02**: Killing the core or host at any journal boundary loses no accepted input and repeats no side effect
+- [x] **HOST-03**: A crash-looping session is given up durably and is not revived on boot
+- [x] **HOST-04**: Steering, aside, follow-up and continuation inputs are delivered at their boundaries and survive restart
 
 ### Guest
 
@@ -108,7 +108,7 @@
 | SPK-02 | 3 | Pending |
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |
-| HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Pending |
+| HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Done |
 | EXEC-01, EXEC-02 | 7 | Pending |
 | TOOL-01, TOOL-02, TOOL-03 | 8 | Pending |
 | TOOL-04, TOOL-05 | 9 | Pending |
