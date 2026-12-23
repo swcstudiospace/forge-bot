@@ -1,0 +1,8 @@
+Forge
+
+This repository holds code taken from the following sources, at the commits in sources.toml.
+
+Rattle, https://github.com/anthropics/rattle
+  Copyright 2026 Anthropic PBC. Licensed under the Apache License, Version 2.0.
+  https://www.apache.org/licenses/LICENSE-2.0
+  MODULE.bazel repeats the Rust toolchain settings of rattle/MODULE.bazel.

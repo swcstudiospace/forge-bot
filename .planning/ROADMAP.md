@@ -55,7 +55,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. `bazel test //...` passes on a clean checkout with the lockfile enforced
   2. A Rattle test binary and an Elixir test run through Bazel on the server
   3. A pull request with a failing check or a score under 5/5 does not merge
-**Plans**: TBD
+**Plans**: 1 plan (01-01)
 
 #### Phase 2: Session Provider round trip
 **Goal**: A recorded, repeatable way for a program to get one Muse reply through the Session Provider or the Space

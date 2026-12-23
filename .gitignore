@@ -8,3 +8,9 @@ deps/
 *.key
 # Source reviews describe running systems; they stay local.
 .planning/research/
+# Bazel: the fetched Rattle source and per-host settings.
+/.rattle
+/user.bazelrc
+/local/
+__pycache__/
+/.rattle-partial.*

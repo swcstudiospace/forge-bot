@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Origin: forge
 """Fail when the plan is inconsistent: requirement traceability, links, secrets."""
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ PRIVATE = re.compile(
     rf"|(?<![\w.])(?!127\.(?:{OCTET}\.){{2}}{OCTET}(?!\d)|0\.0\.0\.0(?!\d))(?:{OCTET}\.){{3}}{OCTET}(?!\w|\.\d)"
     r"|[\w.+-]+@(?!users\.noreply\.github\.com\b|anthropic\.com\b)(?:[\w-]+\.)+[A-Za-z]{2,}\b"
 )
+REGISTRY_MODULE = re.compile(r"/modules/[A-Za-z0-9_.+-]+/[0-9][A-Za-z0-9_.+-]*/")
 LINK = re.compile(r"\]\((?!https?:|mailto:|#)([^)#]+)")
 
 
@@ -87,6 +89,9 @@ def links_and_secrets() -> list[str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         if SECRET.search(text):
             errors.append(f"{name}: looks like it holds a secret")
+        if str(name) == "MODULE.bazel.lock":
+            # Registry paths hold module versions, which can look like IP addresses.
+            text = REGISTRY_MODULE.sub("/modules/", text)
         errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
         if path.suffix == ".md":
             errors += [

@@ -1,0 +1,20 @@
+# Origin: forge
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+elixir_test(
+    name = "conformance_test",
+    size = "small",
+    srcs = ["lib/forge/conformance.ex"],
+    data = glob(["transcripts/*.jsonl"]),
+    tests = ["test/conformance_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = glob([
+        "lib/**/*.ex",
+        "test/**/*.exs",
+    ]),
+    tests = ["//toolchain:format_check.exs"],
+)

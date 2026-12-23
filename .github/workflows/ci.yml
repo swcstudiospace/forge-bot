@@ -14,11 +14,63 @@ concurrency:
 
 jobs:
   plan:
+    # Branch protection requires this check by name, so it also fails when the Bazel job did not
+    # succeed. `always()`, because a skipped required check counts as passed.
     name: Plan check
-    runs-on: ubuntu-24.04
+    needs: bazel
+    if: always()
+    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
+    steps:
+      - name: Require the Bazel tests
+        env:
+          BAZEL_RESULT: ${{ needs.bazel.result }}
+        run: test "$BAZEL_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The parent too: it is the base, whose sources.toml says what may be ported.
+          fetch-depth: 2
+      - run: python3 -I scripts/check_plan.py
+      - name: Provenance check
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_check_provenance.py
+          git rev-parse --verify --quiet 'HEAD^1' >/dev/null
+          cleared=()
+          # Only the change that adds the gate has no manifest in its base. After that a missing one fails.
+          if git cat-file -e 'HEAD^1:scripts/check_provenance.py' 2>/dev/null; then
+            git show 'HEAD^1:sources.toml' > "$RUNNER_TEMP/cleared.toml"
+            cleared=(--cleared "$RUNNER_TEMP/cleared.toml")
+          fi
+          python3 -I scripts/check_provenance.py "${cleared[@]}"
+
+  bazel:
+    name: Bazel test
+    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -I scripts/check_plan.py
+      # A self-hosted runner has no Bazel of its own, so both kinds get the same pinned Bazelisk.
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: "1.31.0"
+          BAZELISK_SHA256: "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 --max-filesize 50000000 -o "$RUNNER_TEMP/bazelisk" "$asset"
+          echo "${BAZELISK_SHA256}  $RUNNER_TEMP/bazelisk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: toolchain/fetch-rattle.sh
+      # Loads and analyses every target, core/ included, which needs no compiler.
+      - run: bazel build --nobuild //...
+      # Not //core: Rattle publishes no compiler, and building it takes hours on far more memory
+      # than this runner has. Core crates are tested on a host with toolchain/test.sh.
+      - run: bazel test -- //... -//core/...
