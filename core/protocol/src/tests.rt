@@ -1,0 +1,56 @@
+// Origin: forge
+
+use crate::json;
+use crate::session::{Answer, Session};
+
+fn accepts(input: &[u8]) -> bool {
+    json::parse(input).is_ok()
+}
+
+#[test]
+fn reads_every_kind_of_value()
+    panics_only_if { ⊤ }
+{
+    assert!(accepts(b"null"));
+    assert!(accepts(b" true "));
+    assert!(accepts(b"false"));
+    assert!(accepts(b"-0.5e+10"));
+    assert!(accepts(b"0"));
+    assert!(accepts(b"\"a\\n\\u00e9\\ud83d\\ude00\""));
+    assert!(accepts(b"\"\xc3\xa9\xf0\x9f\x98\x80\""));
+    assert!(accepts(b"[1,[2,{}],{\"a\":[]}]"));
+}
+
+#[test]
+fn refuses_what_is_not_json()
+    panics_only_if { ⊤ }
+{
+    assert!(!accepts(b""));
+    assert!(!accepts(b"01"));
+    assert!(!accepts(b"1."));
+    assert!(!accepts(b"+1"));
+    assert!(!accepts(b"nul"));
+    assert!(!accepts(b"[1,]"));
+    assert!(!accepts(b"{\"a\":1,}"));
+    assert!(!accepts(b"{1:2}"));
+    assert!(!accepts(b"[}"));
+    assert!(!accepts(b"1 2"));
+    assert!(!accepts(b"\"a"));
+    assert!(!accepts(b"\"\x01\""));
+    assert!(!accepts(b"\"\\x\""));
+    assert!(!accepts(b"\"\\ud800\""));
+    assert!(!accepts(b"\"\\udc00\""));
+    assert!(!accepts(b"\"\xc0\xaf\""));
+    assert!(!accepts(b"\"\xed\xa0\x80\""));
+}
+
+#[test]
+fn answers_an_echo_and_refuses_another_version()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    let echo = session.handle(b"{\"v\":1,\"seq\":0,\"type\":\"echo\",\"run_id\":\"r\",\"body\":{}}");
+    assert!(matches!(echo, Answer::Echo));
+    let later = session.handle(b"{\"v\":2,\"seq\":0,\"type\":\"echo\",\"run_id\":\"r\",\"body\":{}}");
+    assert!(matches!(later, Answer::Fatal(_)));
+}

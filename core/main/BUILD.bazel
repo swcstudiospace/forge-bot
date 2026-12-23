@@ -1,0 +1,13 @@
+# Origin: forge
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The core process: frames on standard input and output, each a 4-byte big-endian length and then
+# that many bytes (Erlang's `packet: 4`).
+rattle_binary(
+    name = "forge_core",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core/protocol:forge_protocol",
+        "@rattle//library/std",
+    ],
+)

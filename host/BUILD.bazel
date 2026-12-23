@@ -1,0 +1,28 @@
+# Origin: forge
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+filegroup(
+    name = "lib",
+    srcs = [
+        "lib/forge/core_port.ex",
+        "lib/forge/envelope.ex",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+elixir_test(
+    name = "core_port_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/core_port_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = glob([
+        "lib/**/*.ex",
+        "test/**/*.exs",
+    ]),
+    tests = ["//toolchain:format_check.exs"],
+)

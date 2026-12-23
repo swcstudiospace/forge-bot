@@ -1,0 +1,419 @@
+// Origin: forge
+
+//! A JSON parser (RFC 8259) that gives a list of nodes or an error for every input. It takes one
+//! byte at a time and keeps its own stack, so it neither recurses nor indexes.
+
+/// The deepest nesting of arrays and objects that it reads.
+pub const MAX_DEPTH: usize = 64;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+/// One value, or one key of an object. They are listed in the order in which they start, so an
+/// object's keys and values alternate at one depth more than its own.
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub kind: Kind,
+    /// Where it starts in the input, and where it ends. A string's quotes are left out.
+    pub start: usize,
+    pub end: usize,
+    /// How many arrays and objects are around it.
+    pub depth: usize,
+    /// Whether it is a string that is written with a backslash.
+    pub escaped: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Error {
+    UnexpectedByte,
+    UnexpectedEnd,
+    TooDeep,
+    BadUtf8,
+    BadEscape,
+    BadNumber,
+}
+
+/// What may come next, between values.
+#[derive(Clone, Copy)]
+enum Expect {
+    Value,
+    ValueOrClose,
+    KeyOrClose,
+    Key,
+    Colon,
+    CommaOrClose,
+}
+
+/// How far into a number it is.
+#[derive(Clone, Copy)]
+enum Number {
+    Minus,
+    Zero,
+    Integer,
+    Point,
+    Fraction,
+    Mark,
+    Sign,
+    Exponent,
+}
+
+/// How far into a string's character it is.
+#[derive(Clone, Copy)]
+enum Text {
+    Plain,
+    Backslash,
+    /// Inside `\uXXXX`. `low` is the second half of a surrogate pair.
+    Hex { digits: u8, value: u32, low: bool },
+    /// After the first half of a surrogate pair, which the second must follow.
+    PairBackslash,
+    PairU,
+    /// Inside a UTF-8 sequence: how many bytes are left, and the range of the next one.
+    Utf8 { left: u8, min: u8, max: u8 },
+}
+
+/// What is left of `null`, `true` or `false`.
+#[derive(Clone, Copy)]
+enum Word {
+    Ull,
+    Ll,
+    L,
+    Rue,
+    Ue,
+    E,
+    Alse,
+    Lse,
+    Se,
+    FalseE,
+}
+
+#[derive(Clone, Copy)]
+enum Letter {
+    More(Word),
+    Last,
+    Wrong,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Between(Expect),
+    InText { text: Text, start: usize, key: bool, escaped: bool },
+    InNumber { number: Number, start: usize },
+    InWord { word: Word, kind: Kind, start: usize },
+}
+
+/// An array or object that has not closed yet.
+#[derive(Clone, Copy)]
+struct Open {
+    node: usize,
+    object: bool,
+}
+
+#[derive(Drop)]
+struct Parser {
+    nodes: Vec<Node>,
+    open: Vec<Open>,
+    mode: Mode,
+}
+
+/// Reads one JSON value with nothing but white space around it.
+pub fn parse(input: &[u8]) -> Result<Vec<Node>, Error> {
+    let mut parser = Parser { nodes: Vec::new(), open: Vec::new(), mode: Mode::Between(Expect::Value) };
+    let mut at: usize = 0;
+    for &byte in input {
+        parser.step(at, byte)?;
+        at = at.saturating_add(1);
+    }
+    parser.finish(at)
+}
+
+fn text_next(text: Text, byte: u8) -> Result<Text, Error> {
+    match text {
+        Text::Plain => match byte {
+            b'\\' => Ok(Text::Backslash),
+            0x00..=0x1f => Err(Error::UnexpectedByte),
+            0x20..=0x7f => Ok(Text::Plain),
+            // The ranges of RFC 3629, which leave out long forms and surrogates.
+            0xc2..=0xdf => Ok(Text::Utf8 { left: 1, min: 0x80, max: 0xbf }),
+            0xe0 => Ok(Text::Utf8 { left: 2, min: 0xa0, max: 0xbf }),
+            0xe1..=0xec => Ok(Text::Utf8 { left: 2, min: 0x80, max: 0xbf }),
+            0xed => Ok(Text::Utf8 { left: 2, min: 0x80, max: 0x9f }),
+            0xee..=0xef => Ok(Text::Utf8 { left: 2, min: 0x80, max: 0xbf }),
+            0xf0 => Ok(Text::Utf8 { left: 3, min: 0x90, max: 0xbf }),
+            0xf1..=0xf3 => Ok(Text::Utf8 { left: 3, min: 0x80, max: 0xbf }),
+            0xf4 => Ok(Text::Utf8 { left: 3, min: 0x80, max: 0x8f }),
+            _ => Err(Error::BadUtf8),
+        },
+        Text::Utf8 { left, min, max } => {
+            if byte < min || byte > max {
+                Err(Error::BadUtf8)
+            } else if left <= 1 {
+                Ok(Text::Plain)
+            } else {
+                Ok(Text::Utf8 { left: left.saturating_sub(1), min: 0x80, max: 0xbf })
+            }
+        }
+        Text::Backslash => match byte {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Ok(Text::Plain),
+            b'u' => Ok(Text::Hex { digits: 0, value: 0, low: false }),
+            _ => Err(Error::BadEscape),
+        },
+        Text::Hex { digits, value, low } => {
+            let digit = match hex(byte) {
+                Some(digit) => digit,
+                None => return Err(Error::BadEscape),
+            };
+            let value = value.saturating_mul(16).saturating_add(digit);
+            if digits < 3 {
+                return Ok(Text::Hex { digits: digits.saturating_add(1), value, low });
+            }
+            let is_first = value >= 0xd800 && value <= 0xdbff;
+            let is_second = value >= 0xdc00 && value <= 0xdfff;
+            if low {
+                if is_second { Ok(Text::Plain) } else { Err(Error::BadEscape) }
+            } else if is_first {
+                Ok(Text::PairBackslash)
+            } else if is_second {
+                Err(Error::BadEscape)
+            } else {
+                Ok(Text::Plain)
+            }
+        }
+        Text::PairBackslash => match byte {
+            b'\\' => Ok(Text::PairU),
+            _ => Err(Error::BadEscape),
+        },
+        Text::PairU => match byte {
+            b'u' => Ok(Text::Hex { digits: 0, value: 0, low: true }),
+            _ => Err(Error::BadEscape),
+        },
+    }
+}
+
+fn hex(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some(u32::from(byte.saturating_sub(b'0'))),
+        b'a'..=b'f' => Some(u32::from(byte.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Some(u32::from(byte.saturating_sub(b'A')).saturating_add(10)),
+        _ => None,
+    }
+}
+
+/// The number's next state, or `None` if the byte is not part of it.
+fn number_next(number: Number, byte: u8) -> Option<Number> {
+    match number {
+        Number::Minus => match byte {
+            b'0' => Some(Number::Zero),
+            b'1'..=b'9' => Some(Number::Integer),
+            _ => None,
+        },
+        Number::Zero => match byte {
+            b'.' => Some(Number::Point),
+            b'e' | b'E' => Some(Number::Mark),
+            _ => None,
+        },
+        Number::Integer => match byte {
+            b'0'..=b'9' => Some(Number::Integer),
+            b'.' => Some(Number::Point),
+            b'e' | b'E' => Some(Number::Mark),
+            _ => None,
+        },
+        Number::Point => match byte {
+            b'0'..=b'9' => Some(Number::Fraction),
+            _ => None,
+        },
+        Number::Fraction => match byte {
+            b'0'..=b'9' => Some(Number::Fraction),
+            b'e' | b'E' => Some(Number::Mark),
+            _ => None,
+        },
+        Number::Mark => match byte {
+            b'+' | b'-' => Some(Number::Sign),
+            b'0'..=b'9' => Some(Number::Exponent),
+            _ => None,
+        },
+        Number::Sign | Number::Exponent => match byte {
+            b'0'..=b'9' => Some(Number::Exponent),
+            _ => None,
+        },
+    }
+}
+
+fn next_letter(word: Word, byte: u8) -> Letter {
+    let (wanted, after) = match word {
+        Word::Ull => (b'u', Letter::More(Word::Ll)),
+        Word::Ll => (b'l', Letter::More(Word::L)),
+        Word::L => (b'l', Letter::Last),
+        Word::Rue => (b'r', Letter::More(Word::Ue)),
+        Word::Ue => (b'u', Letter::More(Word::E)),
+        Word::E => (b'e', Letter::Last),
+        Word::Alse => (b'a', Letter::More(Word::Lse)),
+        Word::Lse => (b'l', Letter::More(Word::Se)),
+        Word::Se => (b's', Letter::More(Word::FalseE)),
+        Word::FalseE => (b'e', Letter::Last),
+    };
+    if byte == wanted { after } else { Letter::Wrong }
+}
+
+impl Parser {
+    fn step(&mut self, at: usize, byte: u8) -> Result<(), Error> {
+        match self.mode {
+            Mode::Between(expect) => self.between(expect, at, byte),
+            Mode::InText { text, start, key, escaped } => {
+                let in_plain = matches!(text, Text::Plain);
+                if in_plain && byte == b'"' {
+                    self.add(Kind::String, start, at, escaped);
+                    self.mode = Mode::Between(if key { Expect::Colon } else { Expect::CommaOrClose });
+                    return Ok(());
+                }
+                let next = text_next(text, byte)?;
+                self.mode = Mode::InText { text: next, start, key, escaped: escaped || byte == b'\\' };
+                Ok(())
+            }
+            Mode::InNumber { number, start } => match number_next(number, byte) {
+                Some(next) => {
+                    self.mode = Mode::InNumber { number: next, start };
+                    Ok(())
+                }
+                // The byte after a number ends it, and is then read as what follows a value.
+                None => {
+                    self.end_number(number, start, at)?;
+                    self.between(Expect::CommaOrClose, at, byte)
+                }
+            },
+            Mode::InWord { word, kind, start } => match next_letter(word, byte) {
+                Letter::More(next) => {
+                    self.mode = Mode::InWord { word: next, kind, start };
+                    Ok(())
+                }
+                Letter::Last => {
+                    self.add(kind, start, at.saturating_add(1), false);
+                    self.mode = Mode::Between(Expect::CommaOrClose);
+                    Ok(())
+                }
+                Letter::Wrong => Err(Error::UnexpectedByte),
+            },
+        }
+    }
+
+    fn between(&mut self, expect: Expect, at: usize, byte: u8) -> Result<(), Error> {
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            self.mode = Mode::Between(expect);
+            return Ok(());
+        }
+        match expect {
+            Expect::Value => self.value(at, byte),
+            Expect::ValueOrClose => {
+                if byte == b']' { self.close(at, false) } else { self.value(at, byte) }
+            }
+            Expect::KeyOrClose => {
+                if byte == b'}' { self.close(at, true) } else { self.key(at, byte) }
+            }
+            Expect::Key => self.key(at, byte),
+            Expect::Colon => {
+                if byte != b':' {
+                    return Err(Error::UnexpectedByte);
+                }
+                self.mode = Mode::Between(Expect::Value);
+                Ok(())
+            }
+            Expect::CommaOrClose => match byte {
+                b',' => {
+                    let object = match self.open.last() {
+                        Some(open) => open.object,
+                        None => return Err(Error::UnexpectedByte),
+                    };
+                    self.mode = Mode::Between(if object { Expect::Key } else { Expect::Value });
+                    Ok(())
+                }
+                b']' => self.close(at, false),
+                b'}' => self.close(at, true),
+                _ => Err(Error::UnexpectedByte),
+            },
+        }
+    }
+
+    fn value(&mut self, at: usize, byte: u8) -> Result<(), Error> {
+        let mode = match byte {
+            b'{' => return self.enter(at, true),
+            b'[' => return self.enter(at, false),
+            b'"' => Mode::InText { text: Text::Plain, start: at.saturating_add(1), key: false, escaped: false },
+            b'-' => Mode::InNumber { number: Number::Minus, start: at },
+            b'0' => Mode::InNumber { number: Number::Zero, start: at },
+            b'1'..=b'9' => Mode::InNumber { number: Number::Integer, start: at },
+            b'n' => Mode::InWord { word: Word::Ull, kind: Kind::Null, start: at },
+            b't' => Mode::InWord { word: Word::Rue, kind: Kind::Bool, start: at },
+            b'f' => Mode::InWord { word: Word::Alse, kind: Kind::Bool, start: at },
+            _ => return Err(Error::UnexpectedByte),
+        };
+        self.mode = mode;
+        Ok(())
+    }
+
+    fn key(&mut self, at: usize, byte: u8) -> Result<(), Error> {
+        if byte != b'"' {
+            return Err(Error::UnexpectedByte);
+        }
+        self.mode = Mode::InText { text: Text::Plain, start: at.saturating_add(1), key: true, escaped: false };
+        Ok(())
+    }
+
+    fn add(&mut self, kind: Kind, start: usize, end: usize, escaped: bool) {
+        let depth = self.open.len();
+        self.nodes.push(Node { kind, start, end, depth, escaped });
+    }
+
+    fn enter(&mut self, at: usize, object: bool) -> Result<(), Error> {
+        if self.open.len() >= MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        let node = self.nodes.len();
+        let kind = if object { Kind::Object } else { Kind::Array };
+        // Its end is set when it closes.
+        self.add(kind, at, at, false);
+        self.open.push(Open { node, object });
+        self.mode = Mode::Between(if object { Expect::KeyOrClose } else { Expect::ValueOrClose });
+        Ok(())
+    }
+
+    fn close(&mut self, at: usize, object: bool) -> Result<(), Error> {
+        let open = match self.open.pop() {
+            Some(open) => open,
+            None => return Err(Error::UnexpectedByte),
+        };
+        if open.object != object {
+            return Err(Error::UnexpectedByte);
+        }
+        if let Some(node) = self.nodes.get_mut(open.node) {
+            node.end = at.saturating_add(1);
+        }
+        self.mode = Mode::Between(Expect::CommaOrClose);
+        Ok(())
+    }
+
+    fn end_number(&mut self, number: Number, start: usize, end: usize) -> Result<(), Error> {
+        if !matches!(number, Number::Zero | Number::Integer | Number::Fraction | Number::Exponent) {
+            return Err(Error::BadNumber);
+        }
+        self.add(Kind::Number, start, end, false);
+        self.mode = Mode::Between(Expect::CommaOrClose);
+        Ok(())
+    }
+
+    fn finish(mut self, at: usize) -> Result<Vec<Node>, Error> {
+        if let Mode::InNumber { number, start } = self.mode {
+            self.end_number(number, start, at)?;
+        }
+        let Parser { nodes, open, mode } = self;
+        if !matches!(mode, Mode::Between(Expect::CommaOrClose)) || !open.is_empty() {
+            return Err(Error::UnexpectedEnd);
+        }
+        Ok(nodes)
+    }
+}

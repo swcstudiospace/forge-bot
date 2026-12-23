@@ -1,0 +1,89 @@
+// Origin: forge
+
+//! What the core answers to each frame. It knows one event, `echo`, which the later turn loop
+//! keeps as its health check.
+
+use crate::envelope::{self, Reject};
+use crate::json;
+
+/// The largest payload of a frame, either way.
+pub const MAX_FRAME: usize = 1_048_576;
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    InvalidJson,
+    InvalidEnvelope,
+    UnknownType,
+    UnsupportedVersion,
+    FrameTooLarge,
+}
+
+#[derive(Drop)]
+pub enum Answer {
+    /// Send the payload back as it came.
+    Echo,
+    /// Send this frame and go on.
+    Reply(Vec<u8>),
+    /// Send this frame and end: the host and the core cannot understand each other.
+    Fatal(Vec<u8>),
+}
+
+#[derive(Drop)]
+pub struct Session {
+    /// The `seq` of the next frame that the core writes itself.
+    seq: u64,
+}
+
+impl Session {
+    pub fn new() -> Session {
+        Session { seq: 0 }
+    }
+
+    /// Answers one frame's payload.
+    pub fn handle(&mut self, payload: &[u8]) -> Answer {
+        if payload.len() > MAX_FRAME {
+            return Answer::Fatal(self.error(b"", Reason::FrameTooLarge));
+        }
+        let nodes = match json::parse(payload) {
+            Ok(nodes) => nodes,
+            Err(_) => return Answer::Reply(self.error(b"", Reason::InvalidJson)),
+        };
+        match envelope::read(payload, &nodes) {
+            Ok(envelope) => match envelope.kind {
+                b"echo" => Answer::Echo,
+                _ => Answer::Reply(self.error(envelope.run_id, Reason::UnknownType)),
+            },
+            Err(Reject::Version) => Answer::Fatal(self.error(b"", Reason::UnsupportedVersion)),
+            Err(Reject::Shape) => Answer::Reply(self.error(b"", Reason::InvalidEnvelope)),
+        }
+    }
+
+    /// An `error` frame. `run_id` is the content of a JSON string that the parser accepted.
+    pub fn error(&mut self, run_id: &[u8], reason: Reason) -> Vec<u8> {
+        let name: &[u8] = match reason {
+            Reason::InvalidJson => b"invalid_json",
+            Reason::InvalidEnvelope => b"invalid_envelope",
+            Reason::UnknownType => b"unknown_type",
+            Reason::UnsupportedVersion => b"unsupported_version",
+            Reason::FrameTooLarge => b"frame_too_large",
+        };
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"{\"v\":1,\"seq\":");
+        push_decimal(&mut frame, self.seq);
+        frame.extend_from_slice(b",\"type\":\"error\",\"run_id\":\"");
+        frame.extend_from_slice(run_id);
+        frame.extend_from_slice(b"\",\"body\":{\"reason\":\"");
+        frame.extend_from_slice(name);
+        frame.extend_from_slice(b"\"}}");
+        self.seq = self.seq.saturating_add(1);
+        frame
+    }
+}
+
+/// Appends `number` in decimal. It calls itself at most 20 deep, once for each digit of a `u64`.
+fn push_decimal(out: &mut Vec<u8>, number: u64) {
+    if number >= 10 {
+        push_decimal(out, number / 10);
+    }
+    out.push(b'0'.saturating_add((number % 10) as u8));
+}

@@ -14,6 +14,11 @@ bazel test -- //... -//core/...
 # Each rattle_test as "package:name".
 tests="$(bazel query 'kind("_crate_test rule", //core/...)' --output=label)"
 [[ -n "$tests" ]] || { echo "no Rattle tests found" >&2; exit 1; }
+# The other tests under core/ start the core themselves, under QEMU where they have to.
+others="$(bazel query 'tests(//core/...) except kind("_crate_test rule", //core/...)' --output=label)"
+[[ -n "$others" ]] || { echo "no core tests found" >&2; exit 1; }
+mapfile -t others <<<"$others"
+bazel test -- "${others[@]}"
 wrappers="$(mktemp -d)"
 trap 'rm -rf -- "$wrappers"' EXIT
 for label in $tests; do

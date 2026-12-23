@@ -1,0 +1,99 @@
+// Origin: forge
+
+//! The core process. It reads a frame, asks the protocol what to answer and writes that. It exits
+//! with a status that says why it stopped (docs/PROTOCOL.md).
+
+#![targets("x86_64-linux")]
+
+use forge_protocol::session::{Answer, MAX_FRAME, Reason, Session};
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const INTERRUPTED: u16 = 4;
+
+/// The host closed the pipe between frames.
+const EXIT_DONE: u8 = 0;
+/// The input ended inside a frame, or could not be read.
+const EXIT_TRUNCATED: u8 = 2;
+const EXIT_TOO_LARGE: u8 = 3;
+const EXIT_PROTOCOL: u8 = 4;
+const EXIT_OUTPUT: u8 = 5;
+
+#[derive(Clone, Copy)]
+enum Filled {
+    Full,
+    /// The input ended before the first byte.
+    Empty,
+    /// The input ended or failed partway.
+    Short,
+}
+
+#[unconfined]
+fn fill(buffer: &mut [u8]) -> Filled {
+    let size = buffer.len();
+    let mut filled: usize = 0;
+    while filled < size {
+        match io::read(INPUT, buffer.split_at_mut(filled).1) {
+            Ok(0) => return if filled == 0 { Filled::Empty } else { Filled::Short },
+            Ok(count) => filled += count,
+            Err(Errno(errno)) => {
+                if errno != INTERRUPTED {
+                    return Filled::Short;
+                }
+            }
+        }
+    }
+    Filled::Full
+}
+
+#[unconfined]
+fn send(frame: &[u8]) -> bool {
+    // A frame that the core sends is at most `MAX_FRAME` long, so its length always fits.
+    let length = match u32::try_from(frame.len()) {
+        Ok(length) => length,
+        Err(_) => return false,
+    };
+    io::write_all(OUTPUT, &length.to_be_bytes()).is_ok() && io::write_all(OUTPUT, frame).is_ok()
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut session = Session::new();
+    loop {
+        let mut prefix = [0u8; 4];
+        match fill(&mut prefix) {
+            Filled::Full => {}
+            Filled::Empty => return EXIT_DONE,
+            Filled::Short => return EXIT_TRUNCATED,
+        }
+        let length = u32::from_be_bytes(prefix) as usize;
+        if length > MAX_FRAME {
+            // The rest of the stream cannot be trusted, so there is nothing to go on with.
+            let refusal = session.error(b"", Reason::FrameTooLarge);
+            let _ = send(&refusal);
+            return EXIT_TOO_LARGE;
+        }
+        let mut payload = vec![0u8; length];
+        match fill(&mut payload) {
+            Filled::Full => {}
+            Filled::Empty | Filled::Short => return EXIT_TRUNCATED,
+        }
+        match session.handle(&payload) {
+            Answer::Echo => {
+                if !send(&payload) {
+                    return EXIT_OUTPUT;
+                }
+            }
+            Answer::Reply(frame) => {
+                if !send(&frame) {
+                    return EXIT_OUTPUT;
+                }
+            }
+            Answer::Fatal(frame) => {
+                let _ = send(&frame);
+                return EXIT_PROTOCOL;
+            }
+        }
+    }
+}
