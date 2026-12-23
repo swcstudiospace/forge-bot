@@ -14,10 +14,18 @@ concurrency:
 
 jobs:
   plan:
+    # Branch protection requires this check by name, so it also fails when the Bazel job did not
+    # succeed. `always()`, because a skipped required check counts as passed.
     name: Plan check
+    needs: bazel
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Require the Bazel tests
+        env:
+          BAZEL_RESULT: ${{ needs.bazel.result }}
+        run: test "$BAZEL_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
