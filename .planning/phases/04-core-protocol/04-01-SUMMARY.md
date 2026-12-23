@@ -16,4 +16,4 @@ Changes from the plan:
 
 Not checked: a run on a processor with AVX2.
 
-Open for the owner: CI does not build or test `core/`, so the merge gate does not cover the Rattle code or its proofs.
+Added after the merge: the owner chose to put the compiler in the runner pool's image, and CI now builds, proves and tests `core/` there.

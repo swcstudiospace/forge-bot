@@ -50,7 +50,8 @@ jobs:
     name: Bazel test
     # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Forge's tests.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,6 +72,22 @@ jobs:
       - run: toolchain/fetch-rattle.sh
       # Loads and analyses every target, core/ included, which needs no compiler.
       - run: bazel build --nobuild //...
-      # Not //core: Rattle publishes no compiler, and building it takes hours on far more memory
-      # than this runner has. Core crates are tested on a host with toolchain/test.sh.
-      - run: bazel test -- //... -//core/...
+      # Rattle publishes no compiler, so the runner pool's image holds the one built from the pinned
+      # commit. With it, everything is built, proved and tested. A GitHub-hosted runner has none: it
+      # leaves core/ out and says so. A pool runner without it fails, so core/ is never skipped there.
+      - name: Test
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          compiler="/opt/rattle/$(cat toolchain/RATTLE_COMMIT)/rattle"
+          if [[ -x "$compiler" ]]; then
+            toolchain/use-rattle.sh "$compiler"
+            toolchain/test.sh
+          elif [[ "$RUNNER_KIND" == github-hosted ]]; then
+            echo "::warning::No Rattle compiler on this runner: core/ was not built, proved or tested."
+            bazel test -- //... -//core/...
+          else
+            echo "::error::$compiler is missing from this runner's image"
+            exit 1
+          fi

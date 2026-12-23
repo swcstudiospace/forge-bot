@@ -18,7 +18,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 1: Repository, Bazel and merge gates** - A repo where nothing merges unchecked
 - [ ] **Phase 2: Session Provider round trip** - Prove one prompt and reply through Muse
 - [ ] **Phase 3: Asterinas guest boot** - Prove the guest on this server
-- [ ] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
+- [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
 - [ ] **Phase 5: Turn state machine** - The merged loop and its invariants
 - [ ] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
 - [ ] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
@@ -87,7 +87,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Success Criteria** (what must be TRUE):
   1. A port echo of 1 MB frames works from Elixir
   2. Fuzzing the parser finds no panic, and its totality is stated as a proof or listed as unproved
-**Plans**: 1 plan (04-01), in review
+**Plans**: 1 plan (04-01), merged as #3
 
 #### Phase 5: Turn state machine
 **Goal**: The merged turn loop as a pure function of events
