@@ -1,0 +1,15 @@
+# Origin: forge
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The turn loop: events in, effects out, no IO and no JSON. Building it proves that no function in it
+# panics or runs forever.
+rattle_library(
+    name = "forge_turn",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "forge_turn_test",
+    crate = ":forge_turn",
+)

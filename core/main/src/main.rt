@@ -85,9 +85,11 @@ fn main() -> u8 {
                     return EXIT_OUTPUT;
                 }
             }
-            Answer::Reply(frame) => {
-                if !send(&frame) {
-                    return EXIT_OUTPUT;
+            Answer::Reply(frames) => {
+                for frame in frames {
+                    if !send(&frame) {
+                        return EXIT_OUTPUT;
+                    }
                 }
             }
             Answer::Fatal(frame) => {

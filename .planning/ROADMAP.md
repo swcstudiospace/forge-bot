@@ -19,7 +19,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [ ] **Phase 2: Session Provider round trip** - Prove one prompt and reply through Muse
 - [ ] **Phase 3: Asterinas guest boot** - Prove the guest on this server
 - [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
-- [ ] **Phase 5: Turn state machine** - The merged loop and its invariants
+- [x] **Phase 5: Turn state machine** - The merged loop and its invariants
 - [ ] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
 - [ ] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [ ] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
@@ -311,11 +311,11 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 1. Repository, Bazel and merge gates | v1.0 | 0/TBD | Not started | - |
+| 1. Repository, Bazel and merge gates | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 2. Session Provider round trip | v1.0 | 0/TBD | Not started | - |
 | 3. Asterinas guest boot | v1.0 | 0/TBD | Not started | - |
-| 4. Core protocol | v1.0 | 0/TBD | Not started | - |
-| 5. Turn state machine | v1.0 | 0/TBD | Not started | - |
+| 4. Core protocol | v1.0 | 1/1 | Complete | 2026-12-23 |
+| 5. Turn state machine | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 6. OTP host and journal | v1.0 | 0/TBD | Not started | - |
 | 7. Guest executor and end to end | v1.0 | 0/TBD | Not started | - |
 | 8. Coding tools | v2.0 | 0/TBD | Not started | - |

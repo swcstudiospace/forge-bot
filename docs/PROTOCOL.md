@@ -1,6 +1,6 @@
 # Core protocol, version 1
 
-How the host and one core process talk. The design is in [SPEC.md](SPEC.md) section 4; this page is what Phase 4 built.
+How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 and 5 built.
 
 ## Frames
 
@@ -18,20 +18,81 @@ A payload is one JSON object with exactly these five fields, in any order:
 | `run_id` | A string of at most 128 bytes as written |
 | `body` | An object |
 
-The five names are written without a backslash, and none is repeated.
+The five names are written without a backslash, and none is repeated. The `seq` of a frame from the core counts the frames that it wrote itself, from 0. Its `run_id` is that of the frame it answers.
 
-## What the core answers
+## Events
+
+One process runs one turn. The first `open` that is accepted names the run; a later event or `echo` with another `run_id` is refused. No two tools may share a name.
+
+An id or a tool name is a string of 1 to 128 bytes, written without a backslash. A body with a missing, mistyped, repeated or unknown field is refused, except inside `content` and `args`. The core does not read `content`. Of `args` it reads only the names at the top of an object: a name that is repeated or written with a backslash settles that call as `bad_arguments`.
+
+| `type` | Body | Meaning |
+|---|---|---|
+| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished` | Starts the turn |
+| `input` | `id`, `lane`, `source`, `content` | Something for the turn |
+| `model.delta` | `content` | Part of a reply |
+| `model.done` | `stop`, and optionally `text`, `calls`, `usage` | The reply |
+| `model.error` | optionally `message` | The request failed |
+| `tool.result` | `id`, `ok`, `content` | A call ended |
+| `journal.ack` | `n` | The rows of that append are durable |
+| `approval.answer` | `id`, `approved` | |
+| `hook.result` | `stop`, and for `before_tool` optionally `args` | |
+| `cancel` | empty | Ends the turn |
+
+- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice.
+- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
+- **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
+
+## Effects
+
+| `type` | Body | The host |
+|---|---|---|
+| `journal.append` | `n`, `rows` | Appends the rows durably, then sends `journal.ack` |
+| `model.request` | `call`, `nudge` | Asks the model; `nudge` after an empty reply |
+| `tool.execute` | `calls` | Runs these calls, which may run together |
+| `tool.interrupt` | `id` | Ends that call's wait; its `tool.result` still comes |
+| `approval.request` | `id`, `name`, `args` | Asks the operator |
+| `hook.invoke` | `point`, and for `before_tool` the call | Runs the hooks |
+| `event.emit` | `kind`, `content` | Passes it on; nothing waits for it |
+| `turn.end` | `reason`, `completed`, `unadmitted` | Keeps the named inputs queued |
+| `error` | `reason` | |
+
+Rows name what the host already holds; they carry no message text or tool output.
+
+| `row` | Fields |
+|---|---|
+| `input` | `id`, `lane`, `source` |
+| `assistant` | `calls` (each `id`, `name`, `args`, as they will run) |
+| `result` | `id`, `name`, `status`: `ok`, `failed`, `not_executed`, `may_have_had_effects`, `unknown`; with `not_executed` a `why`: `denied`, `unknown_tool`, `bad_arguments`, `cancelled`, `skipped`, `reply_cut`, `repeated` |
+| `note` | `reason`: closes a turn that would otherwise end on a result |
+
+## The turn
+
+- An input is admitted when the core journals its row. Nothing that depends on rows is asked for before they are acknowledged.
+- Steering and asides are admitted before each request to the model; follow-ups when the turn would stop; continuations after follow-ups.
+- Arguments are checked after the `before_tool` hook. The row, the approval and the execution carry the same bytes.
+- Calls in a row that only read are executed together. Every other call runs alone, in order.
+- A reply cut for length runs none of its calls. With calls, the model is asked again and the third cut in a row ends the turn; with none, the turn ends at once (`output_limit`).
+- A tool with `ends_turn` ends the turn once it has succeeded, and the calls after it are skipped. A failed one does not.
+- A batch with the same names and arguments as the two before it is not run. Batches are compared as they would run, after `before_tool`, with the white space between tokens left out.
+- A reply with neither text nor calls is asked for twice more, then the turn ends (`incomplete_response`).
+- `turn.end` has one `reason` from the closed set of SPEC section 4. Only `text_response` is `completed`. The `goal_*`, `budget_exhausted`, `policy_refused` and `approval_refused` reasons are reserved for later phases.
+
+The transcripts in [core/conformance](../core/conformance/transcripts) show each invariant of SPEC section 5.2.
+
+## Errors
 
 | It reads | It answers | Then |
 |---|---|---|
-| `echo` | The same payload, byte for byte | Goes on |
-| Any other `type` | `error` with `unknown_type` and the frame's `run_id` | Goes on |
-| A payload that is not JSON | `error` with `invalid_json` | Goes on |
-| JSON that is not an envelope | `error` with `invalid_envelope` | Goes on |
-| Another `v`, in any frame | `error` with `unsupported_version` | Exits 4 |
-| A length over the limit | `error` with `frame_too_large` | Exits 3 |
-
-An `error` frame has the body `{"reason": "..."}`. Its `seq` counts the frames that the core wrote itself, from 0. Its `run_id` is empty where the frame's could not be read.
+| `echo` | The same payload, byte for byte; after `open`, only with that run's `run_id` | Goes on |
+| A `type` that is not listed here | `unknown_type` | Goes on |
+| A payload that is not JSON | `invalid_json` | Goes on |
+| JSON that is not an envelope | `invalid_envelope` | Goes on |
+| A body that does not fit its type | `invalid_event` | Goes on |
+| Another run's `run_id` | `wrong_run` | Goes on |
+| An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack` or `queue_full` | Goes on |
+| Another `v`, in any frame | `unsupported_version` | Exits 4 |
+| A length over the limit | `frame_too_large` | Exits 3 |
 
 ## Exit statuses
 
@@ -49,9 +110,9 @@ The parser reads RFC 8259 JSON. It refuses more than that standard in two ways: 
 
 ## What is proved
 
-The crate in `core/protocol` (parser, envelope and answers) is `#![total]`. Building it proves that no function in it panics and that each one ends, for every input. The proof does not cover:
+The crates in `core/protocol` (parser, envelope, event bodies and effects) and `core/turn` (the turn loop) are `#![total]`. Building them proves that no function in them panics and that each one ends, for every input. The proof does not cover:
 
-- running out of memory. The input is at most 1 MiB, and the parser does not recurse;
+- running out of memory. A payload is at most 1 MiB, and the parser does not recurse;
 - the frame loop in `core/main`, which does IO and is not total;
-- whether the answers are the right ones. Tests check that, not proofs;
+- whether the effects are the right ones, the invariants of SPEC section 5.2 included. The transcripts and tests check those, not proofs;
 - what Rattle's own proofs do not cover ([its threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md)).

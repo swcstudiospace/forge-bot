@@ -1,10 +1,14 @@
 // Origin: forge
 
-//! What the core answers to each frame. It knows one event, `echo`, which the later turn loop
-//! keeps as its health check.
+//! What the core answers to each frame. `echo` is its health check. Every other event goes to the
+//! turn loop, and each effect of the turn is one frame back.
 
-use crate::envelope::{self, Reject};
+use crate::body::{self, Body};
+use crate::effect::{self, refusal_name};
+use crate::envelope::{self, Envelope, Reject};
 use crate::json;
+use forge_turn::machine::Machine;
+use forge_turn::types::{Effect, Event, Refusal};
 
 /// The largest payload of a frame, either way.
 pub const MAX_FRAME: usize = 1_048_576;
@@ -16,14 +20,16 @@ pub enum Reason {
     UnknownType,
     UnsupportedVersion,
     FrameTooLarge,
+    InvalidEvent,
+    WrongRun,
 }
 
 #[derive(Drop)]
 pub enum Answer {
     /// Send the payload back as it came.
     Echo,
-    /// Send this frame and go on.
-    Reply(Vec<u8>),
+    /// Send these frames, in order, and go on. There may be none.
+    Reply(Vec<Vec<u8>>),
     /// Send this frame and end: the host and the core cannot understand each other.
     Fatal(Vec<u8>),
 }
@@ -32,11 +38,20 @@ pub enum Answer {
 pub struct Session {
     /// The `seq` of the next frame that the core writes itself.
     seq: u64,
+    machine: Machine,
+    /// The run that this process was opened for.
+    run: Option<Vec<u8>>,
+}
+
+fn one(frame: Vec<u8>) -> Answer {
+    let mut frames = Vec::new();
+    frames.push(frame);
+    Answer::Reply(frames)
 }
 
 impl Session {
     pub fn new() -> Session {
-        Session { seq: 0 }
+        Session { seq: 0, machine: Machine::new(), run: None }
     }
 
     /// Answers one frame's payload.
@@ -46,16 +61,73 @@ impl Session {
         }
         let nodes = match json::parse(payload) {
             Ok(nodes) => nodes,
-            Err(_) => return Answer::Reply(self.error(b"", Reason::InvalidJson)),
+            Err(_) => return one(self.error(b"", Reason::InvalidJson)),
         };
         match envelope::read(payload, &nodes) {
             Ok(envelope) => match envelope.kind {
-                b"echo" => Answer::Echo,
-                _ => Answer::Reply(self.error(envelope.run_id, Reason::UnknownType)),
+                b"echo" => match &self.run {
+                    Some(run) => {
+                        if run.as_slice() != envelope.run_id {
+                            one(self.error(envelope.run_id, Reason::WrongRun))
+                        } else {
+                            Answer::Echo
+                        }
+                    }
+                    None => Answer::Echo,
+                },
+                _ => self.event(payload, &nodes, envelope),
             },
             Err(Reject::Version) => Answer::Fatal(self.error(b"", Reason::UnsupportedVersion)),
-            Err(Reject::Shape) => Answer::Reply(self.error(b"", Reason::InvalidEnvelope)),
+            Err(Reject::Shape) => one(self.error(b"", Reason::InvalidEnvelope)),
         }
+    }
+
+    fn event(&mut self, payload: &[u8], nodes: &[json::Node], envelope: Envelope<'_>) -> Answer {
+        let run_id = envelope.run_id;
+        let (event, delta) = match body::read(payload, nodes, envelope.kind, envelope.body) {
+            Body::UnknownType => return one(self.error(run_id, Reason::UnknownType)),
+            Body::Invalid => return one(self.error(run_id, Reason::InvalidEvent)),
+            Body::Event(event, delta) => (event, delta),
+        };
+        match &self.run {
+            Some(run) => {
+                if run.as_slice() != run_id {
+                    return one(self.error(run_id, Reason::WrongRun));
+                }
+            }
+            None => {
+                if matches!(&event, Event::Open { .. }) {
+                    let mut run = Vec::new();
+                    run.extend_from_slice(run_id);
+                    self.run = Some(run);
+                }
+            }
+        }
+        let delta: &[u8] = match delta {
+            Some(delta) => delta,
+            None => b"",
+        };
+        let effects = self.machine.step(event);
+        let seq_before = self.seq;
+        let mut frames = Vec::new();
+        for effect in effects {
+            let frame = match &effect {
+                Effect::Refused(why) => self.refusal(run_id, refusal_name(*why)),
+                other => {
+                    let (kind, body) = effect::write(other, delta);
+                    self.frame(kind, run_id, &body)
+                }
+            };
+            // The limits on what an event may hold keep this from happening. If it ever did,
+            // the frames built for this event are dropped unsent, so their seq numbers are
+            // handed back: the error frame takes the next one and no number is skipped.
+            if frame.len() > MAX_FRAME {
+                self.seq = seq_before;
+                return Answer::Fatal(self.error(run_id, Reason::FrameTooLarge));
+            }
+            frames.push(frame);
+        }
+        Answer::Reply(frames)
     }
 
     /// An `error` frame. `run_id` is the content of a JSON string that the parser accepted.
@@ -66,22 +138,39 @@ impl Session {
             Reason::UnknownType => b"unknown_type",
             Reason::UnsupportedVersion => b"unsupported_version",
             Reason::FrameTooLarge => b"frame_too_large",
+            Reason::InvalidEvent => b"invalid_event",
+            Reason::WrongRun => b"wrong_run",
         };
+        self.refusal(run_id, name)
+    }
+
+    fn refusal(&mut self, run_id: &[u8], name: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"{\"reason\":\"");
+        body.extend_from_slice(name);
+        body.extend_from_slice(b"\"}");
+        self.frame(b"error", run_id, &body)
+    }
+
+    /// One frame of the core's own.
+    fn frame(&mut self, kind: &[u8], run_id: &[u8], body: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
         frame.extend_from_slice(b"{\"v\":1,\"seq\":");
         push_decimal(&mut frame, self.seq);
-        frame.extend_from_slice(b",\"type\":\"error\",\"run_id\":\"");
+        frame.extend_from_slice(b",\"type\":\"");
+        frame.extend_from_slice(kind);
+        frame.extend_from_slice(b"\",\"run_id\":\"");
         frame.extend_from_slice(run_id);
-        frame.extend_from_slice(b"\",\"body\":{\"reason\":\"");
-        frame.extend_from_slice(name);
-        frame.extend_from_slice(b"\"}}");
+        frame.extend_from_slice(b"\",\"body\":");
+        frame.extend_from_slice(body);
+        frame.push(b'}');
         self.seq = self.seq.saturating_add(1);
         frame
     }
 }
 
 /// Appends `number` in decimal. It calls itself at most 20 deep, once for each digit of a `u64`.
-fn push_decimal(out: &mut Vec<u8>, number: u64) {
+pub(crate) fn push_decimal(out: &mut Vec<u8>, number: u64) {
     if number >= 10 {
         push_decimal(out, number / 10);
     }

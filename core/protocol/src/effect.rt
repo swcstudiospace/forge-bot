@@ -1,0 +1,227 @@
+// Origin: forge
+
+//! Writes an effect of the turn loop as the frame that asks the host for it. Ids and names are
+//! strings that were read without a backslash, so they are written between quotes as they are.
+
+use crate::session::push_decimal;
+use forge_turn::types::{Call, Effect, Lane, Point, Reason, Refusal, Row, Source, Status, Why};
+
+fn push(out: &mut Vec<u8>, text: &[u8]) {
+    out.extend_from_slice(text);
+}
+
+fn quoted(out: &mut Vec<u8>, text: &[u8]) {
+    out.push(b'"');
+    push(out, text);
+    out.push(b'"');
+}
+
+fn flag(out: &mut Vec<u8>, value: bool) {
+    push(out, if value { b"true" } else { b"false" });
+}
+
+/// `"id":…,"name":…,"args":…`, without braces.
+fn call_fields(out: &mut Vec<u8>, call: &Call) {
+    push(out, b"\"id\":");
+    quoted(out, &call.id);
+    push(out, b",\"name\":");
+    quoted(out, &call.name);
+    push(out, b",\"args\":");
+    push(out, &call.args.json);
+}
+
+fn calls(out: &mut Vec<u8>, calls: &[Call]) {
+    out.push(b'[');
+    let mut first = true;
+    for call in calls {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'{');
+        call_fields(out, call);
+        out.push(b'}');
+    }
+    out.push(b']');
+}
+
+fn reason_name(reason: Reason) -> &'static [u8] {
+    match reason {
+        Reason::TextResponse => b"text_response",
+        Reason::Interrupted => b"interrupted",
+        Reason::StoppedByHook => b"stopped_by_hook",
+        Reason::BudgetExhausted => b"budget_exhausted",
+        Reason::IterationLimit => b"iteration_limit",
+        Reason::OutputLimit => b"output_limit",
+        Reason::IncompleteResponse => b"incomplete_response",
+        Reason::PolicyRefused => b"policy_refused",
+        Reason::ApprovalRefused => b"approval_refused",
+        Reason::ProviderFailed => b"provider_failed",
+        Reason::GoalCompleted => b"goal_completed",
+        Reason::GoalPaused => b"goal_paused",
+        Reason::GoalBudgetExhausted => b"goal_budget_exhausted",
+        Reason::GoalStale => b"goal_stale",
+    }
+}
+
+fn why_name(why: Why) -> &'static [u8] {
+    match why {
+        Why::Denied => b"denied",
+        Why::UnknownTool => b"unknown_tool",
+        Why::BadArguments => b"bad_arguments",
+        Why::Cancelled => b"cancelled",
+        Why::Skipped => b"skipped",
+        Why::ReplyCut => b"reply_cut",
+        Why::Repeated => b"repeated",
+    }
+}
+
+fn status(out: &mut Vec<u8>, status: Status) {
+    push(out, b"\"status\":");
+    match status {
+        Status::Ok => quoted(out, b"ok"),
+        Status::Failed => quoted(out, b"failed"),
+        Status::NotExecuted(why) => {
+            quoted(out, b"not_executed");
+            push(out, b",\"why\":");
+            quoted(out, why_name(why));
+        }
+        Status::MayHaveHadEffects => quoted(out, b"may_have_had_effects"),
+        Status::Unknown => quoted(out, b"unknown"),
+    }
+}
+
+fn row(out: &mut Vec<u8>, entry: &Row) {
+    match entry {
+        Row::Input { id, lane, source } => {
+            push(out, b"{\"row\":\"input\",\"id\":");
+            quoted(out, id);
+            push(out, b",\"lane\":");
+            quoted(out, match *lane {
+                Lane::Steering => b"steering",
+                Lane::Aside => b"aside",
+                Lane::FollowUp => b"follow_up",
+                Lane::Continuation => b"continuation",
+            });
+            push(out, b",\"source\":");
+            quoted(out, match *source {
+                Source::Operator => b"operator",
+                Source::Runtime => b"runtime",
+            });
+        }
+        Row::Assistant { calls: asked } => {
+            push(out, b"{\"row\":\"assistant\",\"calls\":");
+            calls(out, asked);
+        }
+        Row::Result { id, name, status: ended } => {
+            push(out, b"{\"row\":\"result\",\"id\":");
+            quoted(out, id);
+            push(out, b",\"name\":");
+            quoted(out, name);
+            out.push(b',');
+            status(out, *ended);
+        }
+        Row::Note { reason } => {
+            push(out, b"{\"row\":\"note\",\"reason\":");
+            quoted(out, reason_name(*reason));
+        }
+    }
+    out.push(b'}');
+}
+
+pub(crate) fn refusal_name(why: Refusal) -> &'static [u8] {
+    match why {
+        Refusal::NotOpen => b"not_open",
+        Refusal::AlreadyOpen => b"already_open",
+        Refusal::TurnOver => b"turn_over",
+        Refusal::Unexpected => b"unexpected_event",
+        Refusal::UnknownCall => b"unknown_call",
+        Refusal::WrongAck => b"wrong_ack",
+        Refusal::QueueFull => b"queue_full",
+    }
+}
+
+/// The type of an effect's frame and its body. `delta` is the content of the event's model delta.
+pub fn write(effect: &Effect, delta: &[u8]) -> (&'static [u8], Vec<u8>) {
+    let mut body = Vec::new();
+    body.push(b'{');
+    let kind: &'static [u8] = match effect {
+        Effect::ModelRequest { number, nudge } => {
+            push(&mut body, b"\"call\":");
+            push_decimal(&mut body, u64::from(*number));
+            push(&mut body, b",\"nudge\":");
+            flag(&mut body, *nudge);
+            b"model.request"
+        }
+        Effect::ToolExecute { calls: ready } => {
+            push(&mut body, b"\"calls\":");
+            calls(&mut body, ready);
+            b"tool.execute"
+        }
+        Effect::ToolInterrupt { id } => {
+            push(&mut body, b"\"id\":");
+            quoted(&mut body, id);
+            b"tool.interrupt"
+        }
+        Effect::ApprovalRequest { call } => {
+            call_fields(&mut body, call);
+            b"approval.request"
+        }
+        Effect::HookInvoke { point } => {
+            match point {
+                Point::BeforeModel => push(&mut body, b"\"point\":\"before_model\""),
+                Point::Stop => push(&mut body, b"\"point\":\"stop\""),
+                Point::BeforeTool(call) => {
+                    push(&mut body, b"\"point\":\"before_tool\",");
+                    call_fields(&mut body, call);
+                }
+            }
+            b"hook.invoke"
+        }
+        Effect::Journal { n, rows } => {
+            push(&mut body, b"\"n\":");
+            push_decimal(&mut body, *n);
+            push(&mut body, b",\"rows\":[");
+            let mut first = true;
+            for entry in rows {
+                if !first {
+                    body.push(b',');
+                }
+                first = false;
+                row(&mut body, entry);
+            }
+            body.push(b']');
+            b"journal.append"
+        }
+        Effect::EmitDelta => {
+            push(&mut body, b"\"kind\":\"model.delta\",\"content\":");
+            push(&mut body, delta);
+            b"event.emit"
+        }
+        Effect::TurnEnd { reason, unadmitted } => {
+            push(&mut body, b"\"reason\":");
+            quoted(&mut body, reason_name(*reason));
+            push(&mut body, b",\"completed\":");
+            flag(&mut body, matches!(*reason, Reason::TextResponse));
+            push(&mut body, b",\"unadmitted\":[");
+            let mut first = true;
+            for id in unadmitted {
+                if !first {
+                    body.push(b',');
+                }
+                first = false;
+                quoted(&mut body, id);
+            }
+            body.push(b']');
+            b"turn.end"
+        }
+        // The session writes refusals itself, through the same names.
+        Effect::Refused(why) => {
+            push(&mut body, b"\"reason\":");
+            quoted(&mut body, refusal_name(*why));
+            b"error"
+        }
+    };
+    body.push(b'}');
+    (kind, body)
+}

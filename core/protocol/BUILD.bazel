@@ -1,12 +1,15 @@
 # Origin: forge
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
-# The pure half of the core: bytes in, bytes out, no IO. Building it proves that no function in it
+# The protocol: bytes in, events to the turn loop, bytes out, no IO. Building it proves that no function in it
 # panics or runs forever.
 rattle_library(
     name = "forge_protocol",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//core/turn:forge_turn",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

@@ -1,0 +1,22 @@
+# SPEC 5.2 (6): nothing comes between the assistant row and its results, so an
+# input that arrives while a tool runs is admitted after them.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"w1","name":"write","args":{"path":"a"}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"w1","name":"write","args":{"path":"a"}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"w1","name":"write","args":{"path":"a"}}]}}}
+{"in":{"type":"input","body":{"id":"s1","lane":"steering","source":"operator","content":"text of s1"}}}
+{"in":{"type":"tool.result","body":{"id":"w1","ok":true,"content":""}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"w1","name":"write","status":"ok"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"input","id":"s1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":4}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}
