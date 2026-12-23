@@ -129,7 +129,7 @@ fn row(out: &mut Vec<u8>, entry: &Row) {
     out.push(b'}');
 }
 
-fn refusal_name(why: Refusal) -> &'static [u8] {
+pub(crate) fn refusal_name(why: Refusal) -> &'static [u8] {
     match why {
         Refusal::NotOpen => b"not_open",
         Refusal::AlreadyOpen => b"already_open",
@@ -138,7 +138,6 @@ fn refusal_name(why: Refusal) -> &'static [u8] {
         Refusal::UnknownCall => b"unknown_call",
         Refusal::WrongAck => b"wrong_ack",
         Refusal::QueueFull => b"queue_full",
-        Refusal::DuplicateInput => b"duplicate_input",
     }
 }
 
@@ -216,8 +215,7 @@ pub fn write(effect: &Effect, delta: &[u8]) -> (&'static [u8], Vec<u8>) {
             body.push(b']');
             b"turn.end"
         }
-        // The session writes a refusal as an `error` frame itself; the body here is the same
-        // frame's body, so a direct caller still emits a well-formed error.
+        // The session writes refusals itself, through the same names.
         Effect::Refused(why) => {
             push(&mut body, b"\"reason\":");
             quoted(&mut body, refusal_name(*why));

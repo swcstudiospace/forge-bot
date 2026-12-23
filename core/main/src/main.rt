@@ -50,30 +50,11 @@ fn fill(buffer: &mut [u8]) -> Filled {
 #[unconfined]
 fn send(frame: &[u8]) -> bool {
     // A frame that the core sends is at most `MAX_FRAME` long, so its length always fits.
-    // Length and payload go out as one packet, retrying only interruptions, so a frame is
-    // never torn. A failure mid-batch still exits EXIT_OUTPUT: the host must treat the
-    // batch as possibly partly delivered and recover from the journal, never from acks
-    // it did not receive.
     let length = match u32::try_from(frame.len()) {
         Ok(length) => length,
         Err(_) => return false,
     };
-    let mut packet = Vec::new();
-    packet.extend_from_slice(&length.to_be_bytes());
-    packet.extend_from_slice(frame);
-    let mut sent: usize = 0;
-    while sent < packet.len() {
-        match io::write(OUTPUT, packet.split_at_mut(sent).1) {
-            Ok(0) => return false,
-            Ok(count) => sent = sent.saturating_add(count),
-            Err(Errno(errno)) => {
-                if errno != INTERRUPTED {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    io::write_all(OUTPUT, &length.to_be_bytes()).is_ok() && io::write_all(OUTPUT, frame).is_ok()
 }
 
 #[unconfined]

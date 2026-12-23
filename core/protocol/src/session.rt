@@ -4,10 +4,10 @@
 //! turn loop, and each effect of the turn is one frame back.
 
 use crate::body::{self, Body};
-use crate::effect;
+use crate::effect::{self, refusal_name};
 use crate::envelope::{self, Envelope, Reject};
 use crate::json;
-use forge_turn::machine::{Machine, MAX_ARGS};
+use forge_turn::machine::Machine;
 use forge_turn::types::{Effect, Event, Refusal};
 
 /// The largest payload of a frame, either way.
@@ -41,41 +41,6 @@ pub struct Session {
     machine: Machine,
     /// The run that this process was opened for.
     run: Option<Vec<u8>>,
-}
-
-fn refusal_name(why: Refusal) -> &'static [u8] {
-    match why {
-        Refusal::NotOpen => b"not_open",
-        Refusal::AlreadyOpen => b"already_open",
-        Refusal::TurnOver => b"turn_over",
-        Refusal::Unexpected => b"unexpected_event",
-        Refusal::UnknownCall => b"unknown_call",
-        Refusal::WrongAck => b"wrong_ack",
-        Refusal::QueueFull => b"queue_full",
-        Refusal::DuplicateInput => b"duplicate_input",
-    }
-}
-
-fn digits(mut number: u64) -> usize {
-    let mut count: usize = 1;
-    while number >= 10 {
-        number /= 10;
-        count = count.saturating_add(1);
-    }
-    count
-}
-
-/// The length of the frame `frame` writes for a body of `body_len` bytes, for this `seq`.
-fn frame_len(kind: &[u8], run_id: &[u8], seq: u64, body_len: usize) -> usize {
-    b"{\"v\":1,\"seq\":".len()
-        .saturating_add(digits(seq))
-        .saturating_add(b",\"type\":\"".len())
-        .saturating_add(kind.len())
-        .saturating_add(b"\",\"run_id\":\"".len())
-        .saturating_add(run_id.len())
-        .saturating_add(b"\",\"body\":".len())
-        .saturating_add(body_len)
-        .saturating_add(1)
 }
 
 fn one(frame: Vec<u8>) -> Answer {
@@ -142,95 +107,6 @@ impl Session {
             Some(delta) => delta,
             None => b"",
         };
-        // Bound what this event can make the core write before stepping it, using this frame's
-        // run_id length and the next seq's digits. An oversize answer is refused here, while the
-        // machine is still where it was, instead of stepping and then discarding the frames.
-        // Every event is pre-checked before stepping, at the widest seq (20 digits) this
-        // process can ever write, so a multi-frame step cannot grow the estimate past it.
-        let oversize = match &event {
-            Event::ModelDelta => {
-                let body_len = b"{\"kind\":\"model.delta\",\"content\":".len()
-                    .saturating_add(delta.len())
-                    .saturating_add(1);
-                frame_len(b"event.emit", run_id, u64::MAX, body_len) > MAX_FRAME
-            }
-            Event::ModelDone { calls } => {
-                // Largest frame: the journal append with the assistant row (every call's
-                // id, name and args, with their exact field overhead) plus one result row
-                // per call. hook.invoke, approval.request and tool.execute each repeat at
-                // most part of those same args, so this row total bounds them too.
-                let mut rows_len: usize = b"{\"n\":".len()
-                    .saturating_add(20)
-                    .saturating_add(b",\"rows\":[{\"row\":\"assistant\",\"calls\":[]}".len())
-                    .saturating_add(b"]}".len())
-                    .saturating_add(8192);
-                for call in calls {
-                    rows_len = rows_len
-                        .saturating_add(call.args.json.len())
-                        .saturating_add(b",{\"id\":\"\",\"name\":\"\",\"args\":}".len())
-                        .saturating_add(call.id.len())
-                        .saturating_add(call.name.len())
-                        .saturating_add(b",{\"row\":\"result\",\"id\":\"\",\"name\":\"\",\"status\":\"not_executed\",\"why\":\"may_have_had_effects\"}".len())
-                        .saturating_add(call.id.len())
-                        .saturating_add(call.name.len());
-                }
-                frame_len(b"journal.append", run_id, u64::MAX, rows_len) > MAX_FRAME
-            }
-            Event::HookResult { args: Some(_) } => {
-                // This step's frames repeat at most the batch as committed: a rewrite that
-                // would take it past MAX_ARGS is settled as bad_arguments by the machine and
-                // its own args are never written, and an accepted rewrite keeps the batch at
-                // most MAX_ARGS. So the bound is that batch plus per-call overhead, with no
-                // addition for the proposed args themselves.
-                let bound = MAX_ARGS
-                    .saturating_add(
-                        body::MAX_CALLS
-                            .saturating_mul(body::MAX_NAME.saturating_mul(2).saturating_add(128)),
-                    )
-                    .saturating_add(8192);
-                frame_len(b"journal.append", run_id, u64::MAX, bound) > MAX_FRAME
-                    || frame_len(b"hook.invoke", run_id, u64::MAX, bound) > MAX_FRAME
-            }
-            _ => {
-                // Bound from the queues this step can actually write: the batch as committed
-                // (at most MAX_ARGS of args, MAX_CALLS calls of at most MAX_NAME each for id
-                // and name), the machine's actual queue (count and id bytes), and this
-                // event's own unfinished rows or new input id. That covers the largest frame
-                // any such step emits (assistant+results, a tool segment, admitted inputs,
-                // unfinished results, or turn.end unadmitted) and stays under MAX_FRAME.
-                let (queued_count, queued_bytes) = self.machine.queued_stats();
-                let mut extra: usize = 0;
-                match &event {
-                    Event::Open { unfinished, .. } => {
-                        for one in unfinished {
-                            extra = extra
-                                .saturating_add(one.id.len())
-                                .saturating_add(one.name.len())
-                                .saturating_add(96);
-                        }
-                    }
-                    Event::Input(input) => {
-                        extra = extra
-                            .saturating_add(input.id.len())
-                            .saturating_add(64);
-                    }
-                    _ => {}
-                }
-                let bound = MAX_ARGS
-                    .saturating_add(
-                        body::MAX_CALLS
-                            .saturating_mul(body::MAX_NAME.saturating_mul(2).saturating_add(128)),
-                    )
-                    .saturating_add(queued_bytes)
-                    .saturating_add(queued_count.saturating_mul(64))
-                    .saturating_add(extra)
-                    .saturating_add(8192);
-                frame_len(b"journal.append", run_id, u64::MAX, bound) > MAX_FRAME
-            }
-        };
-        if oversize {
-            return one(self.error(run_id, Reason::InvalidEvent));
-        }
         let effects = self.machine.step(event);
         let seq_before = self.seq;
         let mut frames = Vec::new();

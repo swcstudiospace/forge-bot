@@ -22,7 +22,7 @@ The five names are written without a backslash, and none is repeated. The `seq` 
 
 ## Events
 
-One process runs one turn. The first `open` that is accepted names the run; a later frame with another `run_id` is refused.
+One process runs one turn. The first `open` that is accepted names the run; a later event or `echo` with another `run_id` is refused. No two tools may share a name.
 
 An id or a tool name is a string of 1 to 128 bytes, written without a backslash. A body with a missing, mistyped, repeated or unknown field is refused, except inside `content` and `args`, which the core does not read.
 
@@ -40,7 +40,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `cancel` | empty | Ends the turn |
 
 - **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`.
-- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. `content` is a string. A second input with a queued id replaces it only when lane, source and content are all the same; otherwise it is refused (`duplicate_input`) and the queued input keeps its place. At most 256 wait.
+- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
 
 ## Effects
@@ -72,8 +72,9 @@ Rows name what the host already holds; they carry no message text or tool output
 - Steering and asides are admitted before each request to the model; follow-ups when the turn would stop; continuations after follow-ups.
 - Arguments are checked after the `before_tool` hook. The row, the approval and the execution carry the same bytes.
 - Calls in a row that only read are executed together. Every other call runs alone, in order.
-- A reply cut for length runs none of its calls; three in a row end the turn (`output_limit`).
-- A batch with the same names and arguments as the two before it is not run. Arguments are compared by value, ignoring whitespace and key order, and a cut or empty reply in between does not reset the count. Arguments with a duplicate or escaped key at any depth, or that are not an object, are settled as `not_executed` with `why` `bad_arguments`, never run.
+- A reply cut for length runs none of its calls and is asked for again; the third in a row ends the turn (`output_limit`).
+- A tool with `ends_turn` ends the turn once it has succeeded, and the calls after it are skipped. A failed one does not.
+- A batch with the same names and arguments as the two before it is not run.
 - A reply with neither text nor calls is asked for twice more, then the turn ends (`incomplete_response`).
 - `turn.end` has one `reason` from the closed set of SPEC section 4. Only `text_response` is `completed`. The `goal_*`, `budget_exhausted`, `policy_refused` and `approval_refused` reasons are reserved for later phases.
 
@@ -83,13 +84,13 @@ The transcripts in [core/conformance](../core/conformance/transcripts) show each
 
 | It reads | It answers | Then |
 |---|---|---|
-| `echo` | The same payload, byte for byte | Goes on |
+| `echo` | The same payload, byte for byte; after `open`, only with that run's `run_id` | Goes on |
 | A `type` that is not listed here | `unknown_type` | Goes on |
 | A payload that is not JSON | `invalid_json` | Goes on |
 | JSON that is not an envelope | `invalid_envelope` | Goes on |
 | A body that does not fit its type | `invalid_event` | Goes on |
 | Another run's `run_id` | `wrong_run` | Goes on |
-| An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack`, `queue_full` or `duplicate_input` | Goes on |
+| An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack` or `queue_full` | Goes on |
 | Another `v`, in any frame | `unsupported_version` | Exits 4 |
 | A length over the limit | `frame_too_large` | Exits 3 |
 

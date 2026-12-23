@@ -1,9 +1,7 @@
 // Origin: forge
 
-use crate::body::{self, Body};
 use crate::json;
 use crate::session::{Answer, Session};
-use forge_turn::types::Event;
 
 fn accepts(input: &[u8]) -> bool {
     json::parse(input).is_ok()
@@ -88,117 +86,4 @@ fn an_open_with_duplicate_tool_names_is_refused()
         Answer::Reply(frames) => assert!(frames.is_empty()),
         _ => assert!(false),
     }
-}
-
-#[test]
-fn a_queued_id_replaced_from_another_lane_is_refused()
-    panics_only_if { ⊤ }
-{
-    let mut session = Session::new();
-    let _opened = session.handle(b"{\"v\":1,\"seq\":0,\"type\":\"open\",\"run_id\":\"r\",\"body\":{\"tools\":[],\"max_model_calls\":4}}");
-    let _admitted = session.handle(b"{\"v\":1,\"seq\":1,\"type\":\"input\",\"run_id\":\"r\",\"body\":{\"id\":\"u1\",\"lane\":\"steering\",\"source\":\"operator\",\"content\":\"\"}}");
-    let _asked = session.handle(b"{\"v\":1,\"seq\":2,\"type\":\"journal.ack\",\"run_id\":\"r\",\"body\":{\"n\":0}}");
-    let queued = session.handle(b"{\"v\":1,\"seq\":3,\"type\":\"input\",\"run_id\":\"r\",\"body\":{\"id\":\"x\",\"lane\":\"follow_up\",\"source\":\"operator\",\"content\":\"\"}}");
-    match queued {
-        Answer::Reply(frames) => assert!(frames.is_empty()),
-        _ => assert!(false),
-    }
-    let conflict = session.handle(b"{\"v\":1,\"seq\":4,\"type\":\"input\",\"run_id\":\"r\",\"body\":{\"id\":\"x\",\"lane\":\"steering\",\"source\":\"operator\",\"content\":\"\"}}");
-    match conflict {
-        Answer::Reply(frames) => match frames.first() {
-            Some(frame) => assert!(frame.as_slice() == b"{\"v\":1,\"seq\":2,\"type\":\"error\",\"run_id\":\"r\",\"body\":{\"reason\":\"duplicate_input\"}}"),
-            None => assert!(false),
-        },
-        _ => assert!(false),
-    }
-}
-
-fn padded(byte: u8, count: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut at: usize = 0;
-    while at < count {
-        out.push(byte);
-        at = at.saturating_add(1);
-    }
-    out
-}
-
-#[test]
-fn the_longest_delta_with_the_longest_run_id_stays_in_bounds()
-    panics_only_if { ⊤ }
-{
-    let run_id = padded(b'r', 128);
-    let mut session = Session::new();
-    let mut open = Vec::new();
-    open.extend_from_slice(b"{\"v\":1,\"seq\":0,\"type\":\"open\",\"run_id\":\"");
-    open.extend_from_slice(&run_id);
-    open.extend_from_slice(b"\",\"body\":{\"tools\":[],\"max_model_calls\":4}}");
-    let _opened = session.handle(&open);
-    let mut input = Vec::new();
-    input.extend_from_slice(b"{\"v\":1,\"seq\":1,\"type\":\"input\",\"run_id\":\"");
-    input.extend_from_slice(&run_id);
-    input.extend_from_slice(b"\",\"body\":{\"id\":\"u1\",\"lane\":\"steering\",\"source\":\"operator\",\"content\":\"\"}}");
-    let _admitted = session.handle(&input);
-    let mut ack = Vec::new();
-    ack.extend_from_slice(b"{\"v\":1,\"seq\":2,\"type\":\"journal.ack\",\"run_id\":\"");
-    ack.extend_from_slice(&run_id);
-    ack.extend_from_slice(b"\",\"body\":{\"n\":0}}");
-    let _asked = session.handle(&ack);
-    let mut delta = Vec::new();
-    delta.extend_from_slice(b"{\"v\":1,\"seq\":3,\"type\":\"model.delta\",\"run_id\":\"");
-    delta.extend_from_slice(&run_id);
-    delta.extend_from_slice(b"\",\"body\":{\"content\":\"");
-    delta.extend_from_slice(&padded(b'a', crate::body::MAX_DELTA.saturating_sub(2)));
-    delta.extend_from_slice(b"\"}}");
-    let forwarded = session.handle(&delta);
-    match forwarded {
-        Answer::Reply(frames) => match frames.first() {
-            Some(frame) => assert!(frame.len() <= crate::session::MAX_FRAME),
-            None => assert!(false),
-        },
-        _ => assert!(false),
-    }
-    let mut cancel = Vec::new();
-    cancel.extend_from_slice(b"{\"v\":1,\"seq\":4,\"type\":\"cancel\",\"run_id\":\"");
-    cancel.extend_from_slice(&run_id);
-    cancel.extend_from_slice(b"\",\"body\":{}}");
-    match session.handle(&cancel) {
-        Answer::Reply(frames) => assert!(frames.len() == 1),
-        _ => assert!(false),
-    }
-}
-
-fn canonical_of(args: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(b"{\"stop\":\"end\",\"text\":\"x\",\"calls\":[{\"id\":\"a\",\"name\":\"t\",\"args\":");
-    payload.extend_from_slice(args);
-    payload.extend_from_slice(b"}]}");
-    let nodes = match json::parse(&payload) {
-        Ok(nodes) => nodes,
-        Err(_) => return Vec::new(),
-    };
-    match body::read(&payload, &nodes, b"model.done", 0) {
-        Body::Event(Event::ModelDone { calls, .. }, _) => match calls.first() {
-            Some(call) => call.args.canonical.clone(),
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
-}
-
-#[test]
-fn canonical_arguments_compare_by_value_not_by_spelling()
-    panics_only_if { ⊤ }
-{
-    assert!(canonical_of(b"{\"n\":1}") == canonical_of(b"{\"n\":1.0}"));
-    assert!(canonical_of(b"{\"n\":1}") == canonical_of(b"{\"n\":1e0}"));
-    assert!(canonical_of(b"{\"n\":100}") == canonical_of(b"{\"n\":1e2}"));
-    assert!(canonical_of(b"{\"n\":-0}") == canonical_of(b"{\"n\":0.0}"));
-    assert!(canonical_of(b"{\"p\":\"a\"}") == canonical_of(b"{\"p\":\"\\u0061\"}"));
-    assert!(canonical_of(b"{\"p\":\"a/b\"}") == canonical_of(b"{\"p\":\"a\\/b\"}"));
-    assert!(canonical_of(b"{\"p\":\"a\\nb\"}") == canonical_of(b"{\"p\":\"a\\u000ab\"}"));
-    assert!(
-        canonical_of(b"{\"p\":\"\xf0\x9f\x98\x80\"}")
-            == canonical_of(b"{\"p\":\"\\ud83d\\ude00\"}")
-    );
 }

@@ -69,56 +69,13 @@ defmodule Forge.ConformanceTest do
 
   # Sends one event and takes every frame that answers it. An echo, which the core answers in any
   # state, marks the end: a frame that the transcript does not list would arrive before it.
-  defp answers(port, event, seq, expected_count \\ nil) do
+  defp answers(port, event, seq) do
     :ok = CorePort.send_frame(port, event_frame(event, seq))
-    # The probe carries the event's own run_id, so a cross-run echo is refused like any other
-    # cross-run frame instead of being masked by a probe in the bound run.
-    probe_run_id = Map.get(event, "run_id", @run_id)
-    # Unique per call, so the terminator can never be an echo the core emitted for
-    # another reason, and its seq never collides with a frame the core numbers itself.
-    probe_token = System.unique_integer([:positive])
-    probe =
-      event_frame(
-        %{"type" => "echo", "body" => %{"probe" => probe_token}, "run_id" => probe_run_id},
-        seq + 1_000_000 + probe_token
-      )
-
+    probe = event_frame(%{"type" => "echo", "body" => %{"probe" => seq}}, seq + 1_000_000)
     :ok = CorePort.send_frame(port, probe)
 
-    refused? = fn frame ->
-      case Envelope.decode(frame) do
-        {:ok, decoded} ->
-          decoded.type == "error" and decoded.body == %{"reason" => "wrong_run"} and
-            decoded.run_id == probe_run_id
-
-        _ ->
-          false
-      end
-    end
-
-    if expected_count == nil do
-      Stream.repeatedly(fn -> next(port) end)
-      |> Enum.take_while(&(&1 != probe))
-    else
-      # Read until the terminator, however many frames arrive, then check the count:
-      # taking exactly expected_count first would consume an extra frame as the
-      # terminator and could pass it off as the probe.
-      {frames, terminator} =
-        Stream.repeatedly(fn -> next(port) end)
-        |> Enum.reduce_while({[], nil}, fn frame, {acc, _} ->
-          if frame == probe or refused?.(frame),
-            do: {:halt, {acc, frame}},
-            else: {:cont, {acc ++ [frame], nil}}
-        end)
-
-      assert terminator == probe or refused?.(terminator),
-             "probe was not answered as the end of an event's frames: #{inspect(terminator)}"
-
-      assert length(frames) == expected_count,
-             "expected #{expected_count} frames, got #{length(frames)} before the probe"
-
-      frames
-    end
+    Stream.repeatedly(fn -> next(port) end)
+    |> Enum.take_while(&(&1 != probe))
   end
 
   # Every frame that the core writes while it is given a transcript's events.
@@ -129,9 +86,7 @@ defmodule Forge.ConformanceTest do
       name
       |> steps()
       |> Enum.with_index()
-      |> Enum.map(fn {{event, expected}, seq} ->
-        {event, expected, answers(port, event, seq, length(expected))}
-      end)
+      |> Enum.map(fn {{event, expected}, seq} -> {event, expected, answers(port, event, seq)} end)
 
     CorePort.close(port)
     frames

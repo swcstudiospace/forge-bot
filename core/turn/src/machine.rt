@@ -90,24 +90,6 @@ fn same(left: &[u8], right: &[u8]) -> bool {
     left == right
 }
 
-fn same_lane(left: Lane, right: Lane) -> bool {
-    match (left, right) {
-        (Lane::Steering, Lane::Steering) => true,
-        (Lane::Aside, Lane::Aside) => true,
-        (Lane::FollowUp, Lane::FollowUp) => true,
-        (Lane::Continuation, Lane::Continuation) => true,
-        _ => false,
-    }
-}
-
-fn same_source(left: Source, right: Source) -> bool {
-    match (left, right) {
-        (Source::Operator, Source::Operator) => true,
-        (Source::Runtime, Source::Runtime) => true,
-        _ => false,
-    }
-}
-
 fn copy(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(bytes);
@@ -243,15 +225,6 @@ impl Machine {
         }
     }
 
-    /// The queued inputs: how many, and the total length of their ids.
-    pub fn queued_stats(&self) -> (usize, usize) {
-        let mut bytes: usize = 0;
-        for input in &self.queue {
-            bytes = bytes.saturating_add(input.id.len());
-        }
-        (self.queue.len(), bytes)
-    }
-
     /// Takes one event and gives the effects that follow from it, in the order to carry them out.
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         let phase = std::mem::replace(&mut self.phase, Phase::Ended);
@@ -324,24 +297,6 @@ impl Machine {
 
     fn input(&mut self, phase: Phase, input: Input) -> Phase {
         let lane = input.lane;
-        // Replacement is lane-pinned: a queued id may only be replaced by the same lane and
-        // source, so a later input cannot reclassify an earlier one's admission wave.
-        let conflict = {
-            let mut found = false;
-            for other in &self.queue {
-                if same(&other.id, &input.id)
-                    && (!same_lane(other.lane, input.lane)
-                        || !same_source(other.source, input.source)
-                        || !same(&other.content, &input.content))
-                {
-                    found = true;
-                }
-            }
-            found
-        };
-        if conflict {
-            return self.refuse(Refusal::DuplicateInput, phase);
-        }
         if !self.enqueue(input) {
             return self.refuse(Refusal::QueueFull, phase);
         }
@@ -441,6 +396,8 @@ impl Machine {
             if cut {
                 self.cuts = self.cuts.saturating_add(1);
                 self.nudges = 0;
+                self.repeats = 0;
+                self.previous = Vec::new();
                 self.on_result = false;
                 let mut rows = Vec::new();
                 rows.push(Row::Assistant { calls });
@@ -460,6 +417,8 @@ impl Machine {
             }
             self.nudges = 0;
             self.cuts = 0;
+            self.repeats = 0;
+            self.previous = Vec::new();
             self.on_result = false;
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls });
@@ -469,8 +428,9 @@ impl Machine {
         if cut {
             // A reply cut for length runs none of its calls.
             self.cuts = self.cuts.saturating_add(1);
+            self.repeats = 0;
+            self.previous = Vec::new();
             let slots = self.plan(calls, true, false);
-            self.note_cut(&slots);
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls: calls_of(&slots) });
             add_results(&mut rows, &slots);
@@ -483,21 +443,19 @@ impl Machine {
             return self.journal(rows, then);
         }
         self.cuts = 0;
-        let slots = self.plan(calls, false, false);
+        let repeated = self.repeated(&calls);
+        let slots = self.plan(calls, false, repeated);
         if self.config.before_tool {
             return self.prepare(slots, 0);
         }
         self.commit(slots)
     }
 
-    /// Notes the committed batch and says whether it was asked for too often in a row.
-    fn repeated(&mut self, slots: &[Slot]) -> bool {
+    /// Notes the batch and says whether it was asked for too often in a row.
+    fn repeated(&mut self, calls: &[Call]) -> bool {
         let mut batch = Vec::new();
-        for slot in slots {
-            batch.push(Asked {
-                name: copy(&slot.call.name),
-                args: copy(&slot.call.args.canonical),
-            });
+        for call in calls {
+            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.json) });
         }
         if same_batch(&batch, &self.previous) {
             self.repeats = self.repeats.saturating_add(1);
@@ -506,26 +464,6 @@ impl Machine {
             self.repeats = 0;
         }
         self.repeats >= MAX_REPEATS
-    }
-
-    /// Notes a cut batch without resetting the count. A cut batch is an ask like any other, so
-    /// one that matches the batch already counted adds to its count, and a first batch becomes
-    /// the one to watch. A different cut batch leaves the committed batch and its count alone:
-    /// a cut in between does not reset them. Its calls still run nothing, as `plan` settled
-    /// them `ReplyCut` before this note.
-    fn note_cut(&mut self, slots: &[Slot]) {
-        let mut batch = Vec::new();
-        for slot in slots {
-            batch.push(Asked {
-                name: copy(&slot.call.name),
-                args: copy(&slot.call.args.canonical),
-            });
-        }
-        if same_batch(&batch, &self.previous) {
-            self.repeats = self.repeats.saturating_add(1);
-        } else if self.previous.is_empty() {
-            self.previous = batch;
-        }
     }
 
     fn tool(&self, name: &[u8]) -> Option<&Tool> {
@@ -582,14 +520,11 @@ impl Machine {
 
     /// Validates and judges the calls as they will run, then journals them before any starts.
     fn commit(&mut self, mut slots: Vec<Slot>) -> Phase {
-        let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
                 match self.tool(&slot.call.name) {
                     Some(tool) => {
-                        if repeated {
-                            slot.state = State::Done(Status::NotExecuted(Why::Repeated));
-                        } else if !fits(tool, &slot.call.args) {
+                        if !fits(tool, &slot.call.args) {
                             slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
                         } else if matches!(tool.decision, Decision::Deny) {
                             slot.state = State::Done(Status::NotExecuted(Why::Denied));
@@ -612,13 +547,7 @@ impl Machine {
                     return self.refuse(Refusal::WrongAck, Phase::Journalling { n: wanted, then });
                 }
                 match then {
-                    Then::End(reason) => {
-                        if self.cancelled {
-                            self.end(Reason::Interrupted)
-                        } else {
-                            self.end(reason)
-                        }
-                    }
+                    Then::End(reason) => self.end(reason),
                     Then::Tools(slots) => {
                         if self.cancelled {
                             self.abandon(slots)
@@ -667,14 +596,12 @@ impl Machine {
         for slot in slots.iter_mut() {
             if !closed && matches!(slot.state, State::Waiting) {
                 let (read, ask, unknown, ends) = match self.tool(&slot.call.name) {
-                    Some(tool) => {
-                        (
-                            matches!(tool.class, Class::Read),
-                            matches!(tool.decision, Decision::Ask),
-                            false,
-                            tool.ends_turn,
-                        )
-                    }
+                    Some(tool) => (
+                        matches!(tool.class, Class::Read),
+                        matches!(tool.decision, Decision::Ask),
+                        false,
+                        tool.ends_turn,
+                    ),
                     None => (false, false, true, false),
                 };
                 if unknown {
@@ -689,6 +616,8 @@ impl Machine {
                         slot.state = State::Ready;
                     }
                     started = true;
+                    // A call that may end the turn closes its segment, so that what follows it
+                    // can still be skipped.
                     closed = !read || ends;
                 }
             }
@@ -910,13 +839,7 @@ impl Machine {
                 self.journal(rows, Then::End(Reason::Interrupted))
             }
             Phase::Tools(slots) => self.abandon(slots),
-            // No reply is journalled yet in these phases, so there is no assistant row to
-            // write; end() adds the closing note exactly when the last row is a result
-            // (on_result), and its ack re-enters end() once with on_result cleared.
-            Phase::ModelHook | Phase::StopHook { calls: _ } | Phase::Idle | Phase::Model => {
-                self.end(Reason::Interrupted)
-            }
-            Phase::New | Phase::Ended => self.end(Reason::Interrupted),
+            _ => self.end(Reason::Interrupted),
         }
     }
 

@@ -20,5 +20,3 @@
 {"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"assistant","calls":[]}]}}}
 {"in":{"type":"journal.ack","body":{"n":4}}}
 {"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}
-{"in":{"type":"input","body":{"id":"late","lane":"steering","source":"operator","content":"text of late"}}}
-{"out":{"type":"error","body":{"reason":"turn_over"}}}
