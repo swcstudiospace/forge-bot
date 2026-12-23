@@ -20,9 +20,9 @@ See: .planning/PROJECT.md (updated 2026-12-22)
 
 ## Current Position
 
-Phase: 4 of 25 (Core protocol)
-Plan: 04-01
-Status: Phase complete
+Phase: 5 of 25 (Turn state machine)
+Plan: none yet
+Status: Ready to plan
 Last activity: 2026-12-23 — phases 1 and 4 merged; CI builds and proves core/ on the runner pool
 
 Progress: [█░░░░░░░░░] 8%
@@ -37,7 +37,7 @@ See PROJECT.md Key Decisions.
 
 - [Phase 2] The Session Provider's source is on the Muse machine and has not been read.
 - [Phase 3] Installing Kata on a server needs the owner's approval.
-- [CI] Only the runner pool has the Rattle compiler, so the Bazel job fails on any other runner.
+- [CI] Only the runner pool has the Rattle compiler, so the Bazel job runs only there.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
 
 ## Session Continuity
