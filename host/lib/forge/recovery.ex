@@ -32,24 +32,17 @@ defmodule Forge.Recovery do
     dir = Path.join(config.root, session)
 
     File.exists?(Journal.path(dir)) and recent_work?(config, dir, now)
-  rescue
-    # Whole frames that hold what no session writes.
-    error -> refuse(session, Exception.message(error))
   end
 
   defp recent_work?(config, dir, now) do
-    case Journal.read(dir) do
-      {:ok, commits} ->
-        state = Projection.build(commits)
-        Projection.pending?(state) and now - state.updated_at <= config.recover_within_ms
-
+    with {:ok, commits} <- Journal.read(dir),
+         {:ok, state} <- Projection.load(commits) do
+      Projection.pending?(state) and now - state.updated_at <= config.recover_within_ms
+    else
       {:error, reason} ->
-        refuse(Path.basename(dir), inspect(reason))
+        session = Path.basename(dir)
+        Logger.warning("session #{session} is not taken up: its journal is #{inspect(reason)}")
+        false
     end
-  end
-
-  defp refuse(session, reason) do
-    Logger.warning("session #{session} is not taken up: its journal is #{reason}")
-    false
   end
 end

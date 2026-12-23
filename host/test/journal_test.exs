@@ -70,6 +70,14 @@ defmodule Forge.JournalTest do
     assert File.read!(file) == damaged
   end
 
+  test "a journal whose commits do not follow each other is refused", context do
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    File.write!(file, File.read!(file), [:append])
+
+    assert Journal.read(context.dir) == {:error, :corrupt}
+  end
+
   test "a writer whose lease was taken can no longer write", context do
     journal = written(context, 1)
     Lease.release(context.lease)

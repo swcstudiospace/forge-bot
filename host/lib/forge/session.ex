@@ -50,14 +50,15 @@ defmodule Forge.Session do
     dir = Path.join(config.root, id)
 
     with {:ok, lease} <- Lease.acquire(dir),
-         {:ok, journal, commits} <- Journal.open(dir, lease) do
+         {:ok, journal, commits} <- Journal.open(dir, lease),
+         {:ok, projection} <- Projection.load(commits) do
       state = %__MODULE__{
         id: id,
         config: config,
         journal: journal,
         lease: lease,
         warden: warden,
-        projection: Projection.build(commits)
+        projection: projection
       }
 
       cond do
@@ -463,7 +464,8 @@ defmodule Forge.Session do
   defp model_done(%{stop: stop} = reply, state) do
     asked = Map.get(reply, :calls, [])
 
-    with true <- Enum.all?(asked, &match?(%{name: _, args: _}, &1)),
+    with true <- is_list(asked) and Enum.all?(asked, &match?(%{name: _, args: _}, &1)),
+         true <- is_binary(text_of(reply)),
          calls = identified(asked, state.projection.turn),
          true <- length(calls) <= @max_calls and args_bytes(calls) <= @max_args,
          true <- kept?(state, text_of(reply)) do

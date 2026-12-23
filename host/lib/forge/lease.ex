@@ -30,10 +30,8 @@ defmodule Forge.Lease do
 
   @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  def held?(%__MODULE__{dir: dir, epoch: epoch}) do
-    File.exists?(file(dir, epoch)) and not released?(dir, epoch) and
-      not File.exists?(file(dir, epoch + 1))
-  end
+  def held?(%__MODULE__{dir: dir, epoch: epoch}),
+    do: highest(dir) == epoch and not released?(dir, epoch)
 
   @doc "Gives the lease up. The file stays, so that the epoch is never used again."
   @spec release(t()) :: :ok

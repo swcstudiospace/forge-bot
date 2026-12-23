@@ -56,6 +56,14 @@ defmodule Forge.Projection do
   @spec build([Journal.commit()]) :: t()
   def build(commits), do: Enum.reduce(commits, %__MODULE__{}, &apply_commit(&2, &1))
 
+  @doc "As `build/1`, for a journal from disk, which may hold what no session writes."
+  @spec load([Journal.commit()]) :: {:ok, t()} | {:error, :corrupt}
+  def load(commits) do
+    {:ok, build(commits)}
+  rescue
+    _no_session -> {:error, :corrupt}
+  end
+
   @spec apply_commit(t(), Journal.commit()) :: t()
   def apply_commit(%__MODULE__{} = state, %{at: at, entries: entries}),
     do: Enum.reduce(entries, %{state | updated_at: at}, &entry(&2, &1))

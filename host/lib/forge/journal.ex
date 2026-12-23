@@ -124,7 +124,9 @@ defmodule Forge.Journal do
   defp parse(<<size::32, crc::32, payload::binary-size(size), rest::binary>>, at, commits)
        when size <= @max_frame do
     with true <- :erlang.crc32(payload) == crc,
-         {:ok, %{"seq" => seq, "at" => time, "entries" => entries}} <- JSON.decode(payload) do
+         {:ok, %{"seq" => seq, "at" => time, "entries" => entries}} <- JSON.decode(payload),
+         # Commits are numbered without a gap, so that none can be lost or repeated unnoticed.
+         true <- seq == length_of(commits) do
       commit = %{seq: seq, at: time, entries: entries}
       parse(rest, at + 8 + size, [commit | commits])
     else
@@ -145,6 +147,10 @@ defmodule Forge.Journal do
     with :ok <- cut(fd, size, length),
          do: if(created, do: sync_dir(dir), else: :ok)
   end
+
+  # The commits read so far, newest first.
+  defp length_of([]), do: 0
+  defp length_of([%{seq: seq} | _earlier]), do: seq + 1
 
   # A crash can leave a file longer than what reached it, filled with zeros.
   defp zeros?(bytes), do: bytes == :binary.copy(<<0>>, byte_size(bytes))

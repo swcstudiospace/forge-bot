@@ -15,7 +15,8 @@ defmodule Forge.SessionTest.Provider do
     case Enum.reverse(context) do
       [%{"role" => "user"} | _earlier] ->
         args = Keyword.get(opts, :args, %{"path" => "a"})
-        {:ok, %{stop: "tool_use", calls: [%{name: opts[:tool] || "write", args: args}]}}
+        asked = [%{name: opts[:tool] || "write", args: args}]
+        {:ok, %{stop: "tool_use", calls: Keyword.get(opts, :calls, asked)}}
 
       _answered ->
         {:ok, %{stop: "end", text: "done"}}
@@ -206,6 +207,9 @@ defmodule Forge.SessionTest do
 
     assert [%{"content" => "do u1"}, _reply, %{"content" => "written"}, _answer] =
              Forge.Projection.context(state)
+
+    # The session comes to rest just after its turn has ended.
+    eventually(fn -> of_kind(context, "rest") != [] end)
 
     assert Enum.map(entries(context), & &1["kind"]) ==
              ~w(accepted busy turn_started input assistant started outcome result assistant
@@ -452,6 +456,22 @@ defmodule Forge.SessionTest do
     {host, _pid} = host(context)
     settled(host)
     assert_sound(context)
+
+    # Asked for by name, it is refused and not restarted.
+    good = %{id: "u1", lane: :steering, source: :operator, content: "hi"}
+    assert Host.input(host, "a0", good) == {:error, :corrupt}
+    assert Host.status(host, "a0") == {:error, :corrupt}
+  end
+
+  test "a malformed reply ends the turn and not the session", context do
+    {host, _pid} = host(context, provider: {Provider, calls: nil})
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "provider_failed"}], of_kind(context, "turn_ended"))
+    end)
+
+    assert length(of_kind(context, "busy")) == 1
   end
 
   test "a reply that the core cannot read ends the turn and not the session", context do

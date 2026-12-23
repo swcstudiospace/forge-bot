@@ -117,7 +117,7 @@ defmodule Forge.Host do
   def status(host, session) do
     with :ok <- valid_session(session),
          {:ok, commits} <- Journal.read(Path.join(config!(host).root, session)) do
-      {:ok, Projection.build(commits)}
+      Projection.load(commits)
     end
   end
 
