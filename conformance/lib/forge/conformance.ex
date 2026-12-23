@@ -36,18 +36,19 @@ defmodule Forge.Conformance do
   @spec run([transcript_step(), ...], module()) :: :ok | {:error, mismatch()}
   def run([_ | _] = steps, core) do
     steps
-    |> Enum.reduce_while(core.new(), fn %{event: event, effects: expected} = step, state ->
+    |> Enum.reduce_while({:ok, core.new()}, fn %{event: event, effects: expected} = step,
+                                               {:ok, state} ->
       case answer(core, state, event) do
         {next, ^expected} ->
-          {:cont, next}
+          {:cont, {:ok, next}}
 
         {_, actual} ->
-          {:halt, {:mismatch, %{line: step.line, expected: expected, actual: actual}}}
+          {:halt, {:error, %{line: step.line, expected: expected, actual: actual}}}
       end
     end)
     |> case do
-      {:mismatch, mismatch} -> {:error, mismatch}
-      _state -> :ok
+      {:ok, _state} -> :ok
+      error -> error
     end
   end
 

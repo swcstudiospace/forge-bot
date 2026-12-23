@@ -66,6 +66,7 @@ class Gate(unittest.TestCase):
         self.refused("# Origin: lib\n", "give the path")
         self.refused("# Origin: lib:../a.py\n", "give the path")
         self.refused("# Origin: lib:/a.py\n", "give the path")
+        self.refused("# Origin: lib://vendor/shell/a.py\n", "give the path")
 
     def test_an_ideas_only_source_cannot_be_ported(self) -> None:
         self.refused("# Origin: notes:a.py\n", "ideas only")
@@ -93,7 +94,7 @@ class Gate(unittest.TestCase):
                 self.assertEqual(len(self.errors({name: text})), 1)
 
     def test_excluded_must_be_a_list_of_paths(self) -> None:
-        for value in ('"vendor/shell"', "1", '[""]'):
+        for value in ('"vendor/shell"', "1", '[""]', '["/vendor/shell"]', '["a/../vendor"]'):
             with self.subTest(value):
                 broken = SOURCES.replace('["vendor/shell"]', value)
                 found = self.errors({"a.py": "# Origin: lib:vendor/shell/a.py\n"}, sources=broken)

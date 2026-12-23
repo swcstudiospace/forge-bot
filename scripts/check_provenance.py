@@ -35,6 +35,12 @@ ORIGIN = re.compile(r"^\s*(?:#|//!?|--|%%?)\s*Origin:\s*(\S+)\s*$")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
+def is_inside(path: str) -> bool:
+    """Whether this names something below a source's root."""
+    pure = PurePosixPath(path)
+    return bool(pure.parts) and not pure.is_absolute() and ".." not in pure.parts
+
+
 def load_sources(text: str) -> tuple[dict[str, dict], list[str]]:
     """The manifest, and what is wrong with it."""
     sources = tomllib.loads(text)
@@ -55,7 +61,7 @@ def load_sources(text: str) -> tuple[dict[str, dict], list[str]]:
             errors.append(f"sources.toml: {name}: no licence, so its use must be 'ideas'")
         # Last, so that a source with a broken exclusion list can be ported from by no file.
         excluded = source.get("excluded", [])
-        if not isinstance(excluded, list) or not all(isinstance(item, str) and item for item in excluded):
+        if not isinstance(excluded, list) or not all(isinstance(item, str) and is_inside(item) for item in excluded):
             errors.append(f"sources.toml: {name}: excluded is not a list of paths")
             source["use"] = "refused"
     return sources, errors
@@ -85,8 +91,7 @@ def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | No
         return f"unknown source {name!r}"
     if source.get("use") != "code":
         return f"{name} is cleared for ideas only, not for ported files"
-    parts = PurePosixPath(path).parts
-    if not parts or parts[0] == "/" or ".." in parts:
+    if not is_inside(path):
         return f"{name}: give the path of the ported file inside the source"
     for excluded in source.get("excluded", []):
         if PurePosixPath(path).is_relative_to(excluded):
