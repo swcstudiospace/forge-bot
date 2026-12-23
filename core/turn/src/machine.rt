@@ -315,12 +315,17 @@ impl Machine {
     /// Queues an input. A later one with the same id takes the place of the earlier one.
     fn enqueue(&mut self, input: Input) -> bool {
         let queued = std::mem::replace(&mut self.queue, Vec::new());
+        let mut replaced = false;
         for other in queued {
-            if !same(&other.id, &input.id) {
+            if same(&other.id, &input.id) {
+                replaced = true;
+            } else {
                 self.queue.push(other);
             }
         }
-        if self.queue.len() >= MAX_QUEUE {
+        // A refusal changes nothing: a full queue that holds no such id refuses the new input
+        // and keeps every queued one, the replaced one included when there is one.
+        if !replaced && self.queue.len() >= MAX_QUEUE {
             return false;
         }
         self.queue.push(input);
@@ -386,10 +391,19 @@ impl Machine {
     fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
         if calls.is_empty() {
             if cut {
+                self.cuts = self.cuts.saturating_add(1);
+                self.nudges = 0;
+                self.repeats = 0;
+                self.previous = Vec::new();
                 self.on_result = false;
                 let mut rows = Vec::new();
                 rows.push(Row::Assistant { calls });
-                return self.journal(rows, Then::End(Reason::OutputLimit));
+                let then = if self.cuts >= MAX_CUTS {
+                    Then::End(Reason::OutputLimit)
+                } else {
+                    Then::AfterStep(true)
+                };
+                return self.journal(rows, then);
             }
             if empty_text {
                 if self.nudges >= MAX_NUDGES {
@@ -411,6 +425,8 @@ impl Machine {
         if cut {
             // A reply cut for length runs none of its calls.
             self.cuts = self.cuts.saturating_add(1);
+            self.repeats = 0;
+            self.previous = Vec::new();
             let slots = self.plan(calls, true, false);
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls: calls_of(&slots) });
@@ -576,13 +592,19 @@ impl Machine {
         let mut closed = false;
         for slot in slots.iter_mut() {
             if !closed && matches!(slot.state, State::Waiting) {
-                let (read, ask) = match self.tool(&slot.call.name) {
+                let (read, ask, unknown) = match self.tool(&slot.call.name) {
                     Some(tool) => {
-                        (matches!(tool.class, Class::Read), matches!(tool.decision, Decision::Ask))
+                        (
+                            matches!(tool.class, Class::Read),
+                            matches!(tool.decision, Decision::Ask),
+                            false,
+                        )
                     }
-                    None => (false, true),
+                    None => (false, false, true),
                 };
-                if started && !read {
+                if unknown {
+                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
+                } else if started && !read {
                     closed = true;
                 } else {
                     if ask {
@@ -645,7 +667,7 @@ impl Machine {
 
     fn turn_tool_ran(&self, slots: &[Slot]) -> bool {
         for slot in slots {
-            if matches!(slot.state, State::Done(Status::Ok | Status::Failed)) {
+            if matches!(slot.state, State::Done(Status::Ok)) {
                 if let Some(tool) = self.tool(&slot.call.name) {
                     if tool.ends_turn {
                         return true;
@@ -758,7 +780,7 @@ impl Machine {
                             slot.call.args = args;
                         }
                     }
-                    if stop {
+                    if stop && matches!(slot.state, State::Waiting) {
                         slot.state = State::Done(Status::NotExecuted(Why::Denied));
                     }
                 }

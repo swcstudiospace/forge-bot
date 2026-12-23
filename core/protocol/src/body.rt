@@ -401,6 +401,18 @@ impl<'a> Reader<'a> {
         self.object(at, known)?;
         Some(event)
     }
+
+    /// A `model.error`: its message, when there is one, is a string.
+    fn model_error(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"message"])?;
+        if let Some(value) = find(&members, b"message") {
+            let node = self.node(value)?;
+            if !matches!(node.kind, Kind::String) {
+                return None;
+            }
+        }
+        Some(Event::ModelError)
+    }
 }
 
 /// Reads the body, which is the node `at`, of a frame of the type `kind`.
@@ -427,7 +439,7 @@ pub fn read<'a>(payload: &'a [u8], nodes: &'a [Node], kind: &[u8], at: usize) ->
             }
         }
         b"model.done" => reader.model_done(at),
-        b"model.error" => reader.bare(at, &[b"message"], Event::ModelError),
+        b"model.error" => reader.model_error(at),
         b"tool.result" => reader.tool_result(at),
         b"journal.ack" => reader.journal_ack(at),
         b"approval.answer" => reader.approval(at),

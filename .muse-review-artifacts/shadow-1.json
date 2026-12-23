@@ -1,0 +1,698 @@
+{
+  "briefHash": "9aad6d3c32077c6833d501a4e31ba6a98002b328e16ae93c33d014ff23a70d2a",
+  "verdict": {
+    "briefHash": "9aad6d3c32077c6833d501a4e31ba6a98002b328e16ae93c33d014ff23a70d2a",
+    "repo": "swcstudiospace/forge-bot",
+    "pr": 5,
+    "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+    "round": 1,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 23,
+      "openMinors": 0,
+      "openNits": 0,
+      "minorDeduction": 0,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/body.rt Reader::args: when args is not an object, members() returns None and keys=None is accepted, so fits() in machine.rt rejects it as BadArguments only later in commit(); but in ",
+        "body": "core/protocol/src/body.rt Reader::args: when args is not an object, members() returns None and keys=None is accepted, so fits() in machine.rt rejects it as BadArguments only later in commit(); but in the cut-reply path (plan with cut=true) and in hook rewrite handling, non-object args are journalled/executed via raw JSON without that check — cut path is intended not-executed, but a hook rewrite to a non-object in Preparing is stored and then commit() marks BadArguments, which is correct; however model.done calls() accepts non-object args and stores them, and if before_tool is disabled commit() does reject them, so this is not exploitable — no issue there.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt reply() empty-calls cut path: when cut=true and calls.is_empty(), it journals Assistant{calls:[]} with Then::End(OutputLimit) immediately on first cut, whereas non-empty cut r",
+        "body": "core/turn/src/machine.rt reply() empty-calls cut path: when cut=true and calls.is_empty(), it journals Assistant{calls:[]} with Then::End(OutputLimit) immediately on first cut, whereas non-empty cut replies retry up to MAX_CUTS=3. A length-truncated empty reply (no calls, no text usable) ends turn instantly instead of retrying like transcript 03 implies for calls. Inconsistent output_limit handling; an empty truncated reply that could succeed on retry is terminal.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt end() when on_result=true: it journals a Note row and returns Journalling{Then::End(reason)}, but ack() for Then::End calls self.end(reason) again. At that point on_result was",
+        "body": "core/turn/src/machine.rt end() when on_result=true: it journals a Note row and returns Journalling{Then::End(reason)}, but ack() for Then::End calls self.end(reason) again. At that point on_result was cleared in first end(), so second end() emits TurnEnd with unadmitted queue snapshot. However if cancel arrives while journalling the Note (Phase::Journalling), cancel() only sets cancelled=true, and ack() Then::End branch ignores cancelled and ends with original reason — correct. But if a second end path is reached via Then::End after abandon() in Tools cancel, add_results sets on_result=true then journal Then::End(Interrupted); ack then calls end() which journals another Note{Interrupted} before TurnEnd. Transcript 02 shows exactly that: result rows, then note row, then turn.end — intended.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt cancel() in Phase::ModelHook / Phase::Model / Phase::StopHook / Idle falls through to _ => self.end(Interrupted). In Model phase, end() emits TurnEnd immediately without journ",
+        "body": "core/turn/src/machine.rt cancel() in Phase::ModelHook / Phase::Model / Phase::StopHook / Idle falls through to _ => self.end(Interrupted). In Model phase, end() emits TurnEnd immediately without journalling an assistant row for the in-flight reply — intended? But in Idle after open with unfinished (Then::Wait journalling), cancelled flag handling in ack() Then::Wait calls end(Interrupted) which may journal Note because on_result=true from open(). That produces note row after unfinished results — plausible but untested in transcripts.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt hook() Preparing: when hook returns stop=true AND args=Some(...), code first applies args (or marks BadArguments if too large) then overwrites state to Denied if stop. If args",
+        "body": "core/turn/src/machine.rt hook() Preparing: when hook returns stop=true AND args=Some(...), code first applies args (or marks BadArguments if too large) then overwrites state to Denied if stop. If args too large, state=BadArguments then unconditionally overwritten to Denied when stop=true, losing the size-limit distinction but still not-executed. Minor misclassification, not safety.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt hook() Preparing: if slots.get_mut(at) is None (at out of bounds — should not happen if prepare() invariant holds), code silently skips and calls prepare(slots, at+1) which ev",
+        "body": "core/turn/src/machine.rt hook() Preparing: if slots.get_mut(at) is None (at out of bounds — should not happen if prepare() invariant holds), code silently skips and calls prepare(slots, at+1) which eventually commits. Defensive but could mask logic error; prepare() only sets at to a Waiting slot index, so unreachable in current code.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/session.rt event(): run_id binding only occurs for a *valid* Event::Open after body::read succeeds. Transcript 19 expects first valid open with max_model_calls=0 to be InvalidEvent (",
+        "body": "core/protocol/src/session.rt event(): run_id binding only occurs for a *valid* Event::Open after body::read succeeds. Transcript 19 expects first valid open with max_model_calls=0 to be InvalidEvent (body read fails) and not bind run, then second open binds. That matches. But an invalid open with wrong run_id is rejected as InvalidEvent, not WrongRun, because body validation precedes run check — acceptable per spec? Also echo frames bypass run check entirely: session answers echo before run validation (envelope path: b\"echo\" => Answer::Echo unconditionally). PROTOCOL.md says 'a later frame with another run_id is refused' but echo with any run_id is echoed byte-for-byte, violating stated invariant and allowing cross-run probing/health-check spoofing. Transcript harness itself uses same seq echo probes with default run, so untested.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/session.rt event(): when frame.len() > MAX_FRAME for any effect, it returns Answer::Fatal(self.error(...FrameTooLarge)) discarding previously built frames in `frames` (already queued",
+        "body": "core/protocol/src/session.rt event(): when frame.len() > MAX_FRAME for any effect, it returns Answer::Fatal(self.error(...FrameTooLarge)) discarding previously built frames in `frames` (already queued in Vec but not sent, since Reply is replaced by Fatal single frame) and seq counter has already been incremented by self.frame() for each discarded effect, plus error frame increments again. Host receives only fatal error with a seq gap and loses all prior effects of that step (e.g. journal.append) while machine state has already advanced past them — state/host divergence and lost journal rows. Comment claims limits prevent this, but Journal rows with 128 calls * 512KiB args plus assistant+result duplication, and turn.end unadmitted list with 256*128 byte ids, can exceed 1MiB; also EmitDelta content up to MAX_DELTA=1,044,480 plus envelope overhead approaches limit. Fatal-on-oversize is reachable and corrupts protocol state rather than refusing the oversized effect.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-9",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/body.rt MAX_DELTA = 1_044_480 leaves only ~4KiB for frame envelope in 1MiB limit, yet effect::write EmitDelta wraps delta in event.emit frame with kind/content plus seq/run_id (run_i",
+        "body": "core/protocol/src/body.rt MAX_DELTA = 1_044_480 leaves only ~4KiB for frame envelope in 1MiB limit, yet effect::write EmitDelta wraps delta in event.emit frame with kind/content plus seq/run_id (run_id up to 128 bytes as written, could contain escapes expanding? run_id copied raw). If run_id is near 128 and other overhead, emitted frame can exceed MAX_FRAME triggering the Fatal path above. Delta is read from a frame already <=1MiB, so content <= ~1MiB minus its own envelope; re-wrapping in a new envelope with seq/run_id similar size should usually fit, but no explicit bound check before step() advances machine.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-10",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/conformance/test/conformance_test.exs answers(): probe echo uses same seq as the event just sent (event_frame(..., seq) for both event and probe echo) and relies on echo marking end-of-effects. S",
+        "body": "core/conformance/test/conformance_test.exs answers(): probe echo uses same seq as the event just sent (event_frame(..., seq) for both event and probe echo) and relies on echo marking end-of-effects. Session echo handling returns payload byte-for-byte and does not include run binding, but conformance harness sends probes with default run_id even for transcripts where event has run_id=another (transcript 19 wrong_run case) — probe still echoes, test passes, masking session echo run-check bypass noted above. Also answers() will hang/timeout 30s per frame if core emits an extra frame after probe echo or emits none and probe gets lost; Stream.take_while on repeated next() has no bound except timeout assert, acceptable for test.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-11",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt enqueue(): replacement semantics — a duplicate id removes earlier queued input, then checks queue.len() >= MAX_QUEUE (256) AFTER removal. If queue is full (256) and duplicate ",
+        "body": "core/turn/src/machine.rt enqueue(): replacement semantics — a duplicate id removes earlier queued input, then checks queue.len() >= MAX_QUEUE (256) AFTER removal. If queue is full (256) and duplicate arrives, earlier removed so len=255, new pushed succeeds — intended replace. But if queue full and new id, returns false and input() refuses QueueFull, but enqueue() has already mutated self.queue by draining and re-pushing non-duplicates in same order — no loss except refused input (correct, caller is told). However enqueue() is called before interrupt logic; on QueueFull, input() returns refuse(QueueFull, phase) where phase for Tools was moved? input() matches phase after enqueue failure: return self.refuse(..., phase) where phase is original Tools(slots) — slots preserved. OK.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-12",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt admit()/from_idle()/continue_after(): admit(Wave::Now) takes Steering+Aside, but from_idle() only falls back to FollowUp then Continuation if Now empty, whereas continue_after",
+        "body": "core/turn/src/machine.rt admit()/from_idle()/continue_after(): admit(Wave::Now) takes Steering+Aside, but from_idle() only falls back to FollowUp then Continuation if Now empty, whereas continue_after() after a step with calls=true admits Now (possibly empty) and immediately start_model(rows) even if rows empty (start_model with empty rows calls model() directly) without checking FollowUp/Continuation in same step — transcript 13 shows follow_up admitted only after a text_response assistant row, so behavior matches transcript. But in continue_after(), if calls=false and Now rows non-empty, FollowUp stays queued until next stop — intended per SPEC 5.1.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-13",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt run(): segment logic — `closed` starts false, first Waiting slot always starts segment regardless of class; subsequent slots join only if read (Class::Read) and not closed; a ",
+        "body": "core/turn/src/machine.rt run(): segment logic — `closed` starts false, first Waiting slot always starts segment regardless of class; subsequent slots join only if read (Class::Read) and not closed; a non-read first slot sets closed=!read=true after starting, so next slot blocked. Ask-read slots become Asking and block launch() via asking() check, but Ready slots in same segment wait. However `started && !read` closes segment BEFORE examining ask decision, so a Deny write after reads is deferred to next segment where commit() already marked Deny as Done, so run() loop skips Done slots — fine.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-14",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt turn_tool_ran(): checks Done(Ok|Failed) for ends_turn tools. Transcript 14 expects finish tool Ok triggers end. But if ends_turn tool fails (Failed), turn also ends with TextR",
+        "body": "core/turn/src/machine.rt turn_tool_ran(): checks Done(Ok|Failed) for ends_turn tools. Transcript 14 expects finish tool Ok triggers end. But if ends_turn tool fails (Failed), turn also ends with TextResponse reason (completed=true in effect encoding because completed = matches TextResponse) — a failed finish tool incorrectly reports completed turn. finish() uses Then::End(TextResponse) whenever turn_tool_ran true regardless of Ok/Failed. Similarly reply() empty-text path etc.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-15",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/effect.rt TurnEnd completed flag: `matches!(*reason, Reason::TextResponse)` — all TextResponse turns encoded completed=true even when reached via iteration-limit-adjacent paths? No, ",
+        "body": "core/protocol/src/effect.rt TurnEnd completed flag: `matches!(*reason, Reason::TextResponse)` — all TextResponse turns encoded completed=true even when reached via iteration-limit-adjacent paths? No, iteration_limit is distinct reason. But failed ends_turn tool case above yields TextResponse/completed=true despite failure.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-16",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/body.rt Reader::text() rejects escaped strings for ids/enum fields, but Reader::args() stores raw JSON including escaped keys; members() rejects escaped keys at top level of args obj",
+        "body": "core/protocol/src/body.rt Reader::text() rejects escaped strings for ids/enum fields, but Reader::args() stores raw JSON including escaped keys; members() rejects escaped keys at top level of args object (returns None -> keys=None if object, causing fits() false). Nested objects inside args values are not inspected by members() (only direct children), so escaped keys deeper are preserved in raw JSON — correct for pass-through. However members() duplicate detection: duplicates at top level of any object() call make whole event Invalid for structured bodies (input/open/tool/call), but for args object duplicates yield keys=None -> BadArguments at commit, whereas a duplicate key in args supplied by model.done is journalled in assistant row raw JSON with duplicate keys (calls_of slots before commit? commit journals after marking BadArguments but still includes original call with duplicate-key JSON). Host journal will contain ambiguous JSON with duplicate keys; downstream parsers (Elixir JSON) will take last value, diverging from core's keys=None view. Security/correctness: duplicate-key args reach journal.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-17",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/body.rt number(): uses envelope::unsigned which checks Kind::Number; need verify it rejects floats/exponents/negatives — diff shows envelope unsigned comment says whole number withou",
+        "body": "core/protocol/src/body.rt number(): uses envelope::unsigned which checks Kind::Number; need verify it rejects floats/exponents/negatives — diff shows envelope unsigned comment says whole number without sign/point/exponent, presumably checks bytes. Assume correct; max_model_calls bounded 1..1_000_000 after.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-18",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/effect.rt quoted(): writes ids/names raw between quotes assuming no backslash/quote/control. Body reader rejects escaped strings for names/ids, so quote/backslash cannot appear unesc",
+        "body": "core/protocol/src/effect.rt quoted(): writes ids/names raw between quotes assuming no backslash/quote/control. Body reader rejects escaped strings for names/ids, so quote/backslash cannot appear unescaped in a parsed JSON string token that passed parser (a literal \" inside string would terminate string; a literal backslash must be escape). Control chars <0x20 unescaped are invalid JSON and parser presumably rejects. So injection via ids is prevented. BUT unfinished ids/names and input ids also go through name() — same protection. Args JSON is raw valid JSON fragment from parser, inserted verbatim — if parser accepts e.g. duplicate keys or non-object top-level, journal frame remains valid JSON (fragment). No injection found.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-19",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt plan(): duplicate id detection marks second occurrence BadArguments, but first occurrence may be UnknownTool/Repeated/Cut etc. In transcript 19 duplicate w1: first executes, s",
+        "body": "core/turn/src/machine.rt plan(): duplicate id detection marks second occurrence BadArguments, but first occurrence may be UnknownTool/Repeated/Cut etc. In transcript 19 duplicate w1: first executes, second BadArguments even though second also would re-execute same id — transcript expects that. However duplicate detection runs before unknown/repeated checks, so a duplicate of an unknown tool reports BadArguments not UnknownTool for second — minor classification deviation, still not-executed.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-20",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt repeated(): same_batch compares only name+args JSON bytes, ignoring tool ids. Transcript 17 covers same batch 3 times -> third not run (repeats>=2). But after a repeated batch",
+        "body": "core/turn/src/machine.rt repeated(): same_batch compares only name+args JSON bytes, ignoring tool ids. Transcript 17 covers same batch 3 times -> third not run (repeats>=2). But after a repeated batch is not run (all slots Done Repeated in plan), previous/repeats state: repeated() was called before plan, set repeats=2 (third occurrence: first repeats=0 prev=batch, second same repeats=1, third repeats=2). Next reply with same batch again: same_batch true, repeats=3 >=2 still blocked forever until a different batch or text response resets (reply empty non-cut resets repeats/previous). If model keeps asking same batch, every subsequent batch blocked but turn continues asking model (AfterStep) until max_model_calls — intended? Possibly loop to iteration limit. OK.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-21",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/turn/src/machine.rt reply() cuts handling: cuts reset only on non-cut reply with calls (`self.cuts=0` before repeated check) or on empty non-cut text response (cuts=0). A cut reply followed by em",
+        "body": "core/turn/src/machine.rt reply() cuts handling: cuts reset only on non-cut reply with calls (`self.cuts=0` before repeated check) or on empty non-cut text response (cuts=0). A cut reply followed by empty-text nudge replies: empty_text path does not reset cuts, and cut empty path ends immediately (see above). A non-empty cut after nudges: nudges reset to 0 at top for calls non-empty before cut check — fine.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-22",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "Regression: core/echo/test/port_test.exs changed a model.done unknown_type probe to no.such type. Previously model.done was unknown to echo-only core; now model.done is a real event type handled by tu",
+        "body": "Regression: core/echo/test/port_test.exs changed a model.done unknown_type probe to no.such type. Previously model.done was unknown to echo-only core; now model.done is a real event type handled by turn loop, so test had to change — indicates protocol surface expanded. No existing caller breakage in diff beyond that test update; session now returns Reply(Vec) and main loops frames. Answer::Reply signature change is internal to protocol crate + main, both updated.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-23",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "edd69952729635da5bbd4b81791270b6d1e0ec8f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/main/src/main.rt: loops Reply frames with send() returning bool; on failure mid-batch returns EXIT_OUTPUT leaving machine/host partially synchronized (some effects sent, rest lost, process exits)",
+        "body": "core/main/src/main.rt: loops Reply frames with send() returning bool; on failure mid-batch returns EXIT_OUTPUT leaving machine/host partially synchronized (some effects sent, rest lost, process exits) — host presumably treats exit as crash and recovers via journal unfinished, but effects already sent (e.g. tool.execute for first segment) may have run without corresponding journal ack for later frames in same batch. Pre-existing main loop pattern extended to multiple frames amplifies partial-send risk; no regression claim beyond noting exit discards remaining frames silently.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "8 parts across 44 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 3 confidence 0.72"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "0 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 0 match(es) on added lines (44 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "0 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798036218951,
+    "signature": "266e1563bb2d321c190b5410bbf90490b3fcc48425f0d76dab456e797c2664ba"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 23,
+    "openMinors": 0,
+    "openNits": 0,
+    "minorDeduction": 0,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 11,
+    "openNits": 7,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (44 file(s) scanned, engine pinned-download)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "|correctness|Regression: core/echo/test/port_test.exs changed a model.done unknown_type probe to no.such type. Previously model.done ",
+      "|correctness|core/conformance/test/conformance_test.exs answers(): probe echo uses same seq as the event just sent (event_frame(..., ",
+      "|correctness|core/main/src/main.rt: loops Reply frames with send() returning bool; on failure mid-batch returns EXIT_OUTPUT leaving m",
+      "|correctness|core/protocol/src/body.rt MAX_DELTA = 1_044_480 leaves only ~4KiB for frame envelope in 1MiB limit, yet effect::write Em",
+      "|correctness|core/protocol/src/body.rt Reader::args: when args is not an object, members() returns None and keys=None is accepted, so",
+      "|correctness|core/protocol/src/body.rt Reader::text() rejects escaped strings for ids/enum fields, but Reader::args() stores raw JSON",
+      "|correctness|core/protocol/src/body.rt number(): uses envelope::unsigned which checks Kind::Number; need verify it rejects floats/exp",
+      "|correctness|core/protocol/src/effect.rt TurnEnd completed flag: `matches!(*reason, Reason::TextResponse)` — all TextResponse turns e",
+      "|correctness|core/protocol/src/effect.rt quoted(): writes ids/names raw between quotes assuming no backslash/quote/control. Body read",
+      "|correctness|core/protocol/src/session.rt event(): run_id binding only occurs for a *valid* Event::Open after body::read succeeds. Tr",
+      "|correctness|core/protocol/src/session.rt event(): when frame.len() > MAX_FRAME for any effect, it returns Answer::Fatal(self.error(.",
+      "|correctness|core/turn/src/machine.rt admit()/from_idle()/continue_after(): admit(Wave::Now) takes Steering+Aside, but from_idle() on",
+      "|correctness|core/turn/src/machine.rt cancel() in Phase::ModelHook / Phase::Model / Phase::StopHook / Idle falls through to _ => self",
+      "|correctness|core/turn/src/machine.rt end() when on_result=true: it journals a Note row and returns Journalling{Then::End(reason)}, b",
+      "|correctness|core/turn/src/machine.rt enqueue(): replacement semantics — a duplicate id removes earlier queued input, then checks que",
+      "|correctness|core/turn/src/machine.rt hook() Preparing: if slots.get_mut(at) is None (at out of bounds — should not happen if prepare",
+      "|correctness|core/turn/src/machine.rt hook() Preparing: when hook returns stop=true AND args=Some(...), code first applies args (or m",
+      "|correctness|core/turn/src/machine.rt plan(): duplicate id detection marks second occurrence BadArguments, but first occurrence may b",
+      "|correctness|core/turn/src/machine.rt repeated(): same_batch compares only name+args JSON bytes, ignoring tool ids. Transcript 17 cov",
+      "|correctness|core/turn/src/machine.rt reply() cuts handling: cuts reset only on non-cut reply with calls (`self.cuts=0` before repeat",
+      "|correctness|core/turn/src/machine.rt reply() empty-calls cut path: when cut=true and calls.is_empty(), it journals Assistant{calls:[",
+      "|correctness|core/turn/src/machine.rt run(): segment logic — `closed` starts false, first Waiting slot always starts segment regardle",
+      "|correctness|core/turn/src/machine.rt turn_tool_ran(): checks Done(Ok|Failed) for ends_turn tools. Transcript 14 expects finish tool "
+    ],
+    "incumbentOnly": [
+      "core/conformance/test/conformance_test.exs|test-quality|Conformance answers() probe uses echo with seq equal to event seq and detects end by frame equality to probe: CorePort/E",
+      "core/conformance/transcripts/09b-steering-already-queued.jsonl|test-quality|Transcript 09b ends mid-turn after model.request with no turn.end and no further steps: play() sends each in step and ta",
+      "core/protocol/src/body.rt|correctness|Body::bare for model.error and cancel accepts any message content type/value and extra? object() restricts known keys bu",
+      "core/protocol/src/body.rt|correctness|Reader::args() treats a non-object args (e.g. string/array/number) as valid Args{keys:None} and only fails fits() later ",
+      "core/protocol/src/effect.rt|pattern-consistency|effect::write for Effect::Refused returns kind b\"error\" with empty body {} if ever called directly, violating error fram",
+      "core/protocol/src/session.rt|correctness|session::event() advances self.seq inside frame()/refusal() before checking frame length > MAX_FRAME and returning Fatal",
+      "core/turn/src/machine.rt|correctness|Cancelling in Phase::ModelHook / Phase::StopHook / Phase::Model falls through to end(Interrupted) without consuming the ",
+      "core/turn/src/machine.rt|correctness|Duplicate call ids are not fully settled until commit(): plan() marks the second occurrence BadArguments only when it re",
+      "core/turn/src/machine.rt|correctness|Enqueue dedup removes earlier input with same id but leaves queue length check after removal, and on queue-full refusal ",
+      "core/turn/src/machine.rt|correctness|Hook rewrite oversize handling in hook(): total=args_bytes(&slots) computed before applying args, others=total-slot.len,",
+      "core/turn/src/machine.rt|correctness|Machine::step replaces phase with Ended before dispatch: if on() panics (proof claims total, but) phase lost; also re-en",
+      "core/turn/src/machine.rt|correctness|Repeated-batch detection: repeated() is only called for non-cut replies with calls, and resets previous/repeats on empty",
+      "core/turn/src/machine.rt|correctness|Run segmentation: run() closes segment after first non-read, but read tools after a write in same batch are started only",
+      "core/turn/src/machine.rt|correctness|Turn-ending tool detection turn_tool_ran() checks Status Ok|Failed for ends_turn tools, but a finish tool that was inter",
+      "core/turn/src/machine.rt|correctness|add_results() fallback maps Waiting/Asking/Ready -> Cancelled and Running/Interrupting -> MayHaveHadEffects on abandon/c",
+      "core/turn/src/machine.rt|correctness|cuts counter: reply() with calls and cut increments cuts, but reply() with empty calls and cut does journal Assistant+En",
+      "core/turn/src/machine.rt|correctness|from_idle() admits Now, else FollowUp, else Continuation, but continue_after() when calls=true admits only Now and if em",
+      "core/turn/src/machine.rt|correctness|interrupt() is called from input() for Tools phase and from launch() when steering already queued, but steering queued w",
+      "core/turn/src/machine.rt|correctness|nudges counter is never reset on a substantive reply with calls: reply() non-empty sets nudges=0 at top for calls path, ",
+      "core/turn/src/machine.rt|correctness|run() segment formation treats a None tool (unknown) as (read=false, ask=true) but commit() already settles unknown tool",
+      "core/turn/src/machine.rt|security|The before_tool hook can rewrite a denied or unknown-tool call's arguments, but the hook path is only taken for Waiting ",
+      "core/turn/src/machine.rt|security|execute/write segment grouping in run()/launch() treats a batch of consecutive Read-class calls as parallel, but interru"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 23,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/forge-bot-5-edd699527296",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

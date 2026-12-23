@@ -71,7 +71,7 @@ defmodule Forge.ConformanceTest do
   # state, marks the end: a frame that the transcript does not list would arrive before it.
   defp answers(port, event, seq) do
     :ok = CorePort.send_frame(port, event_frame(event, seq))
-    probe = event_frame(%{"type" => "echo", "body" => %{"probe" => seq}}, seq)
+    probe = event_frame(%{"type" => "echo", "body" => %{"probe" => seq}}, seq + 1_000_000)
     :ok = CorePort.send_frame(port, probe)
 
     Stream.repeatedly(fn -> next(port) end)
@@ -158,7 +158,7 @@ defmodule Forge.ConformanceTest do
 
       # A turn ends once, with one reason from the closed set.
       ends = written |> Enum.map(&decode!/1) |> Enum.filter(&(&1.type == "turn.end"))
-      assert length(ends) <= 1
+      assert length(ends) == 1
       assert Enum.all?(ends, &(&1.body["reason"] in @reasons))
 
       replayed = Enum.flat_map(play(name), fn {_event, _expected, frames} -> frames end)

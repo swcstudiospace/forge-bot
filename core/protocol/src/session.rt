@@ -111,6 +111,7 @@ impl Session {
             None => b"",
         };
         let effects = self.machine.step(event);
+        let seq_before = self.seq;
         let mut frames = Vec::new();
         for effect in effects {
             let frame = match &effect {
@@ -120,8 +121,11 @@ impl Session {
                     self.frame(kind, run_id, &body)
                 }
             };
-            // The limits on what an event may hold keep this from happening.
+            // The limits on what an event may hold keep this from happening. If it ever did,
+            // the frames built for this event are dropped unsent, so their seq numbers are
+            // handed back: the error frame takes the next one and no number is skipped.
             if frame.len() > MAX_FRAME {
+                self.seq = seq_before;
                 return Answer::Fatal(self.error(run_id, Reason::FrameTooLarge));
             }
             frames.push(frame);

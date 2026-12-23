@@ -16,3 +16,7 @@
 {"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"input","id":"s1","lane":"steering","source":"operator"}]}}}
 {"in":{"type":"journal.ack","body":{"n":3}}}
 {"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":4}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

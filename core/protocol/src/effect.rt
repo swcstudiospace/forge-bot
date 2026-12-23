@@ -4,7 +4,7 @@
 //! strings that were read without a backslash, so they are written between quotes as they are.
 
 use crate::session::push_decimal;
-use forge_turn::types::{Call, Effect, Lane, Point, Reason, Row, Source, Status, Why};
+use forge_turn::types::{Call, Effect, Lane, Point, Reason, Refusal, Row, Source, Status, Why};
 
 fn push(out: &mut Vec<u8>, text: &[u8]) {
     out.extend_from_slice(text);
@@ -129,6 +129,18 @@ fn row(out: &mut Vec<u8>, entry: &Row) {
     out.push(b'}');
 }
 
+fn refusal_name(why: Refusal) -> &'static [u8] {
+    match why {
+        Refusal::NotOpen => b"not_open",
+        Refusal::AlreadyOpen => b"already_open",
+        Refusal::TurnOver => b"turn_over",
+        Refusal::Unexpected => b"unexpected_event",
+        Refusal::UnknownCall => b"unknown_call",
+        Refusal::WrongAck => b"wrong_ack",
+        Refusal::QueueFull => b"queue_full",
+    }
+}
+
 /// The type of an effect's frame and its body. `delta` is the content of the event's model delta.
 pub fn write(effect: &Effect, delta: &[u8]) -> (&'static [u8], Vec<u8>) {
     let mut body = Vec::new();
@@ -203,8 +215,13 @@ pub fn write(effect: &Effect, delta: &[u8]) -> (&'static [u8], Vec<u8>) {
             body.push(b']');
             b"turn.end"
         }
-        // The session writes a refusal as an `error` frame and does not ask for its body here.
-        Effect::Refused(_) => b"error",
+        // The session writes a refusal as an `error` frame itself; the body here is the same
+        // frame's body, so a direct caller still emits a well-formed error.
+        Effect::Refused(why) => {
+            push(&mut body, b"\"reason\":");
+            quoted(&mut body, refusal_name(*why));
+            b"error"
+        }
     };
     body.push(b'}');
     (kind, body)
