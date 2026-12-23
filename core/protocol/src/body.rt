@@ -227,33 +227,335 @@ impl<'a> Reader<'a> {
         Some(Args { json: copy(json), canonical, keys })
     }
 
-    fn key_before(self, keys: &[usize], left: usize, right: usize) -> bool {
-        let spans = |at: usize| -> Option<&'a [u8]> {
-            match keys.get(at) {
-                Some(index) => match self.node(*index) {
-                    Some(node) => self.payload.get(node.start..node.end),
-                    None => None,
-                },
-                None => None,
+    fn hex4(self, raw: &[u8], at: usize) -> u32 {
+        let mut value: u32 = 0;
+        let mut k: usize = 0;
+        while k < 4 {
+            let byte = match raw.get(at.saturating_add(k)) {
+                Some(byte) => *byte,
+                None => 0,
+            };
+            let digit = match byte {
+                b'0'..=b'9' => u32::from(byte.saturating_sub(b'0')),
+                b'a'..=b'f' => u32::from(byte.saturating_sub(b'a')).saturating_add(10),
+                b'A'..=b'F' => u32::from(byte.saturating_sub(b'A')).saturating_add(10),
+                _ => 0,
+            };
+            value = value.saturating_mul(16).saturating_add(digit);
+            k = k.saturating_add(1);
+        }
+        value
+    }
+
+    fn push_utf8(self, out: &mut Vec<u8>, cp: u32) {
+        if cp < 0x80 {
+            out.push(cp as u8);
+        } else if cp < 0x800 {
+            out.push(0xc0u8.saturating_add((cp / 64) as u8));
+            out.push(0x80u8.saturating_add((cp % 64) as u8));
+        } else if cp < 0x10000 {
+            out.push(0xe0u8.saturating_add((cp / 4096) as u8));
+            out.push(0x80u8.saturating_add(((cp / 64) % 64) as u8));
+            out.push(0x80u8.saturating_add((cp % 64) as u8));
+        } else {
+            out.push(0xf0u8.saturating_add((cp / 262144) as u8));
+            out.push(0x80u8.saturating_add(((cp / 4096) % 64) as u8));
+            out.push(0x80u8.saturating_add(((cp / 64) % 64) as u8));
+            out.push(0x80u8.saturating_add((cp % 64) as u8));
+        }
+    }
+
+    fn push_canon_cp(self, out: &mut Vec<u8>, cp: u32) {
+        match cp {
+            34 => {
+                out.push(b'\\');
+                out.push(b'"');
             }
-        };
-        match (spans(left), spans(right)) {
-            (Some(a), Some(b)) => {
-                let mut index: usize = 0;
-                loop {
-                    match (a.get(index), b.get(index)) {
-                        (Some(x), Some(y)) => {
-                            if x != y {
-                                return *x < *y;
-                            }
-                            index = index.saturating_add(1);
-                        }
-                        (None, Some(_)) => return true,
-                        _ => return false,
-                    }
+            92 => {
+                out.push(b'\\');
+                out.push(b'\\');
+            }
+            8 => {
+                out.push(b'\\');
+                out.push(b'b');
+            }
+            12 => {
+                out.push(b'\\');
+                out.push(b'f');
+            }
+            10 => {
+                out.push(b'\\');
+                out.push(b'n');
+            }
+            13 => {
+                out.push(b'\\');
+                out.push(b'r');
+            }
+            9 => {
+                out.push(b'\\');
+                out.push(b't');
+            }
+            0..=31 => {
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(b"\\u00");
+                if let Some(byte) = hex.get((cp / 16) as usize) {
+                    out.push(*byte);
+                }
+                if let Some(byte) = hex.get((cp % 16) as usize) {
+                    out.push(*byte);
                 }
             }
-            _ => false,
+            _ => self.push_utf8(out, cp),
+        }
+    }
+
+    /// The escape at `i` in `raw` (a backslash), as a code point and the index past it.
+    fn escaped_cp(self, raw: &[u8], i: usize) -> (u32, usize) {
+        let esc = match raw.get(i.saturating_add(1)) {
+            Some(byte) => *byte,
+            None => return (92, i.saturating_add(1)),
+        };
+        if esc == b'u' {
+            let hi = self.hex4(raw, i.saturating_add(2));
+            let mut cp = hi;
+            let mut next = i.saturating_add(6);
+            let slash = match raw.get(next) {
+                Some(byte) => *byte == b'\\',
+                None => false,
+            };
+            let letter = match raw.get(next.saturating_add(1)) {
+                Some(byte) => *byte,
+                None => 0,
+            };
+            if hi >= 0xd800 && hi <= 0xdbff && slash && letter == b'u' {
+                let lo = self.hex4(raw, next.saturating_add(2));
+                cp = 65536
+                    .saturating_add(hi.saturating_sub(0xd800).saturating_mul(1024))
+                    .saturating_add(lo.saturating_sub(0xdc00));
+                next = next.saturating_add(6);
+            }
+            (cp, next)
+        } else {
+            let cp = match esc {
+                b'n' => 10,
+                b'r' => 13,
+                b't' => 9,
+                b'b' => 8,
+                b'f' => 12,
+                other => u32::from(other),
+            };
+            (cp, i.saturating_add(2))
+        }
+    }
+
+    /// `raw` (a string's content) rewritten with every escape decoded and re-escaped minimally.
+    fn canon_text(self, raw: &[u8], out: &mut Vec<u8>) {
+        let mut i: usize = 0;
+        while i < raw.len() {
+            let byte = match raw.get(i) {
+                Some(byte) => *byte,
+                None => return,
+            };
+            if byte == b'\\' {
+                let (cp, next) = self.escaped_cp(raw, i);
+                self.push_canon_cp(out, cp);
+                i = next;
+            } else {
+                out.push(byte);
+                i = i.saturating_add(1);
+            }
+        }
+    }
+
+    /// `raw` (a string's content) decoded to the bytes of its value.
+    fn decoded_text(self, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < raw.len() {
+            let byte = match raw.get(i) {
+                Some(byte) => *byte,
+                None => return out,
+            };
+            if byte == b'\\' {
+                let (cp, next) = self.escaped_cp(raw, i);
+                self.push_utf8(&mut out, cp);
+                i = next;
+            } else {
+                out.push(byte);
+                i = i.saturating_add(1);
+            }
+        }
+        out
+    }
+
+    /// `raw` (a number) written by value: one leading digit, any more after a point, then
+    /// `e` and the decimal exponent of that form. Zero in any spelling is `0`.
+    fn canon_number(self, raw: &[u8], out: &mut Vec<u8>) {
+        let mut i: usize = 0;
+        let mut negative = false;
+        if matches!(raw.get(0), Some(b'-')) {
+            negative = true;
+            i = 1;
+        }
+        let int_start = i;
+        while matches!(raw.get(i), Some(b'0'..=b'9')) {
+            i = i.saturating_add(1);
+        }
+        let int_end = i;
+        let mut frac_start = i;
+        let mut frac_end = i;
+        if matches!(raw.get(i), Some(b'.')) {
+            i = i.saturating_add(1);
+            frac_start = i;
+            while matches!(raw.get(i), Some(b'0'..=b'9')) {
+                i = i.saturating_add(1);
+            }
+            frac_end = i;
+        }
+        let mut exp_negative = false;
+        let mut exp_mag: u64 = 0;
+        if matches!(raw.get(i), Some(b'e' | b'E')) {
+            i = i.saturating_add(1);
+            if matches!(raw.get(i), Some(b'-')) {
+                exp_negative = true;
+                i = i.saturating_add(1);
+            } else if matches!(raw.get(i), Some(b'+')) {
+                i = i.saturating_add(1);
+            }
+            while matches!(raw.get(i), Some(b'0'..=b'9')) {
+                let byte = match raw.get(i) {
+                    Some(byte) => *byte,
+                    None => 0,
+                };
+                if exp_mag < 4_000_000_000 {
+                    exp_mag = exp_mag
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(byte.saturating_sub(b'0')));
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        let mut digits = Vec::new();
+        let mut at = int_start;
+        while at < int_end {
+            if let Some(byte) = raw.get(at) {
+                digits.push(*byte);
+            }
+            at = at.saturating_add(1);
+        }
+        at = frac_start;
+        while at < frac_end {
+            if let Some(byte) = raw.get(at) {
+                digits.push(*byte);
+            }
+            at = at.saturating_add(1);
+        }
+        let frac_len = (frac_end - frac_start) as u64;
+        let mut first: usize = 0;
+        while first < digits.len() && matches!(digits.get(first), Some(b'0')) {
+            first = first.saturating_add(1);
+        }
+        if first >= digits.len() {
+            out.push(b'0');
+            return;
+        }
+        let mut last = digits.len() - 1;
+        while last > first && matches!(digits.get(last), Some(b'0')) {
+            last = last.saturating_sub(1);
+        }
+        if negative {
+            out.push(b'-');
+        }
+        if let Some(byte) = digits.get(first) {
+            out.push(*byte);
+        }
+        if last > first {
+            out.push(b'.');
+            let mut at = first.saturating_add(1);
+            while at <= last {
+                if let Some(byte) = digits.get(at) {
+                    out.push(*byte);
+                }
+                at = at.saturating_add(1);
+            }
+        }
+        // Scientific exponent: the written exponent, less the fraction digits, plus the
+        // place of the first significant digit within all the digits.
+        let mut e_negative = exp_negative;
+        let mut e_mag = exp_mag;
+        if frac_len > 0 {
+            if e_negative {
+                e_mag = e_mag.saturating_add(frac_len);
+            } else if e_mag >= frac_len {
+                e_mag = e_mag.saturating_sub(frac_len);
+            } else {
+                e_mag = frac_len.saturating_sub(e_mag);
+                e_negative = true;
+            }
+        }
+        let place = (digits.len() - 1 - first) as u64;
+        if place > 0 {
+            if e_negative {
+                if place >= e_mag {
+                    e_mag = place.saturating_sub(e_mag);
+                    e_negative = false;
+                } else {
+                    e_mag = e_mag.saturating_sub(place);
+                }
+            } else {
+                e_mag = e_mag.saturating_add(place);
+            }
+        }
+        out.push(b'e');
+        if e_negative && e_mag > 0 {
+            out.push(b'-');
+        }
+        let mut rev = Vec::new();
+        let mut rest = e_mag;
+        if rest == 0 {
+            rev.push(b'0');
+        }
+        while rest > 0 {
+            rev.push(b'0'.saturating_add((rest % 10) as u8));
+            rest /= 10;
+        }
+        let mut at = rev.len();
+        while at > 0 {
+            at = at.saturating_sub(1);
+            if let Some(byte) = rev.get(at) {
+                out.push(*byte);
+            }
+        }
+    }
+
+    fn key_text(self, keys: &[usize], at: usize) -> Vec<u8> {
+        match keys.get(at) {
+            Some(index) => match self.node(*index) {
+                Some(node) => match self.payload.get(node.start..node.end) {
+                    Some(raw) => self.decoded_text(raw),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    }
+
+    fn key_before(self, keys: &[usize], left: usize, right: usize) -> bool {
+        let a = self.key_text(keys, left);
+        let b = self.key_text(keys, right);
+        let mut index: usize = 0;
+        loop {
+            match (a.get(index), b.get(index)) {
+                (Some(x), Some(y)) => {
+                    if x != y {
+                        return *x < *y;
+                    }
+                    index = index.saturating_add(1);
+                }
+                (None, Some(_)) => return true,
+                _ => return false,
+            }
         }
     }
 
@@ -327,7 +629,7 @@ impl<'a> Reader<'a> {
                                 out.push(b'"');
                                 if let Some(knode) = self.node(*key) {
                                     if let Some(text) = self.payload.get(knode.start..knode.end) {
-                                        out.extend_from_slice(text);
+                                        self.canon_text(text, &mut out);
                                     }
                                 }
                                 out.push(b'"');
@@ -350,9 +652,15 @@ impl<'a> Reader<'a> {
             Kind::String => {
                 out.push(b'"');
                 if let Some(text) = self.payload.get(node.start..node.end) {
-                    out.extend_from_slice(text);
+                    self.canon_text(text, &mut out);
                 }
                 out.push(b'"');
+                out
+            }
+            Kind::Number => {
+                if let Some(text) = self.payload.get(node.start..node.end) {
+                    self.canon_number(text, &mut out);
+                }
                 out
             }
             _ => {

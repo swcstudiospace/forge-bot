@@ -243,6 +243,15 @@ impl Machine {
         }
     }
 
+    /// The queued inputs: how many, and the total length of their ids.
+    pub fn queued_stats(&self) -> (usize, usize) {
+        let mut bytes: usize = 0;
+        for input in &self.queue {
+            bytes = bytes.saturating_add(input.id.len());
+        }
+        (self.queue.len(), bytes)
+    }
+
     /// Takes one event and gives the effects that follow from it, in the order to carry them out.
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         let phase = std::mem::replace(&mut self.phase, Phase::Ended);
@@ -473,19 +482,21 @@ impl Machine {
             return self.journal(rows, then);
         }
         self.cuts = 0;
-        let repeated = self.repeated(&calls);
-        let slots = self.plan(calls, false, repeated);
+        let slots = self.plan(calls, false, false);
         if self.config.before_tool {
             return self.prepare(slots, 0);
         }
         self.commit(slots)
     }
 
-    /// Notes the batch and says whether it was asked for too often in a row.
-    fn repeated(&mut self, calls: &[Call]) -> bool {
+    /// Notes the committed batch and says whether it was asked for too often in a row.
+    fn repeated(&mut self, slots: &[Slot]) -> bool {
         let mut batch = Vec::new();
-        for call in calls {
-            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.canonical) });
+        for slot in slots {
+            batch.push(Asked {
+                name: copy(&slot.call.name),
+                args: copy(&slot.call.args.canonical),
+            });
         }
         if same_batch(&batch, &self.previous) {
             self.repeats = self.repeats.saturating_add(1);
@@ -550,11 +561,14 @@ impl Machine {
 
     /// Validates and judges the calls as they will run, then journals them before any starts.
     fn commit(&mut self, mut slots: Vec<Slot>) -> Phase {
+        let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
                 match self.tool(&slot.call.name) {
                     Some(tool) => {
-                        if !fits(tool, &slot.call.args) {
+                        if repeated {
+                            slot.state = State::Done(Status::NotExecuted(Why::Repeated));
+                        } else if !fits(tool, &slot.call.args) {
                             slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
                         } else if matches!(tool.decision, Decision::Deny) {
                             slot.state = State::Done(Status::NotExecuted(Why::Denied));
@@ -577,7 +591,13 @@ impl Machine {
                     return self.refuse(Refusal::WrongAck, Phase::Journalling { n: wanted, then });
                 }
                 match then {
-                    Then::End(reason) => self.end(reason),
+                    Then::End(reason) => {
+                        if self.cancelled {
+                            self.end(Reason::Interrupted)
+                        } else {
+                            self.end(reason)
+                        }
+                    }
                     Then::Tools(slots) => {
                         if self.cancelled {
                             self.abandon(slots)
@@ -625,15 +645,16 @@ impl Machine {
         let mut closed = false;
         for slot in slots.iter_mut() {
             if !closed && matches!(slot.state, State::Waiting) {
-                let (read, ask, unknown) = match self.tool(&slot.call.name) {
+                let (read, ask, unknown, ends) = match self.tool(&slot.call.name) {
                     Some(tool) => {
                         (
                             matches!(tool.class, Class::Read),
                             matches!(tool.decision, Decision::Ask),
                             false,
+                            tool.ends_turn,
                         )
                     }
-                    None => (false, false, true),
+                    None => (false, false, true, false),
                 };
                 if unknown {
                     slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
@@ -647,7 +668,7 @@ impl Machine {
                         slot.state = State::Ready;
                     }
                     started = true;
-                    closed = !read;
+                    closed = !read || ends;
                 }
             }
         }

@@ -61,8 +61,9 @@ pub struct Config {
 #[derive(Clone, Drop)]
 pub struct Args {
     pub json: Vec<u8>,
-    /// The same value with whitespace removed and object keys sorted at every depth, so the
-    /// repeated-batch guard compares arguments, not how they were written.
+    /// The same value with whitespace removed, object keys sorted at every depth, strings
+    /// decoded and re-escaped, and numbers written by value, so the repeated-batch guard
+    /// compares arguments, not how they were written.
     pub canonical: Vec<u8>,
     pub keys: Option<Vec<Vec<u8>>>,
 }

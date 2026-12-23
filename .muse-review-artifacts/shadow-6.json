@@ -1,0 +1,298 @@
+{
+  "briefHash": "1efd6b769e025f3a4c60446b662a8c2ffe10d5c76c1f28cbcd26b8ad8111bebd",
+  "verdict": {
+    "briefHash": "1efd6b769e025f3a4c60446b662a8c2ffe10d5c76c1f28cbcd26b8ad8111bebd",
+    "repo": "swcstudiospace/forge-bot",
+    "pr": 5,
+    "headSha": "d5f4e09ca3d00b6a5ecf0e89e823c4ef90a31eee",
+    "round": 6,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "d5f4e09ca3d00b6a5ecf0e89e823c4ef90a31eee",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "core/protocol/src/body.rt"
+        },
+        "title": "Cubic-time canonicalisation of tool-call arguments in core/protocol/src/body.rt: canon_one selects object keys by repeatedly scanning every candidate and, for each candidate, rescanning the whole done",
+        "body": "Cubic-time canonicalisation of tool-call arguments in core/protocol/src/body.rt: canon_one selects object keys by repeatedly scanning every candidate and, for each candidate, rescanning the whole done list, giving O(k^3) work for an object with k keys. The 512 KiB MAX_ARGS bound does not bound key count, so a few thousand short keys fit easily inside one frame. body::read canonicalises every call's args before the turn machine can validate, journal, deny or execute anything, so the work is spent before any policy effect occurs. The crate is proved total (terminating), but termination is not a polynomial bound: a pathological frame can keep the per-turn core busy far beyond linear frame processing.\n\nChain: 1) Attacker-controlled content reaches the model (prompt injection from a repository/task the agent reads) or a compromised model/provider response is forwarded by the host as a model.done event. 2) The model emits an otherwise ordinary tool call whose args object contains a few thousand short keys, e.g. an extra metadata object alongside the required fields, well under the 1 MiB frame and 512 KiB args limits and under no key-count limit. 3) core/protocol/src/body.rt args() calls canonical(), whose object branch in canon_one picks keys one emission at a time; each pick scans all candidates and rescans the done list for every candidate, so CPU grows cubically in key count and the core stalls inside body reading, before journal/policy/tool execution. 4) The host blocks awaiting effects on the port; killing/restarting the turn and replaying the same injected context can reproduce the same pathological call, giving persistent session unavailability rather than a one-off slow frame. No tool executes during the stall; impact is availability of the turn/core process.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent source signal, not a D-ref (none this round) and no kb-pack: the explicit done-list rescan inside the candidate loop in canon_one in core/protocol/src/body.rt, plus the absence of any key-count bound alongside MAX_ARGS, MAX_CALLS and MAX_LIST in the same file.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "8 parts across 44 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 0 match(es) on added lines (44 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798038368469,
+    "signature": "a0a0b6d5925893e09e9388ee019bf3c65c4af40843af5fe8b41cd1a9e18399e3"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 8,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (47 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "core/protocol/src/body.rt|security|Cubic-time canonicalisation of tool-call arguments in core/protocol/src/body.rt: canon_one selects object keys by repeat"
+    ],
+    "incumbentOnly": [
+      "core/protocol/src/body.rt|correctness|Canonicalisation copies number and string-escape spellings verbatim inside canon_one, so semantically identical batches ",
+      "core/protocol/src/body.rt|security|Algorithmic CPU exhaustion in protocol body parsing: canonical() is computed for every model.done and hook.result args v",
+      "core/protocol/src/body.rt|security|Repeated-batch guard compares raw representations, not values, despite PROTOCOL.md stating arguments are compared by val",
+      "core/protocol/src/session.rs|security|Session-layer oversize precheck for hook.result uses MAX_ARGS plus the rewritten args length as the bound for the follow",
+      "core/protocol/src/session.rt|correctness|The ModelDone oversize estimate hardcodes the why string as may_have_had_effects (26 chars) for every result row, but wh",
+      "core/protocol/src/session.rt|correctness|The default oversize branch in Session::event uses a fixed 131072-byte bound for every non-delta/non-ModelDone/non-HookR",
+      "core/turn/src/machine.rt|correctness|ack() for Then::End ignores the cancelled flag set by cancel() during journalling (all other Then variants check it). A ",
+      "core/turn/src/machine.rt|correctness|repeated() compares the pre-hook canonical args, but commit() runs the post-hook args. A before_tool hook that rewrites ",
+      "core/turn/src/machine.rt|correctness|run() treats an ends_turn tool as segment-closing only when it is non-read: `closed = !read`, and turn_tool_ran is only ",
+      "core/turn/src/machine.rt|security|Repeated-batch guard is evaluated only on pre-hook arguments and never rechecked after a before_tool hook rewrite. reply"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/forge-bot-5-d5f4e09ca3d0",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

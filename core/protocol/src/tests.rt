@@ -1,7 +1,9 @@
 // Origin: forge
 
+use crate::body::{self, Body};
 use crate::json;
 use crate::session::{Answer, Session};
+use forge_turn::types::Event;
 
 fn accepts(input: &[u8]) -> bool {
     json::parse(input).is_ok()
@@ -164,4 +166,39 @@ fn the_longest_delta_with_the_longest_run_id_stays_in_bounds()
         Answer::Reply(frames) => assert!(frames.len() == 1),
         _ => assert!(false),
     }
+}
+
+fn canonical_of(args: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"{\"stop\":\"end\",\"text\":\"x\",\"calls\":[{\"id\":\"a\",\"name\":\"t\",\"args\":");
+    payload.extend_from_slice(args);
+    payload.extend_from_slice(b"}]}");
+    let nodes = match json::parse(&payload) {
+        Ok(nodes) => nodes,
+        Err(_) => return Vec::new(),
+    };
+    match body::read(&payload, &nodes, b"model.done", 0) {
+        Body::Event(Event::ModelDone { calls, .. }, _) => match calls.first() {
+            Some(call) => call.args.canonical.clone(),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn canonical_arguments_compare_by_value_not_by_spelling()
+    panics_only_if { ⊤ }
+{
+    assert!(canonical_of(b"{\"n\":1}") == canonical_of(b"{\"n\":1.0}"));
+    assert!(canonical_of(b"{\"n\":1}") == canonical_of(b"{\"n\":1e0}"));
+    assert!(canonical_of(b"{\"n\":100}") == canonical_of(b"{\"n\":1e2}"));
+    assert!(canonical_of(b"{\"n\":-0}") == canonical_of(b"{\"n\":0.0}"));
+    assert!(canonical_of(b"{\"p\":\"a\"}") == canonical_of(b"{\"p\":\"\\u0061\"}"));
+    assert!(canonical_of(b"{\"p\":\"a/b\"}") == canonical_of(b"{\"p\":\"a\\/b\"}"));
+    assert!(canonical_of(b"{\"p\":\"a\\nb\"}") == canonical_of(b"{\"p\":\"a\\u000ab\"}"));
+    assert!(
+        canonical_of(b"{\"p\":\"\xf0\x9f\x98\x80\"}")
+            == canonical_of(b"{\"p\":\"\\ud83d\\ude00\"}")
+    );
 }

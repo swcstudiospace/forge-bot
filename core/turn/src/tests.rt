@@ -5,8 +5,8 @@
 
 use crate::machine::Machine;
 use crate::types::{
-    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Row, Source, Status, Tool,
-    Why,
+    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Reason, Row, Source, Status,
+    Tool, Why,
 };
 
 fn open(max_model_calls: u32) -> Event {
@@ -203,4 +203,119 @@ fn cancelling_in_the_model_hook_after_a_result_journals_one_note_then_ends()
     ));
     let ended = machine.step(Event::JournalAck { n: 3 });
     assert!(matches!(ended.first(), Some(Effect::TurnEnd { .. })));
+}
+
+fn path_args(json: &[u8]) -> Args {
+    let mut keys = Vec::new();
+    keys.push(bytes(b"path"));
+    Args { json: bytes(json), canonical: bytes(json), keys: Some(keys) }
+}
+
+fn tool_named(name: &[u8], ends_turn: bool) -> Tool {
+    Tool {
+        name: bytes(name),
+        class: Class::Read,
+        decision: Decision::Allow,
+        interruptible: false,
+        ends_turn,
+        required: vec![bytes(b"path")],
+    }
+}
+
+fn named_call(name: &[u8], id: &[u8], json: &[u8]) -> Call {
+    Call { id: bytes(id), name: bytes(name), args: path_args(json) }
+}
+
+#[test]
+fn an_ends_turn_read_closes_its_segment_and_a_cancel_in_its_end_journal_interrupts()
+    panics_only_if { ⊤ }
+{
+    let mut tools = Vec::new();
+    tools.push(tool_named(b"read", true));
+    tools.push(tool_named(b"list", false));
+    let opened = Event::Open {
+        config: Config {
+            tools,
+            before_model: false,
+            before_tool: false,
+            before_stop: false,
+            max_model_calls: 8,
+        },
+        unfinished: Vec::new(),
+    };
+    let mut machine = Machine::new();
+    assert!(machine.step(opened).is_empty());
+    assert!(machine.step(steering()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 0 }).len() == 1);
+    let calls = vec![
+        named_call(b"read", b"a1", b"{\"path\":\"x\"}"),
+        named_call(b"list", b"a2", b"{\"path\":\"y\"}"),
+    ];
+    let reply = Event::ModelDone { cut: false, empty_text: false, calls };
+    assert!(machine.step(reply).len() == 1);
+    let segment = machine.step(Event::JournalAck { n: 1 });
+    match segment.first() {
+        Some(Effect::ToolExecute { calls }) => assert!(calls.len() == 1),
+        _ => assert!(false),
+    }
+    let done = Event::ToolResult { id: bytes(b"a1"), ok: true };
+    assert!(machine.step(done).len() == 1);
+    assert!(machine.step(Event::Cancel).is_empty());
+    let noted = machine.step(Event::JournalAck { n: 2 });
+    assert!(matches!(
+        noted.first(),
+        Some(Effect::Journal { rows: [Row::Note { reason: Reason::Interrupted }], .. })
+    ));
+    let ended = machine.step(Event::JournalAck { n: 3 });
+    assert!(matches!(
+        ended.first(),
+        Some(Effect::TurnEnd { reason: Reason::Interrupted, .. })
+    ));
+}
+
+#[test]
+fn the_repeated_guard_judges_the_arguments_the_hook_committed()
+    panics_only_if { ⊤ }
+{
+    let mut tools = Vec::new();
+    tools.push(tool_named(b"read", false));
+    let opened = Event::Open {
+        config: Config {
+            tools,
+            before_model: false,
+            before_tool: true,
+            before_stop: false,
+            max_model_calls: 8,
+        },
+        unfinished: Vec::new(),
+    };
+    let mut machine = Machine::new();
+    assert!(machine.step(opened).is_empty());
+    assert!(machine.step(steering()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 0 }).len() == 1);
+    let rewrite = || Event::HookResult { stop: false, args: Some(path_args(b"{\"path\":\"same\"}")) };
+    let first = Event::ModelDone { cut: false, empty_text: false, calls: vec![named_call(b"read", b"a1", b"{\"path\":\"v1\"}")] };
+    assert!(machine.step(first).len() == 1);
+    assert!(machine.step(rewrite()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 1 }).len() == 1);
+    assert!(machine.step(Event::ToolResult { id: bytes(b"a1"), ok: true }).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 2 }).len() == 1);
+    let second = Event::ModelDone { cut: false, empty_text: false, calls: vec![named_call(b"read", b"a2", b"{\"path\":\"v2\"}")] };
+    assert!(machine.step(second).len() == 1);
+    assert!(machine.step(rewrite()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 3 }).len() == 1);
+    assert!(machine.step(Event::ToolResult { id: bytes(b"a2"), ok: true }).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 4 }).len() == 1);
+    let third = Event::ModelDone { cut: false, empty_text: false, calls: vec![named_call(b"read", b"a3", b"{\"path\":\"v3\"}")] };
+    assert!(machine.step(third).len() == 1);
+    assert!(machine.step(rewrite()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 5 }).len() == 1);
+    let results = machine.step(Event::JournalAck { n: 6 });
+    assert!(matches!(
+        results.first(),
+        Some(Effect::Journal {
+            rows: [Row::Result { status: Status::NotExecuted(Why::Repeated), .. }],
+            ..
+        })
+    ));
 }

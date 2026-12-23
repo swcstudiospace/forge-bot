@@ -176,18 +176,56 @@ impl Session {
                 }
                 frame_len(b"journal.append", run_id, u64::MAX, rows_len) > MAX_FRAME
             }
-            Event::HookResult { args: Some(args) } => {
-                // A hook frame repeats one call; the journal append that follows repeats
-                // the whole batch (at most MAX_ARGS once rewritten) plus this args.
-                let bound = MAX_ARGS.saturating_add(args.json.len()).saturating_add(8192);
+            Event::HookResult { args: Some(_) } => {
+                // This step's frames repeat at most the batch as committed: a rewrite that
+                // would take it past MAX_ARGS is settled as bad_arguments by the machine and
+                // its own args are never written, and an accepted rewrite keeps the batch at
+                // most MAX_ARGS. So the bound is that batch plus per-call overhead, with no
+                // addition for the proposed args themselves.
+                let bound = MAX_ARGS
+                    .saturating_add(
+                        body::MAX_CALLS
+                            .saturating_mul(body::MAX_NAME.saturating_mul(2).saturating_add(128)),
+                    )
+                    .saturating_add(8192);
                 frame_len(b"journal.append", run_id, u64::MAX, bound) > MAX_FRAME
                     || frame_len(b"hook.invoke", run_id, u64::MAX, bound) > MAX_FRAME
             }
             _ => {
-                // Input, result, note, unfinished and turn.end frames carry only ids and
-                // names: at most 256 entries of at most 128 bytes each plus templates is
-                // well under this bound, so they are refused here too, not after stepping.
-                frame_len(b"journal.append", run_id, u64::MAX, 131_072) > MAX_FRAME
+                // Bound from the queues this step can actually write: the batch as committed
+                // (at most MAX_ARGS of args, MAX_CALLS calls of at most MAX_NAME each for id
+                // and name), the machine's actual queue (count and id bytes), and this
+                // event's own unfinished rows or new input id. That covers the largest frame
+                // any such step emits (assistant+results, a tool segment, admitted inputs,
+                // unfinished results, or turn.end unadmitted) and stays under MAX_FRAME.
+                let (queued_count, queued_bytes) = self.machine.queued_stats();
+                let mut extra: usize = 0;
+                match &event {
+                    Event::Open { unfinished, .. } => {
+                        for one in unfinished {
+                            extra = extra
+                                .saturating_add(one.id.len())
+                                .saturating_add(one.name.len())
+                                .saturating_add(96);
+                        }
+                    }
+                    Event::Input(input) => {
+                        extra = extra
+                            .saturating_add(input.id.len())
+                            .saturating_add(64);
+                    }
+                    _ => {}
+                }
+                let bound = MAX_ARGS
+                    .saturating_add(
+                        body::MAX_CALLS
+                            .saturating_mul(body::MAX_NAME.saturating_mul(2).saturating_add(128)),
+                    )
+                    .saturating_add(queued_bytes)
+                    .saturating_add(queued_count.saturating_mul(64))
+                    .saturating_add(extra)
+                    .saturating_add(8192);
+                frame_len(b"journal.append", run_id, u64::MAX, bound) > MAX_FRAME
             }
         };
         if oversize {
