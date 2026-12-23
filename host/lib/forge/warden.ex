@@ -1,0 +1,131 @@
+# Origin: forge
+defmodule Forge.Warden do
+  @moduledoc """
+  Keeps one session running (SPEC section 8.2).
+
+  A session that dies is started again after a delay that doubles from the first to the last bound.
+  The count that gives a session up is in its journal, so a restart of the host does not forget it
+  and a session that was given up stays down. A session whose journal cannot be trusted is not
+  started at all.
+  """
+
+  use GenServer, restart: :temporary
+
+  alias Forge.{Journal, Lease, Session}
+
+  @doc false
+  def start_link({config, id}),
+    do: GenServer.start_link(__MODULE__, {config, id}, name: name(config, id))
+
+  @doc false
+  def name(config, id), do: {:via, Registry, {config.registry, id}}
+
+  @impl true
+  def init({config, id}) do
+    Process.flag(:trap_exit, true)
+
+    {:ok, %{config: config, id: id, session: nil, down: nil, attempts: 0}, {:continue, :start}}
+  end
+
+  @impl true
+  def handle_continue(:start, state), do: {:noreply, start(state)}
+
+  @impl true
+  def handle_call(:session, _from, %{down: nil, session: nil} = state),
+    do: {:reply, {:error, :restarting}, state}
+
+  def handle_call(:session, _from, %{down: nil, session: session} = state),
+    do: {:reply, {:ok, session}, state}
+
+  def handle_call(:session, _from, %{down: down} = state),
+    do: {:reply, {:error, down}, state}
+
+  # An operator's decision, and the only way back for a session that is down.
+  def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
+
+  def handle_call(:revive, _from, %{down: :gave_up} = state) do
+    case record_revival(Path.join(state.config.root, state.id)) do
+      :ok -> {:reply, :ok, start(%{state | down: nil, attempts: 0})}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  # Whatever kept it from starting may be gone. If not, it goes down again for the same reason.
+  def handle_call(:revive, _from, state) do
+    state = start(%{state | down: nil, attempts: 0})
+
+    case state.down do
+      nil -> {:reply, :ok, state}
+      down -> {:reply, {:error, down}, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:start, %{session: nil, down: nil} = state), do: {:noreply, start(state)}
+
+  def handle_info({:stable, session}, %{session: session} = state),
+    do: {:noreply, %{state | attempts: 0}}
+
+  def handle_info({:EXIT, session, reason}, %{session: session} = state) do
+    state = %{state | session: nil}
+
+    case reason do
+      clean when clean in [:normal, :shutdown] -> {:stop, :normal, state}
+      _failure -> {:noreply, retry(state)}
+    end
+  end
+
+  # A session that failed while starting is told of by `start_link`'s answer.
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, %{session: nil}), do: :ok
+
+  def terminate(_reason, %{session: session}) do
+    GenServer.stop(session, :shutdown)
+  catch
+    :exit, _already_gone -> :ok
+  end
+
+  # The warden lives on, so the lease is given up however this ends.
+  defp record_revival(dir) do
+    with {:ok, lease} <- Lease.acquire(dir) do
+      try do
+        with {:ok, journal, _commits} <- Journal.open(dir, lease) do
+          result = Journal.commit(journal, [%{"kind" => "revived"}])
+          Journal.close(journal)
+
+          case result do
+            {:ok, _journal, _commit} -> :ok
+            {:error, reason} -> {:error, reason}
+          end
+        end
+      after
+        Lease.release(lease)
+      end
+    end
+  end
+
+  defp start(state) do
+    case Session.start_link({state.config, state.id, self()}) do
+      {:ok, session} -> %{state | session: session}
+      {:error, reason} when reason in [:gave_up, :corrupt, :locked] -> %{state | down: reason}
+      {:error, _reason} -> retry(state)
+    end
+  end
+
+  # A session that keeps dying while at rest never reaches the count in its journal, so there is
+  # also a count here.
+  defp retry(state) do
+    attempts = state.attempts + 1
+
+    if attempts > state.config.max_failures + 1 do
+      %{state | attempts: attempts, down: :crashed}
+    else
+      {first, last} = state.config.backoff
+      delay = min(first * Integer.pow(2, attempts - 1), last)
+      Process.send_after(self(), :start, delay)
+      %{state | attempts: attempts}
+    end
+  end
+end

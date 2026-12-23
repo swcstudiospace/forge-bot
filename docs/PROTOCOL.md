@@ -1,6 +1,6 @@
 # Core protocol, version 1
 
-How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 and 5 built.
+How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 to 6 built.
 
 ## Frames
 
@@ -28,7 +28,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 
 | `type` | Body | Meaning |
 |---|---|---|
-| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished` | Starts the turn |
+| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished`, `queued`, `resume` | Starts the turn |
 | `input` | `id`, `lane`, `source`, `content` | Something for the turn |
 | `model.delta` | `content` | Part of a reply |
 | `model.done` | `stop`, and optionally `text`, `calls`, `usage` | The reply |
@@ -39,7 +39,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `hook.result` | `stop`, and for `before_tool` optionally `args` | |
 | `cancel` | empty | Ends the turn |
 
-- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice.
+- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides.
 - **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
 

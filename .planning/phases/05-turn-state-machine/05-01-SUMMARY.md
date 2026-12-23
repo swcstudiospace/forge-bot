@@ -12,7 +12,7 @@ Built as planned. Checked on the Forge server (no AVX2), 24 December 2026 (Sydne
 Choices that SPEC left open:
 
 - Journal rows carry ids, names, arguments and statuses, never message text or tool output, so no effect outgrows a frame. The host already holds the bytes.
-- A reply cut for length is asked for again, at most twice in a row.
+- A reply cut for length with calls is asked for again, at most twice in a row; with none, the turn ends.
 - A tool that the policy does not name is denied.
 - `tool.interrupt` is a new effect, added to SPEC section 4.
 - Arguments are checked for being an object with the required names. Full schema validation comes with the tools.

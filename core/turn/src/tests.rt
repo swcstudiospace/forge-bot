@@ -14,7 +14,7 @@ fn open(max_model_calls: u32) -> Event {
         before_stop: false,
         max_model_calls,
     };
-    Event::Open { config, unfinished: Vec::new() }
+    Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: false }
 }
 
 fn steering() -> Event {
@@ -55,4 +55,21 @@ fn nothing_follows_the_end()
     assert!(matches!(ended.first(), Some(Effect::TurnEnd { .. })));
     let later = machine.step(steering());
     assert!(matches!(later.first(), Some(Effect::Refused(_))));
+}
+
+#[test]
+fn a_resumed_turn_asks_the_model_at_once()
+    panics_only_if { ⊤ }
+{
+    let config = Config {
+        tools: Vec::new(),
+        before_model: false,
+        before_tool: false,
+        before_stop: false,
+        max_model_calls: 4,
+    };
+    let mut machine = Machine::new();
+    let effects = machine
+        .step(Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: true });
+    assert!(matches!(effects.first(), Some(Effect::ModelRequest { .. })));
 }

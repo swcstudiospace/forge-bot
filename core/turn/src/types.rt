@@ -77,6 +77,8 @@ pub struct Unfinished {
     pub id: Vec<u8>,
     pub name: Vec<u8>,
     pub started: bool,
+    /// Whether it succeeded, when the host recorded that before the process ended.
+    pub ok: Option<bool>,
 }
 
 /// Something queued for the turn. The host keeps its content.
@@ -89,7 +91,9 @@ pub struct Input {
 
 #[derive(Drop)]
 pub enum Event {
-    Open { config: Config, unfinished: Vec<Unfinished> },
+    /// `queued` is what the host still holds for the session, and `resume` says that the model
+    /// has not yet answered the last rows.
+    Open { config: Config, unfinished: Vec<Unfinished>, queued: Vec<Input>, resume: bool },
     Input(Input),
     ModelDelta,
     ModelDone { cut: bool, empty_text: bool, calls: Vec<Call> },

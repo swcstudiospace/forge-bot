@@ -55,6 +55,8 @@ enum Then {
     AfterStep(bool),
     End(Reason),
     Wait,
+    /// The model has yet to answer the rows.
+    Resume,
 }
 
 #[derive(Drop)]
@@ -261,7 +263,9 @@ impl Machine {
     fn on(&mut self, phase: Phase, event: Event) -> Phase {
         match phase {
             Phase::New => match event {
-                Event::Open { config, unfinished } => self.open(config, unfinished),
+                Event::Open { config, unfinished, queued, resume } => {
+                    self.open(config, unfinished, queued, resume)
+                }
                 _ => self.refuse(Refusal::NotOpen, Phase::New),
             },
             Phase::Ended => self.refuse(Refusal::TurnOver, Phase::Ended),
@@ -297,20 +301,42 @@ impl Machine {
         phase
     }
 
-    fn open(&mut self, config: Config, unfinished: Vec<Unfinished>) -> Phase {
+    fn open(
+        &mut self,
+        config: Config,
+        unfinished: Vec<Unfinished>,
+        queued: Vec<Input>,
+        resume: bool,
+    ) -> Phase {
         self.config = config;
+        // The queue is whole before anything is admitted, so that each input waits for its lane.
+        // Inputs past the limit stay with the host, which holds every one of them.
+        for input in queued {
+            let _ = self.enqueue(input);
+        }
         if unfinished.is_empty() {
-            return Phase::Idle;
+            return if resume { self.resume() } else { self.from_idle() };
         }
         // What an earlier process left without a result is reported, and never run by itself.
         let mut rows = Vec::new();
         for call in unfinished {
-            let Unfinished { id, name, started } = call;
-            let status = if started { Status::Unknown } else { Status::NotExecuted(Why::Skipped) };
+            let Unfinished { id, name, started, ok } = call;
+            let status = match ok {
+                Some(true) => Status::Ok,
+                Some(false) => Status::Failed,
+                None if started => Status::Unknown,
+                None => Status::NotExecuted(Why::Skipped),
+            };
             rows.push(Row::Result { id, name, status });
         }
         self.on_result = true;
-        self.journal(rows, Then::Wait)
+        self.journal(rows, if resume { Then::Resume } else { Then::Wait })
+    }
+
+    /// Asks the model to answer what is already journalled, with any steering that waits.
+    fn resume(&mut self) -> Phase {
+        let rows = self.admit(Wave::Now);
+        self.start_model(rows)
     }
 
     fn journal(&mut self, rows: Vec<Row>, then: Then) -> Phase {
@@ -585,6 +611,13 @@ impl Machine {
                             self.end(Reason::Interrupted)
                         } else {
                             self.after_step(calls)
+                        }
+                    }
+                    Then::Resume => {
+                        if self.cancelled {
+                            self.end(Reason::Interrupted)
+                        } else {
+                            self.resume()
                         }
                     }
                     Then::Wait => {

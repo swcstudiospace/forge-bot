@@ -1,0 +1,19 @@
+# Origin: forge
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+# Whole turns through the host and the real core, killed at each commit (docs/SPEC.md section 8).
+# It is under core/ because it needs a Rattle compiler.
+elixir_test(
+    name = "session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:forge_core"],
+    tests = ["test/session_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = ["test/session_test.exs"],
+    tests = ["//toolchain:format_check.exs"],
+)

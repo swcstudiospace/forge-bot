@@ -24,5 +24,6 @@ A pull request merges only with every check green and a Muse review of 5/5. Ever
 
 - [Specification](docs/SPEC.md)
 - [Core protocol](docs/PROTOCOL.md)
+- [The host: journal and recovery](docs/HOST.md)
 - [Roadmap: 6 milestones, 25 phases](.planning/ROADMAP.md)
 - [Requirements](.planning/REQUIREMENTS.md)
