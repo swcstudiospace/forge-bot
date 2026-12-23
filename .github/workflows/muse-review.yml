@@ -87,8 +87,9 @@ concurrency:
 jobs:
   muse-review:
     name: Ultrathink Muse Review
-    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # CI_REVIEW_RUNNER names self-hosted runners while hosted ones are unavailable. They are apart from
+    # CI_RUNNER's, because this job waits for the other checks and must not hold the runners they need.
+    runs-on: ${{ vars.CI_REVIEW_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
