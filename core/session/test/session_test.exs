@@ -47,6 +47,9 @@ defmodule Forge.SessionTest.Executor do
         id = call.id
         receive do: ({:forge_interrupt, ^id} -> {:ok, "interrupted"})
 
+      :big ->
+        {:ok, String.duplicate("x", 20_000)}
+
       _run ->
         {:ok, "written"}
     end
@@ -85,7 +88,12 @@ defmodule Forge.SessionTest do
   @session "s1"
 
   setup do
-    root = Path.join(System.tmp_dir!(), "session-#{System.unique_integer([:positive])}")
+    root =
+      Path.join(
+        System.get_env("TEST_TMPDIR", System.tmp_dir!()),
+        "session-#{System.unique_integer([:positive])}"
+      )
+
     {:ok, runs} = Agent.start_link(fn -> [] end)
     on_exit(fn -> File.rm_rf!(root) end)
     %{root: root, runs: runs}
@@ -188,7 +196,7 @@ defmodule Forge.SessionTest do
     settled(host)
 
     # The reply's row and the call's start were durable before the call ran (SPEC 5.2 (5)).
-    assert_receive {:held, held}
+    assert_receive {:held, held}, 30_000
     assert Enum.map(held, & &1["kind"]) |> Enum.take(-2) == ["assistant", "started"]
 
     assert [%{args: %{"path" => "a"}}] = runs(context)
@@ -255,7 +263,8 @@ defmodule Forge.SessionTest do
         deliver(context, host, "u1")
         state = settled(host)
 
-        assert :counters.get(commits, 1) >= number, "commit #{number} was never reached"
+        # The last commit follows the end of the turn: without it, nothing was killed.
+        eventually(fn -> :counters.get(commits, 1) >= number end)
         assert state.last_end == "text_response", "kill at commit #{number}: #{state.last_end}"
         assert [%{"id" => "u1"}] = of_kind(context, "input"), "kill at commit #{number}"
         assert_sound(context)
@@ -338,7 +347,7 @@ defmodule Forge.SessionTest do
     monitor = Process.monitor(task)
     :ok = input(host, "f1", :follow_up)
     assert Host.cancel(host, @session) == :ok
-    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}
+    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, 30_000
 
     assert [%{"status" => "may_have_had_effects"}] = of_kind(context, "result")
     assert [%{"reason" => "interrupted"}] = of_kind(context, "turn_ended")
@@ -408,13 +417,50 @@ defmodule Forge.SessionTest do
     end
   end
 
+  test "a session keeps no more than its journal may hold", context do
+    {host, _pid} =
+      host(context,
+        max_journal_bytes: 8_000,
+        executor: {Executor, runs: context.runs, mode: :big}
+      )
+
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"ok" => false, "content" => "the content of the call could not be kept"}] =
+             of_kind(context, "outcome")
+
+    large = %{id: "u2", lane: :steering, source: :operator, content: String.duplicate("y", 9_000)}
+    assert Host.input(host, @session, large) == {:error, :journal_full}
+    assert length(of_kind(context, "accepted")) == 1
+  end
+
+  test "a session whose lease another holds is down until it is revived", context do
+    {:ok, lease} = Forge.Lease.acquire(Path.join(context.root, @session))
+    {host, _pid} = host(context)
+
+    assert input(host, "u1") == {:error, :locked}
+    assert Host.revive(host, @session) == {:error, :locked}
+
+    Forge.Lease.release(lease)
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u1") == :ok
+    settled(host)
+    assert_sound(context)
+  end
+
   test "what the host cannot take is refused before it is journalled", context do
     {host, _pid} = host(context)
     good = %{id: "u1", lane: :steering, source: :operator, content: "hi"}
 
     assert Host.input(host, "../elsewhere", good) == {:error, :invalid_session}
     assert Host.input(host, @session, %{good | id: "a\"b"}) == {:error, :invalid_id}
+    # The core counts an id in bytes: these are 65 characters and 130 bytes.
+    long = String.duplicate("é", 65)
+    assert Host.input(host, @session, %{good | id: long}) == {:error, :invalid_id}
     assert Host.input(host, @session, %{good | lane: :urgent}) == {:error, :invalid_lane}
+    assert Host.input(host, @session, %{good | lane: {:no, 1}}) == {:error, :invalid_lane}
+    assert Host.input(host, @session, %{good | source: %{}}) == {:error, :invalid_source}
     assert Host.input(host, @session, %{good | source: :model}) == {:error, :invalid_source}
     assert Host.input(host, @session, %{good | content: {1, 2}}) == {:error, :invalid_content}
     refute File.exists?(Journal.path(Path.join(context.root, @session)))

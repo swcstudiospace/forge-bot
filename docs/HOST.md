@@ -49,7 +49,7 @@ A call that started is never run again. It is reported `unknown`, or `ok` or `fa
 
 ## Restarts
 
-A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Forge.Host.revive/2` does.
+A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Forge.Host.revive/2` does. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused.
 
 At boot, only a journal that shows unfinished work from the last 24 hours starts its session, one at a time.
 
@@ -59,4 +59,4 @@ At boot, only a journal that shows unfinished work from the last 24 hours starts
 - A turn that is taken up at its limit of model calls may make one more request.
 - Model deltas go from the provider to the subscribers and do not pass through the core.
 - A call that is cancelled has its task killed. Whatever that task started outside the BEAM is the executor's to stop.
-- The journal is read whole when a session starts.
+- The journal is read whole when a session starts, and nothing is ever removed from it until compaction is built. `max_journal_bytes` (256 MiB) bounds it: a full session refuses new inputs, and content that does not fit is not kept.

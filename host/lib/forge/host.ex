@@ -6,6 +6,7 @@ defmodule Forge.Host do
   Options: `name` (an atom), `root` (the directory of the sessions), `core` (from
   `Forge.Core.command/1`), `tools`, `max_model_calls`, `provider`, `executor`, `approver` and
   `hooks` (each `{module, opts}`), `hook_points`, and the limits below with their defaults.
+  `max_journal_bytes` bounds what one session keeps.
   """
 
   use Supervisor
@@ -15,6 +16,7 @@ defmodule Forge.Host do
   @defaults %{
     tools: [],
     max_model_calls: 50,
+    max_journal_bytes: 268_435_456,
     approver: {Forge.Host.Refuse, nil},
     hooks: {nil, nil},
     hook_points: [],
@@ -72,8 +74,8 @@ defmodule Forge.Host do
   def input(host, session, %{id: id, lane: lane, source: source, content: content}) do
     input = %{
       "id" => id,
-      "lane" => to_string(lane),
-      "source" => to_string(source),
+      "lane" => word(lane),
+      "source" => word(source),
       "content" => content
     }
 
@@ -91,7 +93,10 @@ defmodule Forge.Host do
   @spec resume(atom(), String.t()) :: :ok | {:error, term()}
   def resume(host, session), do: with_session(host, session, :resume)
 
-  @doc "Takes back the decision to give a session up."
+  @doc """
+  Starts a session again that was given up or that could not be started. A journal that is damaged
+  stays refused.
+  """
   @spec revive(atom(), String.t()) :: :ok | {:error, term()}
   def revive(host, session) do
     with :ok <- valid_session(session),
@@ -191,7 +196,9 @@ defmodule Forge.Host do
   defp valid(session, %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
     with :ok <- valid_session(session) do
       cond do
-        not (is_binary(id) and Regex.match?(~r/\A[^"\\\x00-\x1F]{1,128}\z/u, id)) ->
+        # The core counts an id in bytes.
+        not (is_binary(id) and byte_size(id) in 1..128 and String.valid?(id) and
+                 not String.match?(id, ~r/["\\\x00-\x1F]/)) ->
           {:error, :invalid_id}
 
         lane not in @lanes ->
@@ -208,6 +215,10 @@ defmodule Forge.Host do
       end
     end
   end
+
+  # A lane or a source is an atom or a string. Anything else is left to be refused.
+  defp word(value) when is_atom(value), do: Atom.to_string(value)
+  defp word(value), do: value
 
   # The session names a directory.
   defp valid_session(session) do

@@ -83,18 +83,9 @@ defmodule Forge.Session do
 
   @impl true
   def handle_call({:input, input}, from, state) do
-    state = commit(state, [Map.put(input, "kind", "accepted")])
-    # The input is durable: the caller need not wait for what follows from it.
-    GenServer.reply(from, :ok)
-
-    state =
-      cond do
-        is_nil(state.core) -> work(state)
-        room?(state, input["id"]) -> state |> send_input(input) |> settle()
-        true -> state
-      end
-
-    {:noreply, state}
+    if room_in_journal?(state, input["content"]),
+      do: accept(input, from, state),
+      else: {:reply, {:error, :journal_full}, state}
   end
 
   def handle_call(:cancel, _from, %{core: nil} = state), do: {:reply, :ok, state}
@@ -155,6 +146,22 @@ defmodule Forge.Session do
       Journal.close(state.journal)
       Lease.release(state.lease)
     end
+  end
+
+  # The input is durable before the caller hears of it.
+  defp accept(input, from, state) do
+    state = commit(state, [Map.put(input, "kind", "accepted")])
+    # The input is durable: the caller need not wait for what follows from it.
+    GenServer.reply(from, :ok)
+
+    state =
+      cond do
+        is_nil(state.core) -> work(state)
+        room?(state, input["id"]) -> state |> send_input(input) |> settle()
+        true -> state
+      end
+
+    {:noreply, state}
   end
 
   # With no core running: takes up what the journal still holds, or comes to rest.
@@ -377,25 +384,13 @@ defmodule Forge.Session do
       end
 
     {ok, content} =
-      if kept?(content),
+      if kept?(state, content),
         do: {ok, content},
         else: {false, "the content of the call could not be kept"}
 
     state
     |> commit([%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}])
     |> drive([{"tool.result", %{"id" => id, "ok" => ok, "content" => ""}}])
-  end
-
-  defp model_failed(state, message) do
-    Logger.warning("session #{state.id}: no reply from the model: #{inspect(message)}")
-    drive(state, [{"model.error", %{}}])
-  end
-
-  # Whether the journal can hold it: it has a JSON form, of a bounded size.
-  defp kept?(content) do
-    byte_size(JSON.encode!(content)) <= @max_kept
-  rescue
-    _error -> false
   end
 
   # A question that cannot be answered is a refusal.
@@ -420,6 +415,28 @@ defmodule Forge.Session do
     drive(state, [{"hook.result", body}])
   end
 
+  defp model_failed(state, message) do
+    Logger.warning("session #{state.id}: no reply from the model: #{inspect(message)}")
+    drive(state, [{"model.error", %{}}])
+  end
+
+  # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
+  defp kept?(state, content) do
+    case json_size(content) do
+      nil -> false
+      size -> size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes
+    end
+  end
+
+  defp room_in_journal?(state, content),
+    do: state.journal.size + (json_size(content) || 0) <= state.config.max_journal_bytes
+
+  defp json_size(content) do
+    byte_size(JSON.encode!(content))
+  rescue
+    _error -> nil
+  end
+
   # A call that is cut here may have had effects, which the core's row says.
   defp stop_tasks(state) do
     for {_ref, {_kind, _meta, task}} <- state.tasks, do: Task.shutdown(task, :brutal_kill)
@@ -434,7 +451,7 @@ defmodule Forge.Session do
     with true <- Enum.all?(asked, &match?(%{name: _, args: _}, &1)),
          calls = identified(asked, state.projection.turn),
          true <- length(calls) <= @max_calls and args_bytes(calls) <= @max_args,
-         true <- kept?(text_of(reply)) do
+         true <- kept?(state, text_of(reply)) do
       {:ok, done_body(stop, text_of(reply), calls)}
     else
       false -> {:error, "a reply that the turn cannot take"}

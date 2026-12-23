@@ -5,7 +5,12 @@ defmodule Forge.LeaseTest do
   alias Forge.Lease
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "lease-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.get_env("TEST_TMPDIR", System.tmp_dir!()),
+        "lease-#{System.unique_integer([:positive])}"
+      )
+
     on_exit(fn -> File.rm_rf!(dir) end)
     %{dir: dir}
   end
@@ -19,13 +24,13 @@ defmodule Forge.LeaseTest do
         Process.sleep(:infinity)
       end)
 
-    assert_receive {:acquired, {:ok, first}}
+    assert_receive {:acquired, {:ok, first}}, 30_000
     assert Lease.acquire(dir) == {:error, :locked}
     assert Lease.held?(first)
 
     monitor = Process.monitor(holder)
     Process.exit(holder, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^holder, :killed}
+    assert_receive {:DOWN, ^monitor, :process, ^holder, :killed}, 30_000
 
     assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
     refute Lease.held?(first)

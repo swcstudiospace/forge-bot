@@ -40,7 +40,9 @@ defmodule Forge.Warden do
   def handle_call(:session, _from, %{down: down} = state),
     do: {:reply, {:error, down}, state}
 
-  # An operator's decision, and the only way back for a session that was given up.
+  # An operator's decision, and the only way back for a session that is down.
+  def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
+
   def handle_call(:revive, _from, %{down: :gave_up} = state) do
     dir = Path.join(state.config.root, state.id)
 
@@ -55,7 +57,15 @@ defmodule Forge.Warden do
     end
   end
 
-  def handle_call(:revive, _from, state), do: {:reply, :ok, state}
+  # Whatever kept it from starting may be gone. If not, it goes down again for the same reason.
+  def handle_call(:revive, _from, state) do
+    state = start(%{state | down: nil, attempts: 0})
+
+    case state.down do
+      nil -> {:reply, :ok, state}
+      down -> {:reply, {:error, down}, state}
+    end
+  end
 
   @impl true
   def handle_info(:start, %{session: nil, down: nil} = state), do: {:noreply, start(state)}

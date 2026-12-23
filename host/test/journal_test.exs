@@ -5,7 +5,12 @@ defmodule Forge.JournalTest do
   alias Forge.{Journal, Lease}
 
   setup do
-    dir = Path.join(System.tmp_dir!(), "journal-#{System.unique_integer([:positive])}")
+    dir =
+      Path.join(
+        System.get_env("TEST_TMPDIR", System.tmp_dir!()),
+        "journal-#{System.unique_integer([:positive])}"
+      )
+
     on_exit(fn -> File.rm_rf!(dir) end)
     {:ok, lease} = Lease.acquire(dir)
     %{dir: dir, lease: lease}

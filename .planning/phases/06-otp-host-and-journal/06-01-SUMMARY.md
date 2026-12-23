@@ -6,8 +6,8 @@ Built as planned. Checked on the Forge server (no AVX2), 24 December 2026 (Sydne
 |---|---|
 | `toolchain/test.sh`: the core with its proofs and Rattle tests | Passes |
 | `core/conformance`: transcripts against the core under QEMU | Passes, with two new ones for `queued`, `resume` and recorded outcomes |
-| `core/session`: whole turns, the core and the session killed before and after each of a turn's commits | Passes, 8 runs in a row |
-| `host`: journal, lease and projection | Passes, 8 runs in a row |
+| `core/session`: whole turns, the core and the session killed before and after each of a turn's commits | Passes, 20 runs in a row |
+| `host`: journal, lease and projection | Passes, 20 runs in a row |
 
 Choices that SPEC left open:
 
