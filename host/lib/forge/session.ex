@@ -232,6 +232,11 @@ defmodule Forge.Session do
 
   defp drive(state, [{type, body} | events]) do
     case Core.step(state.core, type, body) do
+      {:ok, [%{type: "error", body: %{"reason" => reason}}], core}
+      when type in ["model.done", "hook.result"] and
+             reason in ["invalid_event", "invalid_json"] ->
+        refused(%{state | core: core}, type, reason, events)
+
       {:ok, effects, core} ->
         {state, more} =
           Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
@@ -245,6 +250,16 @@ defmodule Forge.Session do
         exit({:core, reason})
     end
   end
+
+  # What a model or a hook wrote can be past the core's limits, such as arguments nested too deep.
+  # The core changes nothing when it refuses, so the step is answered as failed.
+  defp refused(state, "model.done", reason, events) do
+    Logger.warning("session #{state.id}: the core refused the model's reply: #{reason}")
+    drive(%{state | reply: nil}, [{"model.error", %{}} | events])
+  end
+
+  defp refused(state, "hook.result", _reason, events),
+    do: drive(state, [{"hook.result", %{"stop" => true}} | events])
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))

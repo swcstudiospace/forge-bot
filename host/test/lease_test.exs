@@ -39,6 +39,7 @@ defmodule Forge.LeaseTest do
   test "a released lease is free, and its epoch is not used again", %{dir: dir} do
     {:ok, first} = Lease.acquire(dir)
     Lease.release(first)
+    refute Lease.held?(first)
 
     assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
     refute Lease.held?(first)

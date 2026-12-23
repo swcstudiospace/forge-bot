@@ -44,15 +44,8 @@ defmodule Forge.Warden do
   def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
 
   def handle_call(:revive, _from, %{down: :gave_up} = state) do
-    dir = Path.join(state.config.root, state.id)
-
-    with {:ok, lease} <- Lease.acquire(dir),
-         {:ok, journal, _commits} <- Journal.open(dir, lease),
-         {:ok, journal, _commit} <- Journal.commit(journal, [%{"kind" => "revived"}]) do
-      Journal.close(journal)
-      Lease.release(lease)
-      {:reply, :ok, start(%{state | down: nil, attempts: 0})}
-    else
+    case record_revival(Path.join(state.config.root, state.id)) do
+      :ok -> {:reply, :ok, start(%{state | down: nil, attempts: 0})}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
@@ -92,6 +85,25 @@ defmodule Forge.Warden do
     GenServer.stop(session, :shutdown)
   catch
     :exit, _already_gone -> :ok
+  end
+
+  # The warden lives on, so the lease is given up however this ends.
+  defp record_revival(dir) do
+    with {:ok, lease} <- Lease.acquire(dir) do
+      try do
+        with {:ok, journal, _commits} <- Journal.open(dir, lease) do
+          result = Journal.commit(journal, [%{"kind" => "revived"}])
+          Journal.close(journal)
+
+          case result do
+            {:ok, _journal, _commit} -> :ok
+            {:error, reason} -> {:error, reason}
+          end
+        end
+      after
+        Lease.release(lease)
+      end
+    end
   end
 
   defp start(state) do

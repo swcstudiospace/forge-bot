@@ -20,7 +20,7 @@ defmodule Forge.Lease do
     with :ok <- File.mkdir_p(dir) do
       current = highest(dir)
 
-      if current > 0 and alive?(holder(dir, current)) do
+      if current > 0 and not released?(dir, current) and alive?(holder(dir, current)) do
         {:error, :locked}
       else
         claim(dir, current + 1)
@@ -28,15 +28,17 @@ defmodule Forge.Lease do
     end
   end
 
-  @doc "Whether no one has taken a later lease."
+  @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  def held?(%__MODULE__{dir: dir, epoch: epoch}),
-    do: File.exists?(file(dir, epoch)) and not File.exists?(file(dir, epoch + 1))
+  def held?(%__MODULE__{dir: dir, epoch: epoch}) do
+    File.exists?(file(dir, epoch)) and not released?(dir, epoch) and
+      not File.exists?(file(dir, epoch + 1))
+  end
 
   @doc "Gives the lease up. The file stays, so that the epoch is never used again."
   @spec release(t()) :: :ok
   def release(%__MODULE__{dir: dir, epoch: epoch}) do
-    _ = File.write(file(dir, epoch), JSON.encode!(%{"released" => true}))
+    _ = File.write(released(dir, epoch), "")
     :ok
   end
 
@@ -70,9 +72,16 @@ defmodule Forge.Lease do
 
   # The newest file is enough to number the next one.
   defp prune(dir, epoch) do
-    for old <- epochs(dir), old < epoch - 1, do: File.rm(file(dir, old))
+    for old <- epochs(dir), old < epoch - 1 do
+      _ = File.rm(file(dir, old))
+      _ = File.rm(released(dir, old))
+    end
+
     :ok
   end
+
+  defp released(dir, epoch), do: file(dir, epoch) <> ".released"
+  defp released?(dir, epoch), do: File.exists?(released(dir, epoch))
 
   defp file(dir, epoch), do: Path.join(dir, "lease.#{epoch}")
 
@@ -102,7 +111,7 @@ defmodule Forge.Lease do
     end
   end
 
-  defp alive?(_released_or_unreadable), do: false
+  defp alive?(_unreadable), do: false
 
   # The 22nd field of /proc/<pid>/stat, counted after the name, which may hold spaces.
   defp start_time(os_pid) do

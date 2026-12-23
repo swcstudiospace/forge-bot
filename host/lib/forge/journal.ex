@@ -44,16 +44,21 @@ defmodule Forge.Journal do
 
     with {:ok, bytes} <- contents(file),
          {:ok, commits, size} <- parse(bytes),
-         {:ok, fd} <- :file.open(file, [:read, :write, :raw, :binary]),
-         :ok <- cut(fd, size, byte_size(bytes)),
-         :ok <- if(created, do: sync_dir(dir), else: :ok) do
-      seq =
-        case List.last(commits) do
-          nil -> 0
-          last -> last.seq + 1
-        end
+         {:ok, fd} <- :file.open(file, [:read, :write, :raw, :binary]) do
+      case ready(fd, dir, created, size, byte_size(bytes)) do
+        :ok ->
+          seq =
+            case List.last(commits) do
+              nil -> 0
+              last -> last.seq + 1
+            end
 
-      {:ok, %__MODULE__{fd: fd, lease: lease, size: size, seq: seq}, commits}
+          {:ok, %__MODULE__{fd: fd, lease: lease, size: size, seq: seq}, commits}
+
+        {:error, reason} ->
+          _ = :file.close(fd)
+          {:error, reason}
+      end
     end
   end
 
@@ -135,6 +140,11 @@ defmodule Forge.Journal do
 
   defp parse(short, at, commits) when byte_size(short) < 8, do: {:ok, Enum.reverse(commits), at}
   defp parse(_other, _at, _commits), do: {:error, :corrupt}
+
+  defp ready(fd, dir, created, size, length) do
+    with :ok <- cut(fd, size, length),
+         do: if(created, do: sync_dir(dir), else: :ok)
+  end
 
   # A crash can leave a file longer than what reached it, filled with zeros.
   defp zeros?(bytes), do: bytes == :binary.copy(<<0>>, byte_size(bytes))

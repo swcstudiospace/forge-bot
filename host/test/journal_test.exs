@@ -78,6 +78,13 @@ defmodule Forge.JournalTest do
     assert Journal.commit(journal, [%{"n" => 2}]) == {:error, :superseded}
   end
 
+  test "a writer that released its lease can no longer write", context do
+    journal = written(context, 1)
+    Lease.release(context.lease)
+
+    assert Journal.commit(journal, [%{"n" => 2}]) == {:error, :superseded}
+  end
+
   test "a writer does not write over what it has not seen", context do
     journal = written(context, 1)
     File.write!(Journal.path(context.dir), "another writer", [:append])

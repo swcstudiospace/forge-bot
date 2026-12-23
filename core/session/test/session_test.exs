@@ -14,8 +14,8 @@ defmodule Forge.SessionTest.Provider do
 
     case Enum.reverse(context) do
       [%{"role" => "user"} | _earlier] ->
-        {:ok,
-         %{stop: "tool_use", calls: [%{name: opts[:tool] || "write", args: %{"path" => "a"}}]}}
+        args = Keyword.get(opts, :args, %{"path" => "a"})
+        {:ok, %{stop: "tool_use", calls: [%{name: opts[:tool] || "write", args: args}]}}
 
       _answered ->
         {:ok, %{stop: "end", text: "done"}}
@@ -433,6 +433,30 @@ defmodule Forge.SessionTest do
     large = %{id: "u2", lane: :steering, source: :operator, content: String.duplicate("y", 9_000)}
     assert Host.input(host, @session, large) == {:error, :journal_full}
     assert length(of_kind(context, "accepted")) == 1
+  end
+
+  test "a reply that the core cannot read ends the turn and not the session", context do
+    deep = Enum.reduce(1..80, "x", fn _level, inner -> %{"a" => inner} end)
+    {host, _pid} = host(context, provider: {Provider, args: deep})
+
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "provider_failed"}], of_kind(context, "turn_ended"))
+    end)
+
+    assert of_kind(context, "assistant") == []
+    assert runs(context) == []
+  end
+
+  test "arguments that are not an object settle their own call", context do
+    {host, _pid} = host(context, provider: {Provider, args: ["a"]})
+
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"status" => "not_executed", "why" => "bad_arguments"}] = of_kind(context, "result")
+    assert runs(context) == []
   end
 
   test "a session whose lease another holds is down until it is revived", context do

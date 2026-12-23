@@ -161,9 +161,20 @@ defmodule Forge.Host do
 
   defp attempt(config, session, request) do
     with {:ok, warden} <- ensure(config, session),
-         {:ok, pid} <- GenServer.call(warden, :session) do
-      GenServer.call(pid, request)
+         {:ok, pid} <- locate(warden) do
+      deliver(pid, request)
     end
+  end
+
+  # Nothing has been sent yet, so a warden that is gone or still starting its session is waited for.
+  defp locate(warden) do
+    GenServer.call(warden, :session)
+  catch
+    :exit, _reason -> {:error, :restarting}
+  end
+
+  defp deliver(pid, request) do
+    GenServer.call(pid, request)
   catch
     # The process was already gone, so it took nothing.
     :exit, {:noproc, _call} -> {:error, :restarting}
