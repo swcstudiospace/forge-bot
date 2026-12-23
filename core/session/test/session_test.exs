@@ -435,6 +435,25 @@ defmodule Forge.SessionTest do
     assert length(of_kind(context, "accepted")) == 1
   end
 
+  test "a journal that is no session's does not keep the others from recovering", context do
+    {host, pid} = host(context, provider: {Provider, report: self(), block: true})
+    :ok = input(host, "u1")
+    assert_receive {:asked, _task, _context}, 30_000
+    stop(pid)
+
+    # Whole frames, holding a call that no turn ever asked for. It sorts before the other.
+    dir = Path.join(context.root, "a0")
+    {:ok, lease} = Forge.Lease.acquire(dir)
+    {:ok, journal, []} = Journal.open(dir, lease)
+    {:ok, journal, _commit} = Journal.commit(journal, [%{"kind" => "started", "id" => "x"}])
+    Journal.close(journal)
+    Forge.Lease.release(lease)
+
+    {host, _pid} = host(context)
+    settled(host)
+    assert_sound(context)
+  end
+
   test "a reply that the core cannot read ends the turn and not the session", context do
     deep = Enum.reduce(1..80, "x", fn _level, inner -> %{"a" => inner} end)
     {host, _pid} = host(context, provider: {Provider, args: deep})

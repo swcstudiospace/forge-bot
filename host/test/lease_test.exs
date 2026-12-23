@@ -61,6 +61,15 @@ defmodule Forge.LeaseTest do
     assert {:ok, %{epoch: 8}} = Lease.acquire(dir)
   end
 
+  test "a lease file that names no process of this node holds nothing", %{dir: dir} do
+    {:ok, first} = Lease.acquire(dir)
+    file = Path.join(dir, "lease.#{first.epoch}")
+    holder = file |> File.read!() |> JSON.decode!()
+    File.write!(file, JSON.encode!(%{holder | "process" => "nonsense"}))
+
+    assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
+  end
+
   test "only one of many claimants gets it", %{dir: dir} do
     File.mkdir_p!(dir)
     test = self()

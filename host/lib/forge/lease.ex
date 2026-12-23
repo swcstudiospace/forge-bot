@@ -58,8 +58,7 @@ defmodule Forge.Lease do
 
       case result do
         :ok ->
-          prune(dir, epoch)
-          {:ok, %__MODULE__{dir: dir, epoch: epoch}}
+          taken(dir, epoch)
 
         {:error, :eexist} ->
           {:error, :locked}
@@ -67,6 +66,17 @@ defmodule Forge.Lease do
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  # A claimant that was slow may be given an epoch whose file was pruned. It is not the holder.
+  defp taken(dir, epoch) do
+    if highest(dir) == epoch do
+      prune(dir, epoch)
+      {:ok, %__MODULE__{dir: dir, epoch: epoch}}
+    else
+      _ = File.rm(file(dir, epoch))
+      {:error, :locked}
     end
   end
 
@@ -102,16 +112,24 @@ defmodule Forge.Lease do
     end
   end
 
-  defp alive?(%{"os_pid" => os_pid, "started" => started, "boot" => boot, "process" => process}) do
+  defp alive?(%{"os_pid" => os_pid, "started" => started, "boot" => boot, "process" => process})
+       when is_binary(os_pid) and is_binary(process) do
     cond do
       boot != boot_id() or start_time(os_pid) != started -> false
       # This BEAM: the holder is one of its processes, which may have died since.
-      os_pid == System.pid() -> Process.alive?(:erlang.list_to_pid(String.to_charlist(process)))
+      os_pid == System.pid() -> process_alive?(process)
       true -> true
     end
   end
 
   defp alive?(_unreadable), do: false
+
+  # A name that is no process of this node holds nothing.
+  defp process_alive?(process) do
+    Process.alive?(:erlang.list_to_pid(String.to_charlist(process)))
+  rescue
+    ArgumentError -> false
+  end
 
   # The 22nd field of /proc/<pid>/stat, counted after the name, which may hold spaces.
   defp start_time(os_pid) do
