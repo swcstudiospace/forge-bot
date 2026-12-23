@@ -1,0 +1,14 @@
+# SPEC 5.2 (1): a cancel while hooks run records the reply with each call not executed.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8,"hooks":["before_tool"]}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"go"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","calls":[{"id":"w1","name":"write","args":{"path":"a"}}]}}}
+{"out":{"type":"hook.invoke","body":{"point":"before_tool","id":"w1","name":"write","args":{"path":"a"}}}}
+{"in":{"type":"cancel","body":{}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"w1","name":"write","args":{"path":"a"}}]},{"row":"result","id":"w1","name":"write","status":"not_executed","why":"cancelled"}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"note","reason":"interrupted"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"turn.end","body":{"reason":"interrupted","completed":false,"unadmitted":[]}}}

@@ -1,6 +1,8 @@
 # An event that does not fit is answered with an error, and the turn goes on as it was.
 {"in":{"type":"cancel","body":{}}}
 {"out":{"type":"error","body":{"reason":"not_open"}}}
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8,"unfinished":[{"id":"c1","name":"write","started":true},{"id":"c1","name":"write","started":false}]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
 {"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":0}}}
 {"out":{"type":"error","body":{"reason":"invalid_event"}}}
 {"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
@@ -20,6 +22,10 @@
 {"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
 {"in":{"type":"journal.ack","body":{"n":0}}}
 {"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"approval.answer","body":{"id":"w1","approved":true}}}
+{"out":{"type":"error","body":{"reason":"unexpected_event"}}}
+{"in":{"type":"hook.result","body":{"stop":false}}}
+{"out":{"type":"error","body":{"reason":"unexpected_event"}}}
 {"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"w1","name":"write","args":{"path":"a"}},{"id":"w1","name":"write","args":{"path":"b"}}]}}}
 {"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"w1","name":"write","args":{"path":"a"}},{"id":"w1","name":"write","args":{"path":"b"}}]}]}}}
 {"in":{"type":"journal.ack","body":{"n":1}}}

@@ -24,7 +24,7 @@ The five names are written without a backslash, and none is repeated. The `seq` 
 
 One process runs one turn. The first `open` that is accepted names the run; a later event or `echo` with another `run_id` is refused. No two tools may share a name.
 
-An id or a tool name is a string of 1 to 128 bytes, written without a backslash. A body with a missing, mistyped, repeated or unknown field is refused, except inside `content` and `args`, which the core does not read.
+An id or a tool name is a string of 1 to 128 bytes, written without a backslash. A body with a missing, mistyped, repeated or unknown field is refused, except inside `content` and `args`. The core does not read `content`. Of `args` it reads only the names at the top of an object: a name that is repeated or written with a backslash settles that call as `bad_arguments`.
 
 | `type` | Body | Meaning |
 |---|---|---|
@@ -39,8 +39,8 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `hook.result` | `stop`, and for `before_tool` optionally `args` | |
 | `cancel` | empty | Ends the turn |
 
-- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`.
-- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it. At most 256 wait.
+- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice.
+- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
 
 ## Effects
@@ -72,9 +72,9 @@ Rows name what the host already holds; they carry no message text or tool output
 - Steering and asides are admitted before each request to the model; follow-ups when the turn would stop; continuations after follow-ups.
 - Arguments are checked after the `before_tool` hook. The row, the approval and the execution carry the same bytes.
 - Calls in a row that only read are executed together. Every other call runs alone, in order.
-- A reply cut for length runs none of its calls and is asked for again; the third in a row ends the turn (`output_limit`).
+- A reply cut for length runs none of its calls. With calls, the model is asked again and the third cut in a row ends the turn; with none, the turn ends at once (`output_limit`).
 - A tool with `ends_turn` ends the turn once it has succeeded, and the calls after it are skipped. A failed one does not.
-- A batch with the same names and arguments as the two before it is not run.
+- A batch with the same names and arguments as the two before it is not run. Batches are compared as they would run, after `before_tool`, with the white space between tokens left out.
 - A reply with neither text nor calls is asked for twice more, then the turn ends (`incomplete_response`).
 - `turn.end` has one `reason` from the closed set of SPEC section 4. Only `text_response` is `completed`. The `goal_*`, `budget_exhausted`, `policy_refused` and `approval_refused` reasons are reserved for later phases.
 

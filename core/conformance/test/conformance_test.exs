@@ -129,6 +129,56 @@ defmodule Forge.ConformanceTest do
     CorePort.close(port)
   end
 
+  # Sent as written: a map cannot hold a name twice.
+  test "arguments with unreadable names settle their own call and no other" do
+    port = start()
+    tool = %{"name" => "write", "class" => "write", "decision" => "allow"}
+
+    for {{type, body}, seq} <-
+          Enum.with_index([
+            {"open", %{"tools" => [tool], "max_model_calls" => 2}},
+            {"input",
+             %{"id" => "u1", "lane" => "steering", "source" => "operator", "content" => ""}},
+            {"journal.ack", %{"n" => 0}}
+          ]) do
+      answers(port, %{"type" => type, "body" => body}, seq)
+    end
+
+    calls =
+      ~s([{"id":"a","name":"write","args":{"path":"x","path":"y"}},) <>
+        ~s({"id":"b","name":"write","args":{"pat\\u0068":"x"}},) <>
+        ~s({"id":"c","name":"write","args":{"path":"x"}}])
+
+    :ok =
+      CorePort.send_frame(
+        port,
+        ~s({"v":1,"seq":3,"type":"model.done","run_id":"#{@run_id}",) <>
+          ~s("body":{"stop":"tool_use","calls":#{calls}}})
+      )
+
+    assert %{type: "journal.append"} = decode!(next(port))
+
+    assert [%{type: "tool.execute", body: %{"calls" => [%{"id" => "c"}]}}] =
+             port
+             |> answers(%{"type" => "journal.ack", "body" => %{"n" => 1}}, 4)
+             |> Enum.map(&decode!/1)
+
+    result = %{"id" => "c", "ok" => true, "content" => ""}
+
+    assert [%{body: %{"rows" => rows}}] =
+             port
+             |> answers(%{"type" => "tool.result", "body" => result}, 5)
+             |> Enum.map(&decode!/1)
+
+    assert Enum.map(rows, &{&1["id"], &1["status"], &1["why"]}) == [
+             {"a", "not_executed", "bad_arguments"},
+             {"b", "not_executed", "bad_arguments"},
+             {"c", "ok", nil}
+           ]
+
+    CorePort.close(port)
+  end
+
   test "there is a transcript for each invariant of SPEC 5.2" do
     for number <- 1..12 do
       prefix = String.pad_leading("#{number}", 2, "0") <> "-"

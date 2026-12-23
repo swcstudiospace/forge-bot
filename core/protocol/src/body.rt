@@ -196,6 +196,8 @@ impl<'a> Reader<'a> {
         if json.len() > MAX_ARGS {
             return None;
         }
+        // An object whose names are repeated or written with a backslash gives no names, which
+        // settles its call as `bad_arguments` and leaves the rest of the batch.
         let keys = match self.members(at) {
             Some(members) => {
                 let mut keys = Vec::new();
@@ -206,10 +208,6 @@ impl<'a> Reader<'a> {
             }
             None => None,
         };
-        // An object whose names cannot be read is not passed on as one that has none.
-        if keys.is_none() && matches!(self.node(at)?.kind, Kind::Object) {
-            return None;
-        }
         Some(Args { json: copy(json), keys })
     }
 
@@ -313,10 +311,17 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let mut unfinished = Vec::new();
+        let mut unfinished: Vec<Unfinished> = Vec::new();
         if let Some(value) = find(&members, b"unfinished") {
             for item in self.items(value, MAX_LIST)? {
-                unfinished.push(self.unfinished(item)?);
+                let call = self.unfinished(item)?;
+                // One call, one result row: an id may not be listed twice.
+                for existing in &unfinished {
+                    if existing.id == call.id {
+                        return None;
+                    }
+                }
+                unfinished.push(call);
             }
         }
         let max_model_calls = match u32::try_from(limit) {

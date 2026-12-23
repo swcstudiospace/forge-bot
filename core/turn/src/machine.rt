@@ -96,6 +96,31 @@ fn copy(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The arguments without the white space between their tokens, so that spacing alone does not make
+/// two batches differ.
+fn compact(json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in json {
+        let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+            out.push(byte);
+        } else if !space {
+            quoted = byte == b'"';
+            out.push(byte);
+        }
+    }
+    out
+}
+
 fn same_batch(left: &[Asked], right: &[Asked]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -393,20 +418,12 @@ impl Machine {
 
     fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
         if calls.is_empty() {
+            // With no calls to report as not run, a reply cut for length ends the turn.
             if cut {
-                self.cuts = self.cuts.saturating_add(1);
-                self.nudges = 0;
-                self.repeats = 0;
-                self.previous = Vec::new();
                 self.on_result = false;
                 let mut rows = Vec::new();
                 rows.push(Row::Assistant { calls });
-                let then = if self.cuts >= MAX_CUTS {
-                    Then::End(Reason::OutputLimit)
-                } else {
-                    Then::AfterStep(true)
-                };
-                return self.journal(rows, then);
+                return self.journal(rows, Then::End(Reason::OutputLimit));
             }
             if empty_text {
                 if self.nudges >= MAX_NUDGES {
@@ -430,7 +447,7 @@ impl Machine {
             self.cuts = self.cuts.saturating_add(1);
             self.repeats = 0;
             self.previous = Vec::new();
-            let slots = self.plan(calls, true, false);
+            let slots = self.plan(calls, true);
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls: calls_of(&slots) });
             add_results(&mut rows, &slots);
@@ -443,19 +460,19 @@ impl Machine {
             return self.journal(rows, then);
         }
         self.cuts = 0;
-        let repeated = self.repeated(&calls);
-        let slots = self.plan(calls, false, repeated);
+        let slots = self.plan(calls, false);
         if self.config.before_tool {
             return self.prepare(slots, 0);
         }
         self.commit(slots)
     }
 
-    /// Notes the batch and says whether it was asked for too often in a row.
-    fn repeated(&mut self, calls: &[Call]) -> bool {
+    /// Notes the batch as it would run, after any hook, and says whether it came too often in a
+    /// row.
+    fn repeated(&mut self, slots: &[Slot]) -> bool {
         let mut batch = Vec::new();
-        for call in calls {
-            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.json) });
+        for slot in slots {
+            batch.push(Asked { name: copy(&slot.call.name), args: compact(&slot.call.args.json) });
         }
         if same_batch(&batch, &self.previous) {
             self.repeats = self.repeats.saturating_add(1);
@@ -476,7 +493,7 @@ impl Machine {
     }
 
     /// Makes one slot for each call, and settles the ones that can never run.
-    fn plan(&self, calls: Vec<Call>, cut: bool, repeated: bool) -> Vec<Slot> {
+    fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for call in calls {
             let mut duplicate = false;
@@ -491,8 +508,6 @@ impl Machine {
                 State::Done(Status::NotExecuted(Why::BadArguments))
             } else if self.tool(&call.name).is_none() {
                 State::Done(Status::NotExecuted(Why::UnknownTool))
-            } else if repeated {
-                State::Done(Status::NotExecuted(Why::Repeated))
             } else {
                 State::Waiting
             };
@@ -520,11 +535,14 @@ impl Machine {
 
     /// Validates and judges the calls as they will run, then journals them before any starts.
     fn commit(&mut self, mut slots: Vec<Slot>) -> Phase {
+        let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
                 match self.tool(&slot.call.name) {
                     Some(tool) => {
-                        if !fits(tool, &slot.call.args) {
+                        if repeated {
+                            slot.state = State::Done(Status::NotExecuted(Why::Repeated));
+                        } else if !fits(tool, &slot.call.args) {
                             slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
                         } else if matches!(tool.decision, Decision::Deny) {
                             slot.state = State::Done(Status::NotExecuted(Why::Denied));
