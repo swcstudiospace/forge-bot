@@ -79,6 +79,7 @@ The core is a deterministic function: **events in, effects out**. Given the same
 | `tool.update`, `tool.result` | `event.emit` |
 | `approval.answer`, `hook.result` | `approval.request`, `hook.invoke` |
 | `timer.fired`, `cancel`, `pause`, `resume` | `child.spawn`, `timer.set`, `compact.request` |
+| | `tool.interrupt` (end an interruptible wait) |
 | | `turn.end` (one reason from a closed set) |
 
 **Turn end reasons** are a closed enum: `text_response` (the only one that counts as completed), `interrupted`, `stopped_by_hook`, `budget_exhausted`, `iteration_limit`, `output_limit`, `incomplete_response`, `policy_refused`, `approval_refused`, `provider_failed`, `goal_completed`, `goal_paused`, `goal_budget_exhausted`, `goal_stale`.

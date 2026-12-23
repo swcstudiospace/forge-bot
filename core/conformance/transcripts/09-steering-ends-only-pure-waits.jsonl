@@ -1,0 +1,28 @@
+# SPEC 5.2 (9): queued steering never kills a tool that has side effects. Only an
+# interruptible read is asked to end its wait.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"r1","name":"read","args":{"path":"a"}},{"id":"p1","name":"peek","args":{}},{"id":"w1","name":"write","args":{"path":"b"}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"r1","name":"read","args":{"path":"a"}},{"id":"p1","name":"peek","args":{}},{"id":"w1","name":"write","args":{"path":"b"}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"r1","name":"read","args":{"path":"a"}},{"id":"p1","name":"peek","args":{}}]}}}
+{"in":{"type":"input","body":{"id":"s1","lane":"steering","source":"operator","content":"text of s1"}}}
+{"out":{"type":"tool.interrupt","body":{"id":"r1"}}}
+{"in":{"type":"input","body":{"id":"s2","lane":"aside","source":"runtime","content":"text of s2"}}}
+{"in":{"type":"tool.result","body":{"id":"r1","ok":false,"content":"interrupted"}}}
+{"in":{"type":"tool.result","body":{"id":"p1","ok":true,"content":"P"}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"w1","name":"write","args":{"path":"b"}}]}}}
+{"in":{"type":"input","body":{"id":"s3","lane":"steering","source":"operator","content":"text of s3"}}}
+{"in":{"type":"tool.result","body":{"id":"w1","ok":true,"content":""}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"r1","name":"read","status":"failed"},{"row":"result","id":"p1","name":"peek","status":"ok"},{"row":"result","id":"w1","name":"write","status":"ok"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"input","id":"s1","lane":"steering","source":"operator"},{"row":"input","id":"s2","lane":"aside","source":"runtime"},{"row":"input","id":"s3","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":4}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

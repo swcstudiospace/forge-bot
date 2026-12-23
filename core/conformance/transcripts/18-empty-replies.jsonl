@@ -1,0 +1,13 @@
+# SPEC 5.4: a reply with neither text nor calls is asked for twice more, then the
+# turn ends visibly.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end"}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":true}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":""}}}
+{"out":{"type":"model.request","body":{"call":3,"nudge":true}}}
+{"in":{"type":"model.done","body":{"stop":"end"}}}
+{"out":{"type":"turn.end","body":{"reason":"incomplete_response","completed":false,"unadmitted":[]}}}

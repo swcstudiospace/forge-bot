@@ -1,0 +1,17 @@
+# SPEC 5.1 (6): once a tool that ends the turn has run, the rest of the batch is
+# skipped and the turn ends.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"f1","name":"finish","args":{}},{"id":"w1","name":"write","args":{"path":"a"}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"f1","name":"finish","args":{}},{"id":"w1","name":"write","args":{"path":"a"}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"f1","name":"finish","args":{}}]}}}
+{"in":{"type":"tool.result","body":{"id":"f1","ok":true,"content":""}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"f1","name":"finish","status":"ok"},{"row":"result","id":"w1","name":"write","status":"not_executed","why":"skipped"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"note","reason":"text_response"}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

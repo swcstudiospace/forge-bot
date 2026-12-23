@@ -1,0 +1,13 @@
+# SPEC 5.2 (12): a recovered call of unknown outcome is reported as unknown and
+# never replayed by itself.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8,"unfinished":[{"id":"c1","name":"write","started":true},{"id":"c2","name":"write","started":false}]}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"result","id":"c1","name":"write","status":"unknown"},{"row":"result","id":"c2","name":"write","status":"not_executed","why":"skipped"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

@@ -1,0 +1,442 @@
+// Origin: forge
+
+//! Reads the body of a frame as an event of the turn loop. It is strict: a field that is missing,
+//! mistyped, repeated or unknown makes the event invalid.
+
+use crate::envelope;
+use crate::json::{Kind, Node};
+use forge_turn::machine::MAX_ARGS;
+use forge_turn::types::{
+    Args, Call, Class, Config, Decision, Event, Input, Lane, Source, Tool, Unfinished,
+};
+
+/// The longest id or tool name, in bytes.
+pub const MAX_NAME: usize = 128;
+/// The most calls in one reply.
+pub const MAX_CALLS: usize = 128;
+/// The most tools, unfinished calls or names in one list.
+pub const MAX_LIST: usize = 256;
+/// The longest delta, which leaves room for the frame that passes it on.
+pub const MAX_DELTA: usize = 1_044_480;
+
+#[derive(Drop)]
+pub enum Body<'a> {
+    /// The type is not an event.
+    UnknownType,
+    Invalid,
+    /// The event, and for a model delta its content as written.
+    Event(Event, Option<&'a [u8]>),
+}
+
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    payload: &'a [u8],
+    nodes: &'a [Node],
+}
+
+/// One key of an object and its value, as node numbers.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    name: &'a [u8],
+    value: usize,
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn find(members: &[Member<'_>], name: &[u8]) -> Option<usize> {
+    for member in members {
+        if member.name == name {
+            return Some(member.value);
+        }
+    }
+    None
+}
+
+impl<'a> Reader<'a> {
+    fn node(self, at: usize) -> Option<Node> {
+        match self.nodes.get(at) {
+            Some(node) => Some(*node),
+            None => None,
+        }
+    }
+
+    /// The nodes directly inside the array or object at `at`.
+    fn children(self, at: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let depth = match self.node(at) {
+            Some(node) => node.depth.saturating_add(1),
+            None => return out,
+        };
+        let mut index = at;
+        if let Some(rest) = self.nodes.get(at.saturating_add(1)..) {
+            for node in rest {
+                index = index.saturating_add(1);
+                if node.depth < depth {
+                    break;
+                }
+                if node.depth == depth {
+                    out.push(index);
+                }
+            }
+        }
+        out
+    }
+
+    /// The keys and values of an object. Keys may not be written with a backslash or be repeated.
+    fn members(self, at: usize) -> Option<Vec<Member<'a>>> {
+        let node = self.node(at)?;
+        if !matches!(node.kind, Kind::Object) {
+            return None;
+        }
+        let mut members: Vec<Member<'a>> = Vec::new();
+        let mut name: Option<&'a [u8]> = None;
+        for child in self.children(at) {
+            match name {
+                None => {
+                    let key = self.node(child)?;
+                    if key.escaped {
+                        return None;
+                    }
+                    let text = self.payload.get(key.start..key.end)?;
+                    if find(&members, text).is_some() {
+                        return None;
+                    }
+                    name = Some(text);
+                }
+                Some(text) => {
+                    members.push(Member { name: text, value: child });
+                    name = None;
+                }
+            }
+        }
+        Some(members)
+    }
+
+    /// The members of an object that has no name outside `known`.
+    fn object(self, at: usize, known: &[&[u8]]) -> Option<Vec<Member<'a>>> {
+        let members = self.members(at)?;
+        // Each known name is there at most once, so a longer object has an unknown one.
+        if members.len() > known.len() {
+            return None;
+        }
+        for member in &members {
+            let mut expected = false;
+            for &name in known {
+                if member.name == name {
+                    expected = true;
+                }
+            }
+            if !expected {
+                return None;
+            }
+        }
+        Some(members)
+    }
+
+    fn items(self, at: usize, most: usize) -> Option<Vec<usize>> {
+        let node = self.node(at)?;
+        if !matches!(node.kind, Kind::Array) {
+            return None;
+        }
+        let items = self.children(at);
+        if items.len() > most {
+            return None;
+        }
+        Some(items)
+    }
+
+    /// A string that is written without a backslash, so that its bytes are its value.
+    fn text(self, at: usize) -> Option<&'a [u8]> {
+        let node = self.node(at)?;
+        if !matches!(node.kind, Kind::String) || node.escaped {
+            return None;
+        }
+        self.payload.get(node.start..node.end)
+    }
+
+    /// An id or a tool name.
+    fn name(self, at: usize) -> Option<Vec<u8>> {
+        let text = self.text(at)?;
+        if text.is_empty() || text.len() > MAX_NAME {
+            return None;
+        }
+        Some(copy(text))
+    }
+
+    fn flag(self, at: usize) -> Option<bool> {
+        let node = self.node(at)?;
+        if !matches!(node.kind, Kind::Bool) {
+            return None;
+        }
+        let text = self.payload.get(node.start..node.end)?;
+        Some(text == b"true")
+    }
+
+    fn number(self, at: usize) -> Option<u64> {
+        let node = self.node(at)?;
+        envelope::unsigned(self.payload, node)
+    }
+
+    /// A value as written, with its quotes if it is a string.
+    fn raw(self, at: usize) -> Option<&'a [u8]> {
+        let node = self.node(at)?;
+        if matches!(node.kind, Kind::String) {
+            self.payload.get(node.start.saturating_sub(1)..node.end.saturating_add(1))
+        } else {
+            self.payload.get(node.start..node.end)
+        }
+    }
+
+    fn args(self, at: usize) -> Option<Args> {
+        let json = self.raw(at)?;
+        if json.len() > MAX_ARGS {
+            return None;
+        }
+        let keys = match self.members(at) {
+            Some(members) => {
+                let mut keys = Vec::new();
+                for member in members {
+                    keys.push(copy(member.name));
+                }
+                Some(keys)
+            }
+            None => None,
+        };
+        // An object whose names cannot be read is not passed on as one that has none.
+        if keys.is_none() && matches!(self.node(at)?.kind, Kind::Object) {
+            return None;
+        }
+        Some(Args { json: copy(json), keys })
+    }
+
+    fn call(self, at: usize) -> Option<Call> {
+        let members = self.object(at, &[b"id", b"name", b"args"])?;
+        let id = self.name(find(&members, b"id")?)?;
+        let name = self.name(find(&members, b"name")?)?;
+        let args = self.args(find(&members, b"args")?)?;
+        Some(Call { id, name, args })
+    }
+
+    fn calls(self, at: usize) -> Option<Vec<Call>> {
+        let mut calls = Vec::new();
+        let mut bytes: usize = 0;
+        for item in self.items(at, MAX_CALLS)? {
+            let call = self.call(item)?;
+            bytes = bytes.saturating_add(call.args.json.len());
+            if bytes > MAX_ARGS {
+                return None;
+            }
+            calls.push(call);
+        }
+        Some(calls)
+    }
+
+    fn tool(self, at: usize) -> Option<Tool> {
+        let known: &[&[u8]] =
+            &[b"name", b"class", b"decision", b"interruptible", b"ends_turn", b"required"];
+        let members = self.object(at, known)?;
+        let name = self.name(find(&members, b"name")?)?;
+        let class = match self.text(find(&members, b"class")?)? {
+            b"read" => Class::Read,
+            b"write" => Class::Write,
+            b"execute" => Class::Execute,
+            b"external" => Class::External,
+            _ => return None,
+        };
+        // A tool that the policy does not speak of is denied.
+        let decision = match find(&members, b"decision") {
+            Some(value) => match self.text(value)? {
+                b"allow" => Decision::Allow,
+                b"ask" => Decision::Ask,
+                b"deny" => Decision::Deny,
+                _ => return None,
+            },
+            None => Decision::Deny,
+        };
+        let interruptible = match find(&members, b"interruptible") {
+            Some(value) => self.flag(value)?,
+            None => false,
+        };
+        let ends_turn = match find(&members, b"ends_turn") {
+            Some(value) => self.flag(value)?,
+            None => false,
+        };
+        let mut required = Vec::new();
+        if let Some(value) = find(&members, b"required") {
+            for item in self.items(value, MAX_LIST)? {
+                required.push(self.name(item)?);
+            }
+        }
+        Some(Tool { name, class, decision, interruptible, ends_turn, required })
+    }
+
+    fn unfinished(self, at: usize) -> Option<Unfinished> {
+        let members = self.object(at, &[b"id", b"name", b"started"])?;
+        let id = self.name(find(&members, b"id")?)?;
+        let name = self.name(find(&members, b"name")?)?;
+        let started = self.flag(find(&members, b"started")?)?;
+        Some(Unfinished { id, name, started })
+    }
+
+    fn open(self, at: usize) -> Option<Event> {
+        let known: &[&[u8]] = &[b"tools", b"hooks", b"max_model_calls", b"unfinished"];
+        let members = self.object(at, known)?;
+        let limit = self.number(find(&members, b"max_model_calls")?)?;
+        // There is always a limit.
+        if limit == 0 || limit > 1_000_000 {
+            return None;
+        }
+        let mut tools = Vec::new();
+        for item in self.items(find(&members, b"tools")?, MAX_LIST)? {
+            tools.push(self.tool(item)?);
+        }
+        let mut before_model = false;
+        let mut before_tool = false;
+        let mut before_stop = false;
+        if let Some(value) = find(&members, b"hooks") {
+            for item in self.items(value, MAX_LIST)? {
+                match self.text(item)? {
+                    b"before_model" => before_model = true,
+                    b"before_tool" => before_tool = true,
+                    b"stop" => before_stop = true,
+                    _ => return None,
+                }
+            }
+        }
+        let mut unfinished = Vec::new();
+        if let Some(value) = find(&members, b"unfinished") {
+            for item in self.items(value, MAX_LIST)? {
+                unfinished.push(self.unfinished(item)?);
+            }
+        }
+        let max_model_calls = match u32::try_from(limit) {
+            Ok(limit) => limit,
+            Err(_) => return None,
+        };
+        let config = Config { tools, before_model, before_tool, before_stop, max_model_calls };
+        Some(Event::Open { config, unfinished })
+    }
+
+    fn input(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"id", b"lane", b"source", b"content"])?;
+        let id = self.name(find(&members, b"id")?)?;
+        let lane = match self.text(find(&members, b"lane")?)? {
+            b"steering" => Lane::Steering,
+            b"aside" => Lane::Aside,
+            b"follow_up" => Lane::FollowUp,
+            b"continuation" => Lane::Continuation,
+            _ => return None,
+        };
+        let source = match self.text(find(&members, b"source")?)? {
+            b"operator" => Source::Operator,
+            b"runtime" => Source::Runtime,
+            _ => return None,
+        };
+        // The content is the host's to keep. The turn needs only that there is some.
+        find(&members, b"content")?;
+        Some(Event::Input(Input { id, lane, source }))
+    }
+
+    fn model_done(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"stop", b"text", b"calls", b"usage"])?;
+        let cut = match self.text(find(&members, b"stop")?)? {
+            b"length" => true,
+            b"end" | b"tool_use" | b"other" => false,
+            _ => return None,
+        };
+        let empty_text = match find(&members, b"text") {
+            Some(value) => {
+                let node = self.node(value)?;
+                if !matches!(node.kind, Kind::String) {
+                    return None;
+                }
+                node.start == node.end
+            }
+            None => true,
+        };
+        let calls = match find(&members, b"calls") {
+            Some(value) => self.calls(value)?,
+            None => Vec::new(),
+        };
+        Some(Event::ModelDone { cut, empty_text, calls })
+    }
+
+    fn hook_result(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"stop", b"args"])?;
+        let stop = self.flag(find(&members, b"stop")?)?;
+        let args = match find(&members, b"args") {
+            Some(value) => Some(self.args(value)?),
+            None => None,
+        };
+        Some(Event::HookResult { stop, args })
+    }
+
+    fn tool_result(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"id", b"ok", b"content"])?;
+        let id = self.name(find(&members, b"id")?)?;
+        let ok = self.flag(find(&members, b"ok")?)?;
+        find(&members, b"content")?;
+        Some(Event::ToolResult { id, ok })
+    }
+
+    fn journal_ack(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"n"])?;
+        let n = self.number(find(&members, b"n")?)?;
+        Some(Event::JournalAck { n })
+    }
+
+    fn approval(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"id", b"approved"])?;
+        let id = self.name(find(&members, b"id")?)?;
+        let approved = self.flag(find(&members, b"approved")?)?;
+        Some(Event::Approval { id, approved })
+    }
+
+    /// An event whose body says no more than its type does.
+    fn bare(self, at: usize, known: &[&[u8]], event: Event) -> Option<Event> {
+        self.object(at, known)?;
+        Some(event)
+    }
+}
+
+/// Reads the body, which is the node `at`, of a frame of the type `kind`.
+pub fn read<'a>(payload: &'a [u8], nodes: &'a [Node], kind: &[u8], at: usize) -> Body<'a> {
+    let reader = Reader { payload, nodes };
+    let mut delta: Option<&'a [u8]> = None;
+    let event = match kind {
+        b"open" => reader.open(at),
+        b"input" => reader.input(at),
+        b"model.delta" => {
+            let content = match reader.object(at, &[b"content"]) {
+                Some(members) => match find(&members, b"content") {
+                    Some(value) => reader.raw(value),
+                    None => None,
+                },
+                None => None,
+            };
+            match content {
+                Some(content) if content.len() <= MAX_DELTA => {
+                    delta = Some(content);
+                    Some(Event::ModelDelta)
+                }
+                _ => None,
+            }
+        }
+        b"model.done" => reader.model_done(at),
+        b"model.error" => reader.bare(at, &[b"message"], Event::ModelError),
+        b"tool.result" => reader.tool_result(at),
+        b"journal.ack" => reader.journal_ack(at),
+        b"approval.answer" => reader.approval(at),
+        b"hook.result" => reader.hook_result(at),
+        b"cancel" => reader.bare(at, &[], Event::Cancel),
+        _ => return Body::UnknownType,
+    };
+    match event {
+        Some(event) => Body::Event(event, delta),
+        None => Body::Invalid,
+    }
+}

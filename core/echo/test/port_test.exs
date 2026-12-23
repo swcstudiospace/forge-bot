@@ -97,7 +97,7 @@ defmodule Forge.PortTest do
 
   test "numbers its own frames and keeps the run id" do
     port = start()
-    {:ok, frame} = Envelope.encode(%{seq: 0, type: "model.done", run_id: "a\\b\n", body: %{}})
+    {:ok, frame} = Envelope.encode(%{seq: 0, type: "no.such", run_id: "a\\b\n", body: %{}})
 
     assert {:ok, %{seq: 0, run_id: "a\\b\n", body: %{"reason" => "unknown_type"}}} =
              Envelope.decode(ask(port, frame))

@@ -1,0 +1,843 @@
+// Origin: forge
+
+//! The turn's state machine. Each handler takes the phase that the event found and gives the phase
+//! that follows, and adds its effects to the ones that `step` returns.
+
+use crate::types::{
+    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Point, Reason, Refusal, Row,
+    Source, Status, Tool, Unfinished, Why,
+};
+
+/// The most inputs that may wait for their turn boundary.
+pub const MAX_QUEUE: usize = 256;
+/// The most bytes of arguments in one batch, so that the frames that repeat them stay in bounds.
+pub const MAX_ARGS: usize = 524_288;
+/// Replies cut for length, in a row, after which the turn ends.
+const MAX_CUTS: u32 = 3;
+/// How often a reply with neither text nor calls is asked for again.
+const MAX_NUDGES: u32 = 2;
+/// A batch that was asked for this often in a row already is not run.
+const MAX_REPEATS: u32 = 2;
+
+/// Where one call of the batch is.
+#[derive(Clone, Copy)]
+enum State {
+    Waiting,
+    /// An approval was asked for.
+    Asking,
+    /// It may run once its segment has no question open.
+    Ready,
+    Running,
+    /// Its wait is being ended.
+    Interrupting,
+    Done(Status),
+}
+
+#[derive(Drop)]
+struct Slot {
+    call: Call,
+    state: State,
+}
+
+/// What a call asked for, to tell a repeated batch.
+#[derive(Drop)]
+struct Asked {
+    name: Vec<u8>,
+    args: Vec<u8>,
+}
+
+/// What to do once the journal has the rows.
+#[derive(Drop)]
+enum Then {
+    Model,
+    Tools(Vec<Slot>),
+    /// The step is over. It had calls or it did not.
+    AfterStep(bool),
+    End(Reason),
+    Wait,
+}
+
+#[derive(Drop)]
+enum Phase {
+    New,
+    Idle,
+    Journalling { n: u64, then: Then },
+    ModelHook,
+    Model,
+    Preparing { slots: Vec<Slot>, at: usize },
+    Tools(Vec<Slot>),
+    StopHook { calls: bool },
+    Ended,
+}
+
+/// The lanes that are admitted together.
+#[derive(Clone, Copy)]
+enum Wave {
+    Now,
+    FollowUp,
+    Continuation,
+}
+
+fn belongs(lane: Lane, wave: Wave) -> bool {
+    match wave {
+        Wave::Now => matches!(lane, Lane::Steering | Lane::Aside),
+        Wave::FollowUp => matches!(lane, Lane::FollowUp),
+        Wave::Continuation => matches!(lane, Lane::Continuation),
+    }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    left == right
+}
+
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn same_batch(left: &[Asked], right: &[Asked]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut at: usize = 0;
+    for one in left {
+        match right.get(at) {
+            Some(other) => {
+                if !same(&one.name, &other.name) || !same(&one.args, &other.args) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        at = at.saturating_add(1);
+    }
+    true
+}
+
+/// Whether the arguments are an object with every name that the tool requires.
+fn fits(tool: &Tool, args: &Args) -> bool {
+    let keys = match &args.keys {
+        Some(keys) => keys,
+        None => return false,
+    };
+    for wanted in &tool.required {
+        let mut found = false;
+        for key in keys {
+            if same(key, wanted) {
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn args_bytes(slots: &[Slot]) -> usize {
+    let mut bytes: usize = 0;
+    for slot in slots {
+        bytes = bytes.saturating_add(slot.call.args.json.len());
+    }
+    bytes
+}
+
+fn in_flight(slots: &[Slot]) -> bool {
+    for slot in slots {
+        if matches!(slot.state, State::Asking | State::Ready | State::Running | State::Interrupting) {
+            return true;
+        }
+    }
+    false
+}
+
+fn asking(slots: &[Slot]) -> bool {
+    for slot in slots {
+        if matches!(slot.state, State::Asking) {
+            return true;
+        }
+    }
+    false
+}
+
+fn calls_of(slots: &[Slot]) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for slot in slots {
+        calls.push(slot.call.clone());
+    }
+    calls
+}
+
+/// Adds one result row for each call, in the order of the calls.
+fn add_results(rows: &mut Vec<Row>, slots: &[Slot]) {
+    for slot in slots {
+        // Every caller has settled every slot. A slot that was not settled would have run nothing
+        // that is known, so it is reported as such.
+        let status = match slot.state {
+            State::Done(status) => status,
+            State::Waiting | State::Asking | State::Ready => Status::NotExecuted(Why::Cancelled),
+            State::Running | State::Interrupting => Status::MayHaveHadEffects,
+        };
+        rows.push(Row::Result { id: copy(&slot.call.id), name: copy(&slot.call.name), status });
+    }
+}
+
+#[derive(Drop)]
+pub struct Machine {
+    config: Config,
+    phase: Phase,
+    queue: Vec<Input>,
+    next_n: u64,
+    model_calls: u32,
+    /// A cancel came while the journal was being written.
+    cancelled: bool,
+    /// The last row is a result, and a turn may not end on one.
+    on_result: bool,
+    cuts: u32,
+    nudges: u32,
+    previous: Vec<Asked>,
+    repeats: u32,
+    effects: Vec<Effect>,
+}
+
+impl Machine {
+    pub fn new() -> Machine {
+        Machine {
+            config: Config {
+                tools: Vec::new(),
+                before_model: false,
+                before_tool: false,
+                before_stop: false,
+                max_model_calls: 0,
+            },
+            phase: Phase::New,
+            queue: Vec::new(),
+            next_n: 0,
+            model_calls: 0,
+            cancelled: false,
+            on_result: false,
+            cuts: 0,
+            nudges: 0,
+            previous: Vec::new(),
+            repeats: 0,
+            effects: Vec::new(),
+        }
+    }
+
+    /// Takes one event and gives the effects that follow from it, in the order to carry them out.
+    pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Ended);
+        let next = self.on(phase, event);
+        self.phase = next;
+        std::mem::replace(&mut self.effects, Vec::new())
+    }
+
+    fn on(&mut self, phase: Phase, event: Event) -> Phase {
+        match phase {
+            Phase::New => match event {
+                Event::Open { config, unfinished } => self.open(config, unfinished),
+                _ => self.refuse(Refusal::NotOpen, Phase::New),
+            },
+            Phase::Ended => self.refuse(Refusal::TurnOver, Phase::Ended),
+            phase => match event {
+                Event::Open { .. } => self.refuse(Refusal::AlreadyOpen, phase),
+                Event::Input(input) => self.input(phase, input),
+                Event::Cancel => self.cancel(phase),
+                Event::JournalAck { n } => self.ack(phase, n),
+                Event::ModelDelta => match phase {
+                    Phase::Model => {
+                        self.effects.push(Effect::EmitDelta);
+                        Phase::Model
+                    }
+                    other => self.refuse(Refusal::Unexpected, other),
+                },
+                Event::ModelDone { cut, empty_text, calls } => match phase {
+                    Phase::Model => self.reply(cut, empty_text, calls),
+                    other => self.refuse(Refusal::Unexpected, other),
+                },
+                Event::ModelError => match phase {
+                    Phase::Model => self.end(Reason::ProviderFailed),
+                    other => self.refuse(Refusal::Unexpected, other),
+                },
+                Event::HookResult { stop, args } => self.hook(phase, stop, args),
+                Event::Approval { id, approved } => self.approval(phase, id, approved),
+                Event::ToolResult { id, ok } => self.result(phase, id, ok),
+            },
+        }
+    }
+
+    fn refuse(&mut self, why: Refusal, phase: Phase) -> Phase {
+        self.effects.push(Effect::Refused(why));
+        phase
+    }
+
+    fn open(&mut self, config: Config, unfinished: Vec<Unfinished>) -> Phase {
+        self.config = config;
+        if unfinished.is_empty() {
+            return Phase::Idle;
+        }
+        // What an earlier process left without a result is reported, and never run by itself.
+        let mut rows = Vec::new();
+        for call in unfinished {
+            let Unfinished { id, name, started } = call;
+            let status = if started { Status::Unknown } else { Status::NotExecuted(Why::Skipped) };
+            rows.push(Row::Result { id, name, status });
+        }
+        self.on_result = true;
+        self.journal(rows, Then::Wait)
+    }
+
+    fn journal(&mut self, rows: Vec<Row>, then: Then) -> Phase {
+        let n = self.next_n;
+        self.next_n = n.saturating_add(1);
+        self.effects.push(Effect::Journal { n, rows });
+        Phase::Journalling { n, then }
+    }
+
+    fn input(&mut self, phase: Phase, input: Input) -> Phase {
+        let lane = input.lane;
+        if !self.enqueue(input) {
+            return self.refuse(Refusal::QueueFull, phase);
+        }
+        match phase {
+            Phase::Idle => self.from_idle(),
+            Phase::Tools(mut slots) => {
+                if belongs(lane, Wave::Now) {
+                    self.interrupt(&mut slots);
+                }
+                Phase::Tools(slots)
+            }
+            other => other,
+        }
+    }
+
+    /// Queues an input. A later one with the same id takes the place of the earlier one.
+    fn enqueue(&mut self, input: Input) -> bool {
+        let queued = std::mem::replace(&mut self.queue, Vec::new());
+        for other in queued {
+            if !same(&other.id, &input.id) {
+                self.queue.push(other);
+            }
+        }
+        if self.queue.len() >= MAX_QUEUE {
+            return false;
+        }
+        self.queue.push(input);
+        true
+    }
+
+    /// Takes a wave's inputs off the queue, as the rows that admit them.
+    fn admit(&mut self, wave: Wave) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let queued = std::mem::replace(&mut self.queue, Vec::new());
+        for input in queued {
+            if belongs(input.lane, wave) {
+                let Input { id, lane, source } = input;
+                rows.push(Row::Input { id, lane, source });
+            } else {
+                self.queue.push(input);
+            }
+        }
+        rows
+    }
+
+    fn from_idle(&mut self) -> Phase {
+        let mut rows = self.admit(Wave::Now);
+        if rows.is_empty() {
+            rows = self.admit(Wave::FollowUp);
+        }
+        if rows.is_empty() {
+            rows = self.admit(Wave::Continuation);
+        }
+        if rows.is_empty() {
+            return Phase::Idle;
+        }
+        self.start_model(rows)
+    }
+
+    fn start_model(&mut self, rows: Vec<Row>) -> Phase {
+        if rows.is_empty() {
+            return self.model();
+        }
+        self.on_result = false;
+        self.journal(rows, Then::Model)
+    }
+
+    fn model(&mut self) -> Phase {
+        if self.model_calls >= self.config.max_model_calls {
+            return self.end(Reason::IterationLimit);
+        }
+        if self.config.before_model {
+            self.effects.push(Effect::HookInvoke { point: Point::BeforeModel });
+            return Phase::ModelHook;
+        }
+        self.request()
+    }
+
+    fn request(&mut self) -> Phase {
+        self.model_calls = self.model_calls.saturating_add(1);
+        let number = self.model_calls;
+        let nudge = self.nudges > 0;
+        self.effects.push(Effect::ModelRequest { number, nudge });
+        Phase::Model
+    }
+
+    fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
+        if calls.is_empty() {
+            if cut {
+                self.on_result = false;
+                let mut rows = Vec::new();
+                rows.push(Row::Assistant { calls });
+                return self.journal(rows, Then::End(Reason::OutputLimit));
+            }
+            if empty_text {
+                if self.nudges >= MAX_NUDGES {
+                    return self.end(Reason::IncompleteResponse);
+                }
+                self.nudges = self.nudges.saturating_add(1);
+                return self.model();
+            }
+            self.nudges = 0;
+            self.cuts = 0;
+            self.repeats = 0;
+            self.previous = Vec::new();
+            self.on_result = false;
+            let mut rows = Vec::new();
+            rows.push(Row::Assistant { calls });
+            return self.journal(rows, Then::AfterStep(false));
+        }
+        self.nudges = 0;
+        if cut {
+            // A reply cut for length runs none of its calls.
+            self.cuts = self.cuts.saturating_add(1);
+            let slots = self.plan(calls, true, false);
+            let mut rows = Vec::new();
+            rows.push(Row::Assistant { calls: calls_of(&slots) });
+            add_results(&mut rows, &slots);
+            self.on_result = true;
+            let then = if self.cuts >= MAX_CUTS {
+                Then::End(Reason::OutputLimit)
+            } else {
+                Then::AfterStep(true)
+            };
+            return self.journal(rows, then);
+        }
+        self.cuts = 0;
+        let repeated = self.repeated(&calls);
+        let slots = self.plan(calls, false, repeated);
+        if self.config.before_tool {
+            return self.prepare(slots, 0);
+        }
+        self.commit(slots)
+    }
+
+    /// Notes the batch and says whether it was asked for too often in a row.
+    fn repeated(&mut self, calls: &[Call]) -> bool {
+        let mut batch = Vec::new();
+        for call in calls {
+            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.json) });
+        }
+        if same_batch(&batch, &self.previous) {
+            self.repeats = self.repeats.saturating_add(1);
+        } else {
+            self.previous = batch;
+            self.repeats = 0;
+        }
+        self.repeats >= MAX_REPEATS
+    }
+
+    fn tool(&self, name: &[u8]) -> Option<&Tool> {
+        for tool in &self.config.tools {
+            if same(&tool.name, name) {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    /// Makes one slot for each call, and settles the ones that can never run.
+    fn plan(&self, calls: Vec<Call>, cut: bool, repeated: bool) -> Vec<Slot> {
+        let mut slots: Vec<Slot> = Vec::new();
+        for call in calls {
+            let mut duplicate = false;
+            for slot in &slots {
+                if same(&slot.call.id, &call.id) {
+                    duplicate = true;
+                }
+            }
+            let state = if cut {
+                State::Done(Status::NotExecuted(Why::ReplyCut))
+            } else if duplicate {
+                State::Done(Status::NotExecuted(Why::BadArguments))
+            } else if self.tool(&call.name).is_none() {
+                State::Done(Status::NotExecuted(Why::UnknownTool))
+            } else if repeated {
+                State::Done(Status::NotExecuted(Why::Repeated))
+            } else {
+                State::Waiting
+            };
+            slots.push(Slot { call, state });
+        }
+        slots
+    }
+
+    /// Asks the hook about the next call from `at` on that may still run.
+    fn prepare(&mut self, slots: Vec<Slot>, at: usize) -> Phase {
+        let mut index: usize = 0;
+        let mut next: Option<usize> = None;
+        for slot in &slots {
+            if next.is_none() && index >= at && matches!(slot.state, State::Waiting) {
+                next = Some(index);
+                self.effects.push(Effect::HookInvoke { point: Point::BeforeTool(slot.call.clone()) });
+            }
+            index = index.saturating_add(1);
+        }
+        match next {
+            Some(at) => Phase::Preparing { slots, at },
+            None => self.commit(slots),
+        }
+    }
+
+    /// Validates and judges the calls as they will run, then journals them before any starts.
+    fn commit(&mut self, mut slots: Vec<Slot>) -> Phase {
+        for slot in slots.iter_mut() {
+            if matches!(slot.state, State::Waiting) {
+                match self.tool(&slot.call.name) {
+                    Some(tool) => {
+                        if !fits(tool, &slot.call.args) {
+                            slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
+                        } else if matches!(tool.decision, Decision::Deny) {
+                            slot.state = State::Done(Status::NotExecuted(Why::Denied));
+                        }
+                    }
+                    None => slot.state = State::Done(Status::NotExecuted(Why::UnknownTool)),
+                }
+            }
+        }
+        self.on_result = false;
+        let mut rows = Vec::new();
+        rows.push(Row::Assistant { calls: calls_of(&slots) });
+        self.journal(rows, Then::Tools(slots))
+    }
+
+    fn ack(&mut self, phase: Phase, n: u64) -> Phase {
+        match phase {
+            Phase::Journalling { n: wanted, then } => {
+                if n != wanted {
+                    return self.refuse(Refusal::WrongAck, Phase::Journalling { n: wanted, then });
+                }
+                match then {
+                    Then::End(reason) => self.end(reason),
+                    Then::Tools(slots) => {
+                        if self.cancelled {
+                            self.abandon(slots)
+                        } else {
+                            self.run(slots)
+                        }
+                    }
+                    Then::Model => {
+                        if self.cancelled {
+                            self.end(Reason::Interrupted)
+                        } else {
+                            self.model()
+                        }
+                    }
+                    Then::AfterStep(calls) => {
+                        if self.cancelled {
+                            self.end(Reason::Interrupted)
+                        } else {
+                            self.after_step(calls)
+                        }
+                    }
+                    Then::Wait => {
+                        if self.cancelled {
+                            self.end(Reason::Interrupted)
+                        } else {
+                            self.from_idle()
+                        }
+                    }
+                }
+            }
+            other => self.refuse(Refusal::Unexpected, other),
+        }
+    }
+
+    /// Starts the next segment of the batch: one call, or the calls in a row that only read.
+    fn run(&mut self, mut slots: Vec<Slot>) -> Phase {
+        if self.turn_tool_ran(&slots) {
+            for slot in slots.iter_mut() {
+                if matches!(slot.state, State::Waiting) {
+                    slot.state = State::Done(Status::NotExecuted(Why::Skipped));
+                }
+            }
+        }
+        let mut started = false;
+        let mut closed = false;
+        for slot in slots.iter_mut() {
+            if !closed && matches!(slot.state, State::Waiting) {
+                let (read, ask) = match self.tool(&slot.call.name) {
+                    Some(tool) => {
+                        (matches!(tool.class, Class::Read), matches!(tool.decision, Decision::Ask))
+                    }
+                    None => (false, true),
+                };
+                if started && !read {
+                    closed = true;
+                } else {
+                    if ask {
+                        slot.state = State::Asking;
+                        self.effects.push(Effect::ApprovalRequest { call: slot.call.clone() });
+                    } else {
+                        slot.state = State::Ready;
+                    }
+                    started = true;
+                    closed = !read;
+                }
+            }
+        }
+        if !started {
+            return self.finish(slots);
+        }
+        self.launch(&mut slots);
+        Phase::Tools(slots)
+    }
+
+    /// Runs the calls that are ready, once no question is open.
+    fn launch(&mut self, slots: &mut Vec<Slot>) {
+        if asking(slots) {
+            return;
+        }
+        let mut calls = Vec::new();
+        for slot in slots.iter_mut() {
+            if matches!(slot.state, State::Ready) {
+                slot.state = State::Running;
+                calls.push(slot.call.clone());
+            }
+        }
+        if !calls.is_empty() {
+            self.effects.push(Effect::ToolExecute { calls });
+            // Steering that is already queued does not wait behind a wait that starts now.
+            if self.queued(Wave::Now) {
+                self.interrupt(slots);
+            }
+        }
+    }
+
+    fn queued(&self, wave: Wave) -> bool {
+        for input in &self.queue {
+            if belongs(input.lane, wave) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Goes on after a call of the segment was answered.
+    fn advance(&mut self, mut slots: Vec<Slot>) -> Phase {
+        self.launch(&mut slots);
+        if in_flight(&slots) {
+            Phase::Tools(slots)
+        } else {
+            self.run(slots)
+        }
+    }
+
+    fn turn_tool_ran(&self, slots: &[Slot]) -> bool {
+        for slot in slots {
+            if matches!(slot.state, State::Done(Status::Ok | Status::Failed)) {
+                if let Some(tool) = self.tool(&slot.call.name) {
+                    if tool.ends_turn {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Journals the batch's results, in the order in which the model asked.
+    fn finish(&mut self, slots: Vec<Slot>) -> Phase {
+        let then = if self.turn_tool_ran(&slots) {
+            Then::End(Reason::TextResponse)
+        } else {
+            Then::AfterStep(true)
+        };
+        let mut rows = Vec::new();
+        add_results(&mut rows, &slots);
+        self.on_result = true;
+        self.journal(rows, then)
+    }
+
+    fn approval(&mut self, phase: Phase, id: Vec<u8>, approved: bool) -> Phase {
+        match phase {
+            Phase::Tools(mut slots) => {
+                let mut known = false;
+                for slot in slots.iter_mut() {
+                    if !known && matches!(slot.state, State::Asking) && same(&slot.call.id, &id) {
+                        slot.state = if approved {
+                            State::Ready
+                        } else {
+                            State::Done(Status::NotExecuted(Why::Denied))
+                        };
+                        known = true;
+                    }
+                }
+                if !known {
+                    return self.refuse(Refusal::UnknownCall, Phase::Tools(slots));
+                }
+                self.advance(slots)
+            }
+            other => self.refuse(Refusal::Unexpected, other),
+        }
+    }
+
+    fn result(&mut self, phase: Phase, id: Vec<u8>, ok: bool) -> Phase {
+        match phase {
+            Phase::Tools(mut slots) => {
+                let mut known = false;
+                for slot in slots.iter_mut() {
+                    if !known
+                        && matches!(slot.state, State::Running | State::Interrupting)
+                        && same(&slot.call.id, &id)
+                    {
+                        slot.state = State::Done(if ok { Status::Ok } else { Status::Failed });
+                        known = true;
+                    }
+                }
+                if !known {
+                    return self.refuse(Refusal::UnknownCall, Phase::Tools(slots));
+                }
+                self.advance(slots)
+            }
+            other => self.refuse(Refusal::Unexpected, other),
+        }
+    }
+
+    /// Ends the waits that steering may end. A tool that can change something is never cut.
+    fn interrupt(&mut self, slots: &mut Vec<Slot>) {
+        for slot in slots.iter_mut() {
+            if matches!(slot.state, State::Running) {
+                let waits = match self.tool(&slot.call.name) {
+                    Some(tool) => tool.interruptible && matches!(tool.class, Class::Read),
+                    None => false,
+                };
+                if waits {
+                    slot.state = State::Interrupting;
+                    self.effects.push(Effect::ToolInterrupt { id: copy(&slot.call.id) });
+                }
+            }
+        }
+    }
+
+    fn hook(&mut self, phase: Phase, stop: bool, args: Option<Args>) -> Phase {
+        match phase {
+            Phase::ModelHook => {
+                if stop {
+                    self.end(Reason::StoppedByHook)
+                } else {
+                    self.request()
+                }
+            }
+            Phase::StopHook { calls } => {
+                if stop {
+                    self.end(Reason::StoppedByHook)
+                } else {
+                    self.continue_after(calls)
+                }
+            }
+            Phase::Preparing { mut slots, at } => {
+                let total = args_bytes(&slots);
+                if let Some(slot) = slots.get_mut(at) {
+                    if let Some(args) = args {
+                        // A rewrite that would take the batch past its limit is not taken up.
+                        let others = total.saturating_sub(slot.call.args.json.len());
+                        if others.saturating_add(args.json.len()) > MAX_ARGS {
+                            slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
+                        } else {
+                            slot.call.args = args;
+                        }
+                    }
+                    if stop {
+                        slot.state = State::Done(Status::NotExecuted(Why::Denied));
+                    }
+                }
+                self.prepare(slots, at.saturating_add(1))
+            }
+            other => self.refuse(Refusal::Unexpected, other),
+        }
+    }
+
+    fn after_step(&mut self, calls: bool) -> Phase {
+        if self.config.before_stop {
+            self.effects.push(Effect::HookInvoke { point: Point::Stop });
+            return Phase::StopHook { calls };
+        }
+        self.continue_after(calls)
+    }
+
+    /// Asks the model again while there are results or steering for it to see, then takes
+    /// follow-ups, then continuations, and ends when there is nothing left.
+    fn continue_after(&mut self, calls: bool) -> Phase {
+        let mut rows = self.admit(Wave::Now);
+        if calls || !rows.is_empty() {
+            return self.start_model(rows);
+        }
+        rows = self.admit(Wave::FollowUp);
+        if rows.is_empty() {
+            rows = self.admit(Wave::Continuation);
+        }
+        if rows.is_empty() {
+            return self.end(Reason::TextResponse);
+        }
+        self.start_model(rows)
+    }
+
+    fn cancel(&mut self, phase: Phase) -> Phase {
+        match phase {
+            Phase::Journalling { n, then } => {
+                self.cancelled = true;
+                Phase::Journalling { n, then }
+            }
+            // The reply is not journalled yet: its row and its results go in together.
+            Phase::Preparing { mut slots, at: _ } => {
+                for slot in slots.iter_mut() {
+                    if matches!(slot.state, State::Waiting) {
+                        slot.state = State::Done(Status::NotExecuted(Why::Cancelled));
+                    }
+                }
+                let mut rows = Vec::new();
+                rows.push(Row::Assistant { calls: calls_of(&slots) });
+                add_results(&mut rows, &slots);
+                self.on_result = true;
+                self.journal(rows, Then::End(Reason::Interrupted))
+            }
+            Phase::Tools(slots) => self.abandon(slots),
+            _ => self.end(Reason::Interrupted),
+        }
+    }
+
+    /// Cancels a batch whose reply is journalled.
+    fn abandon(&mut self, slots: Vec<Slot>) -> Phase {
+        let mut rows = Vec::new();
+        add_results(&mut rows, &slots);
+        self.on_result = true;
+        self.journal(rows, Then::End(Reason::Interrupted))
+    }
+
+    fn end(&mut self, reason: Reason) -> Phase {
+        if self.on_result {
+            self.on_result = false;
+            let mut rows = Vec::new();
+            rows.push(Row::Note { reason });
+            return self.journal(rows, Then::End(reason));
+        }
+        // What was never admitted stays in the host's queue.
+        let mut unadmitted = Vec::new();
+        for input in &self.queue {
+            unadmitted.push(copy(&input.id));
+        }
+        self.effects.push(Effect::TurnEnd { reason, unadmitted });
+        Phase::Ended
+    }
+}
