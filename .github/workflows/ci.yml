@@ -73,21 +73,20 @@ jobs:
       # Loads and analyses every target, core/ included, which needs no compiler.
       - run: bazel build --nobuild //...
       # Rattle publishes no compiler, so the runner pool's image holds the one built from the pinned
-      # commit. With it, everything is built, proved and tested. A GitHub-hosted runner has none: it
-      # leaves core/ out and says so. A pool runner without it fails, so core/ is never skipped there.
+      # commit, and everything is built, proved and tested with it. A runner without that compiler,
+      # GitHub-hosted ones included, fails: this check never passes with core/ left out.
       - name: Test
-        env:
-          RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
-          compiler="/opt/rattle/$(cat toolchain/RATTLE_COMMIT)/rattle"
-          if [[ -x "$compiler" ]]; then
-            toolchain/use-rattle.sh "$compiler"
-            toolchain/test.sh
-          elif [[ "$RUNNER_KIND" == github-hosted ]]; then
-            echo "::warning::No Rattle compiler on this runner: core/ was not built, proved or tested."
-            bazel test -- //... -//core/...
-          else
-            echo "::error::$compiler is missing from this runner's image"
+          commit="$(cat toolchain/RATTLE_COMMIT)"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::toolchain/RATTLE_COMMIT does not hold a commit hash"
             exit 1
           fi
+          compiler="/opt/rattle/$commit/rattle"
+          if [[ ! -x "$compiler" ]]; then
+            echo "::error::No Rattle compiler at $compiler: run this job on the runner pool (CI_RUNNER)"
+            exit 1
+          fi
+          toolchain/use-rattle.sh "$compiler"
+          toolchain/test.sh

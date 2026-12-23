@@ -37,7 +37,7 @@ See PROJECT.md Key Decisions.
 
 - [Phase 2] The Session Provider's source is on the Muse machine and has not been read.
 - [Phase 3] Installing Kata on a server needs the owner's approval.
-- [CI] Only the runner pool has the Rattle compiler; a GitHub-hosted runner leaves `core/` out.
+- [CI] Only the runner pool has the Rattle compiler, so the Bazel job fails on any other runner.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
 
 ## Session Continuity
