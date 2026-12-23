@@ -54,3 +54,36 @@ fn answers_an_echo_and_refuses_another_version()
     let later = session.handle(b"{\"v\":2,\"seq\":0,\"type\":\"echo\",\"run_id\":\"r\",\"body\":{}}");
     assert!(matches!(later, Answer::Fatal(_)));
 }
+
+#[test]
+fn an_echo_after_open_obeys_the_run_binding()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    let opened = session.handle(b"{\"v\":1,\"seq\":0,\"type\":\"open\",\"run_id\":\"r\",\"body\":{\"tools\":[],\"max_model_calls\":4}}");
+    assert!(matches!(opened, Answer::Reply(_)));
+    let same = session.handle(b"{\"v\":1,\"seq\":1,\"type\":\"echo\",\"run_id\":\"r\",\"body\":{}}");
+    assert!(matches!(same, Answer::Echo));
+    let other = session.handle(b"{\"v\":1,\"seq\":2,\"type\":\"echo\",\"run_id\":\"other\",\"body\":{}}");
+    match other {
+        Answer::Reply(frames) => assert!(frames.len() == 1),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn an_open_with_duplicate_tool_names_is_refused()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    let dup = session.handle(b"{\"v\":1,\"seq\":0,\"type\":\"open\",\"run_id\":\"r\",\"body\":{\"tools\":[{\"name\":\"read\",\"class\":\"read\",\"decision\":\"allow\"},{\"name\":\"read\",\"class\":\"execute\",\"decision\":\"ask\"}],\"max_model_calls\":4}}");
+    match dup {
+        Answer::Reply(frames) => assert!(frames.len() == 1),
+        _ => assert!(false),
+    }
+    let opened = session.handle(b"{\"v\":1,\"seq\":1,\"type\":\"open\",\"run_id\":\"r\",\"body\":{\"tools\":[],\"max_model_calls\":4}}");
+    match opened {
+        Answer::Reply(frames) => assert!(frames.is_empty()),
+        _ => assert!(false),
+    }
+}

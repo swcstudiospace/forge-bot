@@ -292,7 +292,13 @@ impl<'a> Reader<'a> {
         }
         let mut tools = Vec::new();
         for item in self.items(find(&members, b"tools")?, MAX_LIST)? {
-            tools.push(self.tool(item)?);
+            let tool = self.tool(item)?;
+            for existing in &tools {
+                if existing.name == tool.name {
+                    return None;
+                }
+            }
+            tools.push(tool);
         }
         let mut before_model = false;
         let mut before_tool = false;

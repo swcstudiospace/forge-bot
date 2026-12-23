@@ -77,7 +77,16 @@ impl Session {
         };
         match envelope::read(payload, &nodes) {
             Ok(envelope) => match envelope.kind {
-                b"echo" => Answer::Echo,
+                b"echo" => match &self.run {
+                    Some(run) => {
+                        if run.as_slice() != envelope.run_id {
+                            one(self.error(envelope.run_id, Reason::WrongRun))
+                        } else {
+                            Answer::Echo
+                        }
+                    }
+                    None => Answer::Echo,
+                },
                 _ => self.event(payload, &nodes, envelope),
             },
             Err(Reject::Version) => Answer::Fatal(self.error(b"", Reason::UnsupportedVersion)),
