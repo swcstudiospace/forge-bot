@@ -470,6 +470,7 @@ impl Machine {
             // A reply cut for length runs none of its calls.
             self.cuts = self.cuts.saturating_add(1);
             let slots = self.plan(calls, true, false);
+            self.note_cut(&slots);
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls: calls_of(&slots) });
             add_results(&mut rows, &slots);
@@ -505,6 +506,26 @@ impl Machine {
             self.repeats = 0;
         }
         self.repeats >= MAX_REPEATS
+    }
+
+    /// Notes a cut batch without resetting the count. A cut batch is an ask like any other, so
+    /// one that matches the batch already counted adds to its count, and a first batch becomes
+    /// the one to watch. A different cut batch leaves the committed batch and its count alone:
+    /// a cut in between does not reset them. Its calls still run nothing, as `plan` settled
+    /// them `ReplyCut` before this note.
+    fn note_cut(&mut self, slots: &[Slot]) {
+        let mut batch = Vec::new();
+        for slot in slots {
+            batch.push(Asked {
+                name: copy(&slot.call.name),
+                args: copy(&slot.call.args.canonical),
+            });
+        }
+        if same_batch(&batch, &self.previous) {
+            self.repeats = self.repeats.saturating_add(1);
+        } else if self.previous.is_empty() {
+            self.previous = batch;
+        }
     }
 
     fn tool(&self, name: &[u8]) -> Option<&Tool> {

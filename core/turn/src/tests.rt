@@ -319,3 +319,32 @@ fn the_repeated_guard_judges_the_arguments_the_hook_committed()
         })
     ));
 }
+
+#[test]
+fn a_cut_batch_counts_toward_the_repeated_guard_without_running()
+    panics_only_if { ⊤ }
+{
+    let mut machine = Machine::new();
+    assert!(machine.step(read_open(false)).is_empty());
+    assert!(machine.step(steering()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 0 }).len() == 1);
+    let cut = Event::ModelDone { cut: true, empty_text: false, calls: vec![read_call(b"a1", b"{\"path\":\"same\"}")] };
+    assert!(machine.step(cut).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 1 }).len() == 1);
+    let second = Event::ModelDone { cut: false, empty_text: false, calls: vec![read_call(b"a2", b"{\"path\":\"same\"}")] };
+    assert!(machine.step(second).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 2 }).len() == 1);
+    assert!(machine.step(Event::ToolResult { id: bytes(b"a2"), ok: true }).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 3 }).len() == 1);
+    let third = Event::ModelDone { cut: false, empty_text: false, calls: vec![read_call(b"a3", b"{\"path\":\"same\"}")] };
+    assert!(machine.step(third).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 4 }).len() == 1);
+    let results = machine.step(Event::JournalAck { n: 5 });
+    assert!(matches!(
+        results.first(),
+        Some(Effect::Journal {
+            rows: [Row::Result { status: Status::NotExecuted(Why::Repeated), .. }],
+            ..
+        })
+    ));
+}

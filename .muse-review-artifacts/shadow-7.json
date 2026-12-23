@@ -1,0 +1,332 @@
+{
+  "briefHash": "60b60711d4b0e4976a6d7e730a0d99a9a0677c8b49320d1010f959212ba3ea2e",
+  "verdict": {
+    "briefHash": "60b60711d4b0e4976a6d7e730a0d99a9a0677c8b49320d1010f959212ba3ea2e",
+    "repo": "swcstudiospace/forge-bot",
+    "pr": 5,
+    "headSha": "3addb42c79e688acc6810308b17805b549c5344e",
+    "round": 7,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "3addb42c79e688acc6810308b17805b549c5344e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "core/protocol/src/body.rt"
+        },
+        "title": "Cubic-time canonicalisation in body.rt is reachable before any policy/journal effect, and the same args are canonicalised again on the hook.result path, so one injected model reply can stall the per-t",
+        "body": "Cubic-time canonicalisation in body.rt is reachable before any policy/journal effect, and the same args are canonicalised again on the hook.result path, so one injected model reply can stall the per-turn core repeatedly with no key-count bound to stop it.\n\nChain: 1) Prompt-injected repo/task content (or a compromised provider reply forwarded by the host as model.done/hook.result) causes the model/hook to emit a tool call whose args object has a few thousand short keys, well under the 1 MiB frame and 512 KiB MAX_ARGS limits, with no key-count limit in body.rs. 2) body::read calls args() which unconditionally calls canonical(); canon_one picks keys one at a time, each pick scanning all candidates and rescanning the done list per candidate (O(k^3)), before the turn machine can validate, journal, deny or execute. 3) The core stalls inside body reading; the host blocks awaiting effects. 4) Killing/restarting the turn and replaying the same injected context reproduces the same pathological call, giving persistent session unavailability. If a before_tool hook is configured, the same cubic cost is paid again on every hook.result rewrite of such args, multiplying the stall per turn.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal, not a D-ref (none this round) and no kb-pack: the done-list rescan inside the candidate loop in canon_one in core/protocol/src/body.rt plus the absence of any key-count bound alongside MAX_ARGS, MAX_CALLS and MAX_LIST in the same file, and args() calling canonical() unconditionally for both model.done calls and hook.result rewrites.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "3addb42c79e688acc6810308b17805b549c5344e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "core/protocol/src/body.rt"
+        },
+        "title": "The repeated-batch guard is the only anti-loop bound below max_model_calls (which open allows up to 1,000,000), but it compares canonical(args); canonicalisation defects (surrogate-pair merging in esc",
+        "body": "The repeated-batch guard is the only anti-loop bound below max_model_calls (which open allows up to 1,000,000), but it compares canonical(args); canonicalisation defects (surrogate-pair merging in escaped_cp and the 4e9 exponent cap in canon_number) make distinct argument values collide and/or identical values diverge, so a model loop can either be falsely blocked or, worse, evade the guard and re-execute the same side-effecting batch indefinitely up to the iteration limit.\n\nChain: 1) Attacker-controlled content drives the model to repeatedly issue the same side-effecting tool (write/execute/external) with semantically identical arguments spelled differently across turns (e.g. number spellings whose exponents exceed the 4,000,000,000 accumulation cap in canon_number, or string escapes involving surrogate pairs handled by escaped_cp). 2) body.rt canonical() either diverges for equal values (guard never fires) — escaped_cp merges a following \\u escape into a high surrogate even when it is not a low surrogate via saturating_sub, and canon_number stops accumulating exponent magnitude at the cap, so spelling variants do not reliably map to one canonical form — or collides for distinct values. 3) machine.rt repeated() compares only name+canonical and increments repeats only on an exact match of the whole previous batch; a divergent canonical resets repeats to 0, so commit() never marks the batch Repeated. 4) The batch is journalled and executed again each turn until max_model_calls (up to 1,000,000 per open) is reached, giving unbounded repeated side effects (file writes, shell execution, external sends) from one injected context, whereas SPEC 5.4 intended the third identical batch to be refused. The collision direction additionally lets an attacker get a legitimate later batch suppressed as Repeated without it ever running.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal, not a D-ref (none this round) and no kb-pack: escaped_cp in core/protocol/src/body.rt merges any following \\uXXXX after a high surrogate using saturating_sub, canon_number caps exp_mag accumulation at 4_000_000_000, and machine.rt repeated()/commit() in core/turn/src/machine.rt gate execution solely on exact canonical equality while body.rt open() allows max_model_calls up to 1_000_000.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "3addb42c79e688acc6810308b17805b549c5344e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "core/protocol/src/session.rt"
+        },
+        "title": "A before_tool hook rewrite is validated for batch size in machine.rt hook() against args.json length, but session.rt's HookResult oversize precheck bounds the frame the step can emit using MAX_ARGS pl",
+        "body": "A before_tool hook rewrite is validated for batch size in machine.rt hook() against args.json length, but session.rt's HookResult oversize precheck bounds the frame the step can emit using MAX_ARGS plus fixed per-call overhead without including the proposed rewritten args; combined with machine commit writing the rewritten args into journal/approval/tool frames, a hook (or injected content driving the hook host) can force frames toward MAX_FRAME and trigger the fatal frame_too_large path that drops the whole multi-frame batch and hands back seq numbers.\n\nChain: 1) With before_tool configured, the model issues a batch near MAX_ARGS. 2) A compromised/misbehaving hook returns hook.result rewrites that keep each individual rewrite within the machine's others+args<=MAX_ARGS check but maximise total journal/hook.invoke/approval/tool.execute payload (assistant row plus per-call id/name overhead, repeated across the frames the step emits). 3) session.rt event() prechecks HookResult against a bound of MAX_ARGS + MAX_CALLS*(2*MAX_NAME+128) + 8192 at the widest seq and this frame's run_id length; the estimate uses the longest why string per row and fixed overheads, so a batch engineered to the bound can make the actual emitted journal.append (assistant row plus one result row per call) exceed MAX_FRAME after machine.step. 4) The post-step check then resets seq to seq_before, drops all frames built for the event unsent, and returns a Fatal frame_too_large error, terminating the core process mid-turn with no journalled results for an already-hook-approved batch — on replay the same hook/model inputs reproduce the fatal exit, so the turn can never progress.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal, not a D-ref (none this round) and no kb-pack: session.rt HookResult oversize bound and the post-step frame.len()>MAX_FRAME Fatal path discarding the batch, together with machine.rt hook() admitting rewrites up to MAX_ARGS per batch in core/turn/src/machine.rt.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "8 parts across 44 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 0 match(es) on added lines (44 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798039144554,
+    "signature": "92c6250177a94db4ce7eae0429bd42abb13985221d063f8336648ef8b1841004"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (48 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "core/protocol/src/body.rt|security|Cubic-time canonicalisation in body.rt is reachable before any policy/journal effect, and the same args are canonicalise",
+      "core/protocol/src/body.rt|security|The repeated-batch guard is the only anti-loop bound below max_model_calls (which open allows up to 1,000,000), but it c",
+      "core/protocol/src/session.rt|security|A before_tool hook rewrite is validated for batch size in machine.rt hook() against args.json length, but session.rt's H"
+    ],
+    "incumbentOnly": [
+      "core/protocol/src/body.rt|security|Cubic-time canonicalisation in canon_one: for each of k keys emitted it rescans all k candidates, and for each candidate",
+      "core/protocol/src/body.rt|security|Cubic-time canonicalisation of tool-call arguments is reachable before any rejection path validates the frame, and is ap",
+      "core/turn/src/machine.rt|correctness|repeated() is only called from commit(), and reply() calls plan() before commit() for the non-cut path, but the cut path",
+      "core/turn/src/machine.rt|security|The repeated-batch guard in core/turn/src/machine.rt stores only the single immediately previous batch (previous: Vec<As"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/forge-bot-5-3addb42c79e6",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

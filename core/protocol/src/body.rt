@@ -528,25 +528,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn key_text(self, keys: &[usize], at: usize) -> Vec<u8> {
-        match keys.get(at) {
-            Some(index) => match self.node(*index) {
-                Some(node) => match self.payload.get(node.start..node.end) {
-                    Some(raw) => self.decoded_text(raw),
-                    None => Vec::new(),
-                },
-                None => Vec::new(),
-            },
-            None => Vec::new(),
-        }
-    }
-
-    fn key_before(self, keys: &[usize], left: usize, right: usize) -> bool {
-        let a = self.key_text(keys, left);
-        let b = self.key_text(keys, right);
+    /// Whether the decoded key `left` sorts before `right`.
+    fn key_less(self, left: &[u8], right: &[u8]) -> bool {
         let mut index: usize = 0;
         loop {
-            match (a.get(index), b.get(index)) {
+            match (left.get(index), right.get(index)) {
                 (Some(x), Some(y)) => {
                     if x != y {
                         return *x < *y;
@@ -595,56 +581,76 @@ impl<'a> Reader<'a> {
                         }
                     }
                 }
+                // Decode each key once, then order the pairs by the decoded bytes with an
+                // insertion sort. Decoding on every comparison rescanned every candidate
+                // for every key emitted, which is cubic in the number of keys.
+                let mut decoded: Vec<Vec<u8>> = Vec::new();
+                for key in &keys {
+                    let mut text = Vec::new();
+                    if let Some(knode) = self.node(*key) {
+                        if let Some(raw) = self.payload.get(knode.start..knode.end) {
+                            text = self.decoded_text(raw);
+                        }
+                    }
+                    decoded.push(text);
+                }
+                let mut order: Vec<usize> = Vec::new();
+                let mut at: usize = 0;
+                while at < keys.len() {
+                    order.push(at);
+                    at = at.saturating_add(1);
+                }
+                let mut i: usize = 1;
+                while i < order.len() {
+                    let mut j = i;
+                    while j > 0 {
+                        let right = match order.get(j) {
+                            Some(value) => *value,
+                            None => break,
+                        };
+                        let left = match order.get(j.saturating_sub(1)) {
+                            Some(value) => *value,
+                            None => break,
+                        };
+                        let less = match (decoded.get(left), decoded.get(right)) {
+                            (Some(a), Some(b)) => self.key_less(a, b),
+                            _ => false,
+                        };
+                        if !less {
+                            break;
+                        }
+                        if let Some(slot) = order.get_mut(j) {
+                            *slot = left;
+                        }
+                        if let Some(slot) = order.get_mut(j.saturating_sub(1)) {
+                            *slot = right;
+                        }
+                        j = j.saturating_sub(1);
+                    }
+                    i = i.saturating_add(1);
+                }
                 out.push(b'{');
-                let mut done: Vec<usize> = Vec::new();
                 let mut emitted: usize = 0;
-                while emitted < keys.len() {
-                    let mut best: Option<usize> = None;
-                    let mut i: usize = 0;
-                    while i < keys.len() {
-                        let mut skip = false;
-                        for d in &done {
-                            if *d == i {
-                                skip = true;
-                            }
-                        }
-                        if !skip {
-                            match best {
-                                None => best = Some(i),
-                                Some(b) => {
-                                    if self.key_before(&keys, i, b) {
-                                        best = Some(i);
-                                    }
-                                }
-                            }
-                        }
-                        i = i.saturating_add(1);
+                for p in &order {
+                    if emitted > 0 {
+                        out.push(b',');
                     }
-                    match best {
-                        Some(p) => {
-                            if emitted > 0 {
-                                out.push(b',');
+                    if let Some(key) = keys.get(*p) {
+                        out.push(b'"');
+                        if let Some(knode) = self.node(*key) {
+                            if let Some(text) = self.payload.get(knode.start..knode.end) {
+                                self.canon_text(text, &mut out);
                             }
-                            if let Some(key) = keys.get(p) {
-                                out.push(b'"');
-                                if let Some(knode) = self.node(*key) {
-                                    if let Some(text) = self.payload.get(knode.start..knode.end) {
-                                        self.canon_text(text, &mut out);
-                                    }
-                                }
-                                out.push(b'"');
-                                out.push(b':');
-                            }
-                            if let Some(value) = values.get(p) {
-                                if let Some(text) = slots.get(*value) {
-                                    out.extend_from_slice(text);
-                                }
-                            }
-                            done.push(p);
-                            emitted = emitted.saturating_add(1);
                         }
-                        None => break,
+                        out.push(b'"');
+                        out.push(b':');
                     }
+                    if let Some(value) = values.get(*p) {
+                        if let Some(text) = slots.get(*value) {
+                            out.extend_from_slice(text);
+                        }
+                    }
+                    emitted = emitted.saturating_add(1);
                 }
                 out.push(b'}');
                 out
