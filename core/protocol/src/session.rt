@@ -7,7 +7,7 @@ use crate::body::{self, Body};
 use crate::effect;
 use crate::envelope::{self, Envelope, Reject};
 use crate::json;
-use forge_turn::machine::Machine;
+use forge_turn::machine::{Machine, MAX_ARGS};
 use forge_turn::types::{Effect, Event, Refusal};
 
 /// The largest payload of a frame, either way.
@@ -145,37 +145,50 @@ impl Session {
         // Bound what this event can make the core write before stepping it, using this frame's
         // run_id length and the next seq's digits. An oversize answer is refused here, while the
         // machine is still where it was, instead of stepping and then discarding the frames.
+        // Every event is pre-checked before stepping, at the widest seq (20 digits) this
+        // process can ever write, so a multi-frame step cannot grow the estimate past it.
         let oversize = match &event {
             Event::ModelDelta => {
                 let body_len = b"{\"kind\":\"model.delta\",\"content\":".len()
                     .saturating_add(delta.len())
                     .saturating_add(1);
-                frame_len(b"event.emit", run_id, self.seq, body_len) > MAX_FRAME
+                frame_len(b"event.emit", run_id, u64::MAX, body_len) > MAX_FRAME
             }
             Event::ModelDone { calls } => {
-                // The largest frame a reply can produce journals the assistant row together
-                // with one result row per call; every other frame repeats no more than that.
+                // Largest frame: the journal append with the assistant row (every call's
+                // id, name and args, with their exact field overhead) plus one result row
+                // per call. hook.invoke, approval.request and tool.execute each repeat at
+                // most part of those same args, so this row total bounds them too.
                 let mut rows_len: usize = b"{\"n\":".len()
                     .saturating_add(20)
                     .saturating_add(b",\"rows\":[{\"row\":\"assistant\",\"calls\":[]}".len())
-                    .saturating_add(b"]}".len());
+                    .saturating_add(b"]}".len())
+                    .saturating_add(8192);
                 for call in calls {
                     rows_len = rows_len
                         .saturating_add(call.args.json.len())
+                        .saturating_add(b",{\"id\":\"\",\"name\":\"\",\"args\":}".len())
                         .saturating_add(call.id.len())
                         .saturating_add(call.name.len())
-                        .saturating_add(28)
                         .saturating_add(b",{\"row\":\"result\",\"id\":\"\",\"name\":\"\",\"status\":\"not_executed\",\"why\":\"may_have_had_effects\"}".len())
                         .saturating_add(call.id.len())
                         .saturating_add(call.name.len());
                 }
-                frame_len(b"journal.append", run_id, self.seq, rows_len) > MAX_FRAME
+                frame_len(b"journal.append", run_id, u64::MAX, rows_len) > MAX_FRAME
             }
             Event::HookResult { args: Some(args) } => {
-                frame_len(b"hook.invoke", run_id, self.seq, args.json.len().saturating_add(512))
-                    > MAX_FRAME
+                // A hook frame repeats one call; the journal append that follows repeats
+                // the whole batch (at most MAX_ARGS once rewritten) plus this args.
+                let bound = MAX_ARGS.saturating_add(args.json.len()).saturating_add(8192);
+                frame_len(b"journal.append", run_id, u64::MAX, bound) > MAX_FRAME
+                    || frame_len(b"hook.invoke", run_id, u64::MAX, bound) > MAX_FRAME
             }
-            _ => false,
+            _ => {
+                // Input, result, note, unfinished and turn.end frames carry only ids and
+                // names: at most 256 entries of at most 128 bytes each plus templates is
+                // well under this bound, so they are refused here too, not after stepping.
+                frame_len(b"journal.append", run_id, u64::MAX, 131_072) > MAX_FRAME
+            }
         };
         if oversize {
             return one(self.error(run_id, Reason::InvalidEvent));

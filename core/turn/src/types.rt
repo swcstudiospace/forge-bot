@@ -61,6 +61,9 @@ pub struct Config {
 #[derive(Clone, Drop)]
 pub struct Args {
     pub json: Vec<u8>,
+    /// The same value with whitespace removed and object keys sorted at every depth, so the
+    /// repeated-batch guard compares arguments, not how they were written.
+    pub canonical: Vec<u8>,
     pub keys: Option<Vec<Vec<u8>>>,
 }
 
@@ -85,6 +88,9 @@ pub struct Input {
     pub id: Vec<u8>,
     pub lane: Lane,
     pub source: Source,
+    /// The content as written, kept only to pin a queued id to the content first queued
+    /// under it. The host still holds the message itself.
+    pub content: Vec<u8>,
 }
 
 #[derive(Drop)]

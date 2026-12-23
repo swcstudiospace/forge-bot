@@ -74,33 +74,48 @@ defmodule Forge.ConformanceTest do
     # The probe carries the event's own run_id, so a cross-run echo is refused like any other
     # cross-run frame instead of being masked by a probe in the bound run.
     probe_run_id = Map.get(event, "run_id", @run_id)
+    # Unique per call, so the terminator can never be an echo the core emitted for
+    # another reason, and its seq never collides with a frame the core numbers itself.
+    probe_token = System.unique_integer([:positive])
     probe =
       event_frame(
-        %{"type" => "echo", "body" => %{"probe" => seq}, "run_id" => probe_run_id},
-        seq + 1_000_000
+        %{"type" => "echo", "body" => %{"probe" => probe_token}, "run_id" => probe_run_id},
+        seq + 1_000_000 + probe_token
       )
 
     :ok = CorePort.send_frame(port, probe)
+
+    refused? = fn frame ->
+      case Envelope.decode(frame) do
+        {:ok, decoded} ->
+          decoded.type == "error" and decoded.body == %{"reason" => "wrong_run"} and
+            decoded.run_id == probe_run_id
+
+        _ ->
+          false
+      end
+    end
 
     if expected_count == nil do
       Stream.repeatedly(fn -> next(port) end)
       |> Enum.take_while(&(&1 != probe))
     else
-      frames = Stream.repeatedly(fn -> next(port) end) |> Enum.take(expected_count)
-      terminator = next(port)
+      # Read until the terminator, however many frames arrive, then check the count:
+      # taking exactly expected_count first would consume an extra frame as the
+      # terminator and could pass it off as the probe.
+      {frames, terminator} =
+        Stream.repeatedly(fn -> next(port) end)
+        |> Enum.reduce_while({[], nil}, fn frame, {acc, _} ->
+          if frame == probe or refused?.(frame),
+            do: {:halt, {acc, frame}},
+            else: {:cont, {acc ++ [frame], nil}}
+        end)
 
-      probe_refused =
-        case Envelope.decode(terminator) do
-          {:ok, decoded} ->
-            decoded.type == "error" and decoded.body == %{"reason" => "wrong_run"} and
-              decoded.run_id == probe_run_id
-
-          _ ->
-            false
-        end
-
-      assert terminator == probe or probe_refused,
+      assert terminator == probe or refused?.(terminator),
              "probe was not answered as the end of an event's frames: #{inspect(terminator)}"
+
+      assert length(frames) == expected_count,
+             "expected #{expected_count} frames, got #{length(frames)} before the probe"
 
       frames
     end

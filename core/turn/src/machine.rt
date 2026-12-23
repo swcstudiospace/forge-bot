@@ -321,7 +321,9 @@ impl Machine {
             let mut found = false;
             for other in &self.queue {
                 if same(&other.id, &input.id)
-                    && (!same_lane(other.lane, input.lane) || !same_source(other.source, input.source))
+                    && (!same_lane(other.lane, input.lane)
+                        || !same_source(other.source, input.source)
+                        || !same(&other.content, &input.content))
                 {
                     found = true;
                 }
@@ -430,8 +432,6 @@ impl Machine {
             if cut {
                 self.cuts = self.cuts.saturating_add(1);
                 self.nudges = 0;
-                self.repeats = 0;
-                self.previous = Vec::new();
                 self.on_result = false;
                 let mut rows = Vec::new();
                 rows.push(Row::Assistant { calls });
@@ -451,8 +451,6 @@ impl Machine {
             }
             self.nudges = 0;
             self.cuts = 0;
-            self.repeats = 0;
-            self.previous = Vec::new();
             self.on_result = false;
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls });
@@ -462,8 +460,6 @@ impl Machine {
         if cut {
             // A reply cut for length runs none of its calls.
             self.cuts = self.cuts.saturating_add(1);
-            self.repeats = 0;
-            self.previous = Vec::new();
             let slots = self.plan(calls, true, false);
             let mut rows = Vec::new();
             rows.push(Row::Assistant { calls: calls_of(&slots) });
@@ -489,7 +485,7 @@ impl Machine {
     fn repeated(&mut self, calls: &[Call]) -> bool {
         let mut batch = Vec::new();
         for call in calls {
-            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.json) });
+            batch.push(Asked { name: copy(&call.name), args: copy(&call.args.canonical) });
         }
         if same_batch(&batch, &self.previous) {
             self.repeats = self.repeats.saturating_add(1);
@@ -872,7 +868,13 @@ impl Machine {
                 self.journal(rows, Then::End(Reason::Interrupted))
             }
             Phase::Tools(slots) => self.abandon(slots),
-            _ => self.end(Reason::Interrupted),
+            // No reply is journalled yet in these phases, so there is no assistant row to
+            // write; end() adds the closing note exactly when the last row is a result
+            // (on_result), and its ack re-enters end() once with on_result cleared.
+            Phase::ModelHook | Phase::StopHook { calls: _ } | Phase::Idle | Phase::Model => {
+                self.end(Reason::Interrupted)
+            }
+            Phase::New | Phase::Ended => self.end(Reason::Interrupted),
         }
     }
 

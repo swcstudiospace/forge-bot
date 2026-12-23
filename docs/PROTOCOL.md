@@ -40,7 +40,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `cancel` | empty | Ends the turn |
 
 - **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`.
-- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it only when lane and source are the same; otherwise it is refused (`duplicate_input`) and the queued input keeps its place. At most 256 wait.
+- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. `content` is a string. A second input with a queued id replaces it only when lane, source and content are all the same; otherwise it is refused (`duplicate_input`) and the queued input keeps its place. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
 
 ## Effects
@@ -73,7 +73,7 @@ Rows name what the host already holds; they carry no message text or tool output
 - Arguments are checked after the `before_tool` hook. The row, the approval and the execution carry the same bytes.
 - Calls in a row that only read are executed together. Every other call runs alone, in order.
 - A reply cut for length runs none of its calls; three in a row end the turn (`output_limit`).
-- A batch with the same names and arguments as the two before it is not run.
+- A batch with the same names and arguments as the two before it is not run. Arguments are compared by value, ignoring whitespace and key order, and a cut or empty reply in between does not reset the count. Arguments with a duplicate or escaped key at any depth, or that are not an object, are settled as `not_executed` with `why` `bad_arguments`, never run.
 - A reply with neither text nor calls is asked for twice more, then the turn ends (`incomplete_response`).
 - `turn.end` has one `reason` from the closed set of SPEC section 4. Only `text_response` is `completed`. The `goal_*`, `budget_exhausted`, `policy_refused` and `approval_refused` reasons are reserved for later phases.
 

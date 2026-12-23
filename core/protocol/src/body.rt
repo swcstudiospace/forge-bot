@@ -196,7 +196,7 @@ impl<'a> Reader<'a> {
         if json.len() > MAX_ARGS {
             return None;
         }
-        let keys = match self.members(at) {
+        let mut keys = match self.members(at) {
             Some(members) => {
                 let mut keys = Vec::new();
                 for member in members {
@@ -206,11 +206,181 @@ impl<'a> Reader<'a> {
             }
             None => None,
         };
-        // An object whose names cannot be read is not passed on as one that has none.
-        if keys.is_none() && matches!(self.node(at)?.kind, Kind::Object) {
-            return None;
+        // Duplicate or escaped keys anywhere inside args settle as bad_arguments (keys
+        // None), never as an invalid event and never as runnable arguments: the same
+        // treatment a non-object args already gets.
+        if keys.is_some() {
+            let root = self.node(at)?;
+            let mut index = at;
+            while let Some(node) = self.nodes.get(index) {
+                if node.depth < root.depth {
+                    break;
+                }
+                if matches!(node.kind, Kind::Object) && self.members(index).is_none() {
+                    keys = None;
+                    break;
+                }
+                index = index.saturating_add(1);
+            }
         }
-        Some(Args { json: copy(json), keys })
+        let canonical = self.canonical(at);
+        Some(Args { json: copy(json), canonical, keys })
+    }
+
+    fn key_before(self, keys: &[usize], left: usize, right: usize) -> bool {
+        let spans = |at: usize| -> Option<&'a [u8]> {
+            match keys.get(at) {
+                Some(index) => match self.node(*index) {
+                    Some(node) => self.payload.get(node.start..node.end),
+                    None => None,
+                },
+                None => None,
+            }
+        };
+        match (spans(left), spans(right)) {
+            (Some(a), Some(b)) => {
+                let mut index: usize = 0;
+                loop {
+                    match (a.get(index), b.get(index)) {
+                        (Some(x), Some(y)) => {
+                            if x != y {
+                                return *x < *y;
+                            }
+                            index = index.saturating_add(1);
+                        }
+                        (None, Some(_)) => return true,
+                        _ => return false,
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn canon_one(self, at: usize, slots: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let node = match self.node(at) {
+            Some(node) => node,
+            None => return out,
+        };
+        match node.kind {
+            Kind::Array => {
+                out.push(b'[');
+                let mut first = true;
+                for child in self.children(at) {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    if let Some(text) = slots.get(child) {
+                        out.extend_from_slice(text);
+                    }
+                }
+                out.push(b']');
+                out
+            }
+            Kind::Object => {
+                let mut keys: Vec<usize> = Vec::new();
+                let mut values: Vec<usize> = Vec::new();
+                let mut pending: Option<usize> = None;
+                for child in self.children(at) {
+                    match pending {
+                        None => pending = Some(child),
+                        Some(key) => {
+                            keys.push(key);
+                            values.push(child);
+                            pending = None;
+                        }
+                    }
+                }
+                out.push(b'{');
+                let mut done: Vec<usize> = Vec::new();
+                let mut emitted: usize = 0;
+                while emitted < keys.len() {
+                    let mut best: Option<usize> = None;
+                    let mut i: usize = 0;
+                    while i < keys.len() {
+                        let mut skip = false;
+                        for d in &done {
+                            if *d == i {
+                                skip = true;
+                            }
+                        }
+                        if !skip {
+                            match best {
+                                None => best = Some(i),
+                                Some(b) => {
+                                    if self.key_before(&keys, i, b) {
+                                        best = Some(i);
+                                    }
+                                }
+                            }
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    match best {
+                        Some(p) => {
+                            if emitted > 0 {
+                                out.push(b',');
+                            }
+                            if let Some(key) = keys.get(p) {
+                                out.push(b'"');
+                                if let Some(knode) = self.node(*key) {
+                                    if let Some(text) = self.payload.get(knode.start..knode.end) {
+                                        out.extend_from_slice(text);
+                                    }
+                                }
+                                out.push(b'"');
+                                out.push(b':');
+                            }
+                            if let Some(value) = values.get(p) {
+                                if let Some(text) = slots.get(*value) {
+                                    out.extend_from_slice(text);
+                                }
+                            }
+                            done.push(p);
+                            emitted = emitted.saturating_add(1);
+                        }
+                        None => break,
+                    }
+                }
+                out.push(b'}');
+                out
+            }
+            Kind::String => {
+                out.push(b'"');
+                if let Some(text) = self.payload.get(node.start..node.end) {
+                    out.extend_from_slice(text);
+                }
+                out.push(b'"');
+                out
+            }
+            _ => {
+                if let Some(text) = self.payload.get(node.start..node.end) {
+                    out.extend_from_slice(text);
+                }
+                out
+            }
+        }
+    }
+
+    fn canonical(self, at: usize) -> Vec<u8> {
+        let mut slots: Vec<Vec<u8>> = Vec::new();
+        for _ in self.nodes {
+            slots.push(Vec::new());
+        }
+        let mut index = self.nodes.len();
+        while index > at {
+            index = index.saturating_sub(1);
+            let built = self.canon_one(index, &slots);
+            if let Some(slot) = slots.get_mut(index) {
+                *slot = built;
+            }
+        }
+        match slots.get(at) {
+            Some(text) => copy(text),
+            None => Vec::new(),
+        }
     }
 
     fn call(self, at: usize) -> Option<Call> {
@@ -342,13 +512,23 @@ impl<'a> Reader<'a> {
             b"runtime" => Source::Runtime,
             _ => return None,
         };
-        // The content is the host's to keep. The turn needs only that there is some.
-        find(&members, b"content")?;
-        Some(Event::Input(Input { id, lane, source }))
+        // The content is the host's to keep, but the core pins a queued id to the string
+        // first queued under it, so a replacement cannot silently swap the message.
+        let content = copy(self.raw(find(&members, b"content")?)?);
+        let content_node = self.node(find(&members, b"content")?)?;
+        if !matches!(content_node.kind, Kind::String) {
+            return None;
+        }
+        Some(Event::Input(Input { id, lane, source, content }))
     }
 
     fn model_done(self, at: usize) -> Option<Event> {
         let members = self.object(at, &[b"stop", b"text", b"calls", b"usage"])?;
+        if let Some(value) = find(&members, b"usage") {
+            if !matches!(self.node(value)?.kind, Kind::Object) {
+                return None;
+            }
+        }
         let cut = match self.text(find(&members, b"stop")?)? {
             b"length" => true,
             b"end" | b"tool_use" | b"other" => false,
@@ -385,7 +565,10 @@ impl<'a> Reader<'a> {
         let members = self.object(at, &[b"id", b"ok", b"content"])?;
         let id = self.name(find(&members, b"id")?)?;
         let ok = self.flag(find(&members, b"ok")?)?;
-        find(&members, b"content")?;
+        let content_node = self.node(find(&members, b"content")?)?;
+        if !matches!(content_node.kind, Kind::String) {
+            return None;
+        }
         Some(Event::ToolResult { id, ok })
     }
 
@@ -413,7 +596,9 @@ impl<'a> Reader<'a> {
         let members = self.object(at, &[b"message"])?;
         if let Some(value) = find(&members, b"message") {
             let node = self.node(value)?;
-            if !matches!(node.kind, Kind::String) {
+            if !matches!(node.kind, Kind::String)
+                || node.end.saturating_sub(node.start) > 4096
+            {
                 return None;
             }
         }
