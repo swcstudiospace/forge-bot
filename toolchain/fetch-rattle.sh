@@ -1,23 +1,31 @@
 #!/usr/bin/env bash
 # Origin: forge
-# Puts the pinned Rattle source at .rattle, where MODULE.bazel expects it.
-#   toolchain/fetch-rattle.sh                        clone the pinned commit
-#   RATTLE_SRC=/path toolchain/fetch-rattle.sh       link a checkout that is already at that commit
+# Puts the pinned Rattle source at .rattle, where MODULE.bazel expects it, and refuses one that holds
+# anything but that commit.
+#   toolchain/fetch-rattle.sh                        fetch the pinned commit from GitHub
+#   RATTLE_SRC=/path toolchain/fetch-rattle.sh       fetch it from a checkout on this host
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 commit="$(cat toolchain/RATTLE_COMMIT)"
 
-if [[ ! -e .rattle ]]; then
-	if [[ -n "${RATTLE_SRC:-}" ]]; then
-		ln -s "$RATTLE_SRC" .rattle
-	else
-		git init -q .rattle
-		git -C .rattle fetch -q --depth 1 https://github.com/anthropics/rattle "$commit"
-		git -C .rattle checkout -q FETCH_HEAD
-	fi
+fail() {
+	echo ".rattle $1; remove it and run this again" >&2
+	exit 1
+}
+
+if [[ ! -e .rattle && ! -L .rattle ]]; then
+	# Made aside and then moved, so an interrupted run leaves nothing that passes for a checkout.
+	partial="$(mktemp -d .rattle-partial.XXXXXX)"
+	trap 'rm -rf -- "$partial"' EXIT
+	git init -q "$partial"
+	git -C "$partial" fetch -q --depth 1 "${RATTLE_SRC:-https://github.com/anthropics/rattle}" "$commit"
+	git -C "$partial" checkout -q FETCH_HEAD
+	mv -- "$partial" .rattle
 fi
 
-head="$(git -C .rattle rev-parse HEAD)"
-[[ "$head" == "$commit" ]] || { echo ".rattle is at $head, not the pinned $commit" >&2; exit 1; }
-[[ -z "$(git -C .rattle status --porcelain --untracked-files=no)" ]] || { echo ".rattle has local changes" >&2; exit 1; }
+[[ -d .rattle/.git && ! -L .rattle ]] || fail "is not a checkout of its own"
+head="$(git -C .rattle rev-parse --verify HEAD)" || fail "has no commit"
+[[ "$head" == "$commit" ]] || fail "is at $head, not the pinned $commit"
+extra="$(git -C .rattle status --porcelain --untracked-files=all --ignored)"
+[[ -z "$extra" ]] || fail "holds files that are not in the pinned commit"
 echo "Rattle $commit is at .rattle"

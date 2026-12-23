@@ -13,3 +13,4 @@ deps/
 /user.bazelrc
 /local/
 __pycache__/
+/.rattle-partial.*

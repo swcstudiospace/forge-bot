@@ -7,7 +7,12 @@ Every code file says where it came from in a comment among its first five lines:
     Origin: forge                  written here
     Origin: <source>:<path>        ported from <path> of a source in sources.toml
 
-The gate fails closed: a code file without that line, or one it cannot read, is an error.
+The gate fails closed: a code file without that line, or one it cannot read, is an error. A code
+file is one with a known suffix, in any case, a Bazel file, or a script that starts with `#!`.
+
+It checks what a file declares, not where its text really came from: review has to catch a port
+declared as `forge`. With `--cleared`, only sources in that manifest (the base branch's) may be
+ported from, so one change cannot clear a source and take from it.
 """
 
 from __future__ import annotations
@@ -22,6 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CODE = frozenset(
     ".antt .bazel .bzl .c .cc .cpp .erl .ex .exs .go .h .hrl .js .jsx .lua .nix .proto .py .rs .rt .sh .sql .tf .ts .tsx".split()
 )
+CODE_NAMES = frozenset({"build", "workspace"})
+# Read by the build from the workspace itself, so a committed one would run in CI.
+PER_HOST = frozenset({"user.bazelrc", "local", ".rattle"})
 HEAD_LINES = 5
 ORIGIN = re.compile(r"^\s*(?:#|//!?|--|%%?)\s*Origin:\s*(\S+)\s*$")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -45,7 +53,19 @@ def load_sources(text: str) -> tuple[dict[str, dict], list[str]]:
             errors.append(f"sources.toml: {name}: no licence")
         elif source["licence"] == "NONE" and source.get("use") != "ideas":
             errors.append(f"sources.toml: {name}: no licence, so its use must be 'ideas'")
+        # Last, so that a source with a broken exclusion list can be ported from by no file.
+        excluded = source.get("excluded", [])
+        if not isinstance(excluded, list) or not all(isinstance(item, str) and item for item in excluded):
+            errors.append(f"sources.toml: {name}: excluded is not a list of paths")
+            source["use"] = "refused"
     return sources, errors
+
+
+def is_code(path: Path) -> bool:
+    if path.suffix.lower() in CODE or path.name.lower() in CODE_NAMES:
+        return True
+    with path.open("rb") as file:
+        return file.read(2) == b"#!"
 
 
 def origin_of(text: str) -> str | None:
@@ -76,16 +96,22 @@ def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | No
     return None
 
 
-def check(root: Path, names: list[str]) -> list[str]:
+def check(root: Path, names: list[str], cleared: str | None = None) -> list[str]:
     sources, errors = load_sources((root / "sources.toml").read_text(encoding="utf-8"))
+    if cleared is not None:
+        base, _ = load_sources(cleared)
+        sources = {name: source for name, source in sources.items() if name in base}
     notice_path = root / "NOTICE"
     notice = notice_path.read_text(encoding="utf-8") if notice_path.is_file() else ""
     for name in names:
         path = root / name
-        if path.suffix not in CODE:
+        if PurePosixPath(name).parts[0] in PER_HOST:
+            errors.append(f"{name}: a per-host file must not be committed")
             continue
         if not path.is_file():
             errors.append(f"{name!r}: listed by git but not a readable file")
+            continue
+        if not is_code(path):
             continue
         origin = origin_of(path.read_text(encoding="utf-8", errors="replace"))
         if origin is None:
@@ -104,8 +130,12 @@ def listed(root: Path) -> list[str]:
     return [name for name in output.split("\0") if name]
 
 
-def main() -> int:
-    errors = check(ROOT, listed(ROOT))
+def main(arguments: list[str]) -> int:
+    if arguments and (len(arguments) != 2 or arguments[0] != "--cleared"):
+        print("usage: check_provenance.py [--cleared SOURCES.toml]")
+        return 2
+    cleared = Path(arguments[1]).read_text(encoding="utf-8") if arguments else None
+    errors = check(ROOT, listed(ROOT), cleared)
     for error in errors:
         print(error)
     print("provenance check:", "FAIL" if errors else "ok")
@@ -113,4 +143,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

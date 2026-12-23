@@ -37,12 +37,34 @@ defmodule Forge.ConformanceTest do
     assert actual == second.effects
   end
 
+  defmodule Broken do
+    @behaviour Forge.Conformance.Core
+
+    @impl true
+    def new, do: :idle
+
+    @impl true
+    def step(_state, %{"type" => "input"}), do: raise("boom")
+    def step(_state, _event), do: :nothing
+  end
+
+  test "a core that raises or answers in the wrong shape is a mismatch, not a crash" do
+    {:ok, [first, second]} = Conformance.load(@echo)
+
+    assert {:error, %{line: 1, actual: {:crash, {:error, %RuntimeError{}}}}} =
+             Conformance.run([first], Broken)
+
+    assert {:error, %{line: 2, actual: {:crash, {:bad_return, :nothing}}}} =
+             Conformance.run([second], Broken)
+  end
+
   for {name, text} <- [
         empty: "\n",
         not_json: "{",
         extra_key: ~s({"event": {"type": "a"}, "effects": [], "note": 1}),
         untyped_event: ~s({"event": {}, "effects": []}),
         untyped_effect: ~s({"event": {"type": "a"}, "effects": [{}]}),
+        empty_type: ~s({"event": {"type": ""}, "effects": []}),
         effects_not_a_list: ~s({"event": {"type": "a"}, "effects": {}})
       ] do
     @tag :tmp_dir

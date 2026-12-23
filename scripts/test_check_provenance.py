@@ -87,6 +87,35 @@ class Gate(unittest.TestCase):
                 found = self.errors({}, sources=broken)
                 self.assertTrue(any(because in error for error in found), found)
 
+    def test_code_is_found_by_suffix_in_any_case_name_or_shebang(self) -> None:
+        for name, text in (("a.PY", "x\n"), ("b.Ex", "x\n"), ("BUILD", "x\n"), ("tool", "#!/bin/sh\n")):
+            with self.subTest(name):
+                self.assertEqual(len(self.errors({name: text})), 1)
+
+    def test_excluded_must_be_a_list_of_paths(self) -> None:
+        for value in ('"vendor/shell"', "1", '[""]'):
+            with self.subTest(value):
+                broken = SOURCES.replace('["vendor/shell"]', value)
+                found = self.errors({"a.py": "# Origin: lib:vendor/shell/a.py\n"}, sources=broken)
+                self.assertTrue(any("not a list of paths" in error for error in found), found)
+                self.assertTrue(any(error.startswith("a.py:") for error in found), found)
+
+    def test_a_per_host_file_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "sources.toml").write_text(SOURCES, encoding="utf-8")
+            found = gate.check(Path(folder), ["user.bazelrc", "local/rattle.sh"])
+            self.assertEqual(len(found), 2, found)
+
+    def test_a_source_must_already_be_cleared_in_the_base(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, text in (("sources.toml", SOURCES), ("NOTICE", NOTICE), ("a.py", "# Origin: lib:a.py\n")):
+                (root / name).write_text(text, encoding="utf-8")
+            self.assertEqual(gate.check(root, ["a.py"], cleared=SOURCES), [])
+            found = gate.check(root, ["a.py"], cleared="")
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("unknown source", found[0])
+
     def test_a_listed_file_that_is_missing_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "sources.toml").write_text(SOURCES, encoding="utf-8")

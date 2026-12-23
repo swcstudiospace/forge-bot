@@ -16,7 +16,8 @@ defmodule Forge.Conformance do
   end
 
   @type transcript_step :: %{line: pos_integer(), event: map(), effects: [map()]}
-  @type mismatch :: %{line: pos_integer(), expected: [map()], actual: [map()]}
+  @typedoc "`actual` is the core's effects, or `{:crash, reason}` where it gave none."
+  @type mismatch :: %{line: pos_integer(), expected: [map()], actual: [map()] | {:crash, term()}}
 
   @doc "Reads a transcript. An empty or malformed one is an error, never a pass."
   @spec load(Path.t()) :: {:ok, [transcript_step(), ...]} | {:error, String.t()}
@@ -36,7 +37,7 @@ defmodule Forge.Conformance do
   def run([_ | _] = steps, core) do
     steps
     |> Enum.reduce_while(core.new(), fn %{event: event, effects: expected} = step, state ->
-      case core.step(state, event) do
+      case answer(core, state, event) do
         {next, ^expected} ->
           {:cont, next}
 
@@ -48,6 +49,16 @@ defmodule Forge.Conformance do
       {:mismatch, mismatch} -> {:error, mismatch}
       _state -> :ok
     end
+  end
+
+  # A core that raises, exits or answers in the wrong shape is a mismatch at that line.
+  defp answer(core, state, event) do
+    case core.step(state, event) do
+      {next, effects} when is_list(effects) -> {next, effects}
+      other -> {state, {:crash, {:bad_return, other}}}
+    end
+  catch
+    kind, reason -> {state, {:crash, {kind, reason}}}
   end
 
   defp parse(text) do
@@ -73,7 +84,7 @@ defmodule Forge.Conformance do
       when map_size(step) == 2 and is_list(effects) ->
         if Enum.all?([event | effects], &typed?/1),
           do: {:ok, %{event: event, effects: effects}},
-          else: {:error, "the event and each effect need a string \"type\""}
+          else: {:error, "the event and each effect need a non-empty string \"type\""}
 
       {:ok, _} ->
         {:error, "a step is an object with \"event\" and a list of \"effects\""}
@@ -83,6 +94,6 @@ defmodule Forge.Conformance do
     end
   end
 
-  defp typed?(%{"type" => type}), do: is_binary(type)
+  defp typed?(%{"type" => type}), do: is_binary(type) and type != ""
   defp typed?(_), do: false
 end

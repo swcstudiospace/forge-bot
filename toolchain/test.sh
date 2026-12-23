@@ -23,9 +23,11 @@ for label in $tests; do
 	runfiles="$(realpath "bazel-bin/$package/$name.sh.runfiles")"
 	out="$(realpath "bazel-bin/$package")"
 	for harness in "${name}_harness" "${name}_io_harness"; do
-		printf '#!/bin/sh\nexec qemu-x86_64 -cpu max "%s" "$@"\n' "$out/$harness" >"$wrappers/$harness"
+		printf '#!/usr/bin/env bash\nexec qemu-x86_64 -cpu max %q "$@"\n' "$out/$harness" >"$wrappers/$harness"
 		chmod +x "$wrappers/$harness"
 	done
-	list="$(find "$out" -maxdepth 1 -name '*.test-list' | head -n 1)"
-	bash "$runfiles/rattle+/bazel/run_tests.sh" "$wrappers/${name}_harness" "$wrappers/${name}_io_harness" "$list"
+	# The runfiles of one rattle_test hold the list of its own crate and no other.
+	mapfile -t lists < <(find "$runfiles/" -name '*.test-list')
+	((${#lists[@]} == 1)) || { echo "$label: found ${#lists[@]} test lists, not one" >&2; exit 1; }
+	bash "$runfiles/rattle+/bazel/run_tests.sh" "$wrappers/${name}_harness" "$wrappers/${name}_io_harness" "${lists[0]}"
 done

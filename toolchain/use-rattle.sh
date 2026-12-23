@@ -19,6 +19,6 @@ sh_binary(
     visibility = ["//visibility:public"],
 )
 BUILD
-printf '#!/bin/sh\n# Origin: forge\nexec %q "$@"\n' "$compiler" >local/rattle.sh
+printf '#!/usr/bin/env bash\n# Origin: forge\nexec %q "$@"\n' "$compiler" >local/rattle.sh
 chmod +x local/rattle.sh
 printf 'build --@rattle//bazel:rattle=@@//local:rattle\n' >user.bazelrc
