@@ -90,6 +90,24 @@ fn same(left: &[u8], right: &[u8]) -> bool {
     left == right
 }
 
+fn same_lane(left: Lane, right: Lane) -> bool {
+    match (left, right) {
+        (Lane::Steering, Lane::Steering) => true,
+        (Lane::Aside, Lane::Aside) => true,
+        (Lane::FollowUp, Lane::FollowUp) => true,
+        (Lane::Continuation, Lane::Continuation) => true,
+        _ => false,
+    }
+}
+
+fn same_source(left: Source, right: Source) -> bool {
+    match (left, right) {
+        (Source::Operator, Source::Operator) => true,
+        (Source::Runtime, Source::Runtime) => true,
+        _ => false,
+    }
+}
+
 fn copy(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(bytes);
@@ -297,6 +315,22 @@ impl Machine {
 
     fn input(&mut self, phase: Phase, input: Input) -> Phase {
         let lane = input.lane;
+        // Replacement is lane-pinned: a queued id may only be replaced by the same lane and
+        // source, so a later input cannot reclassify an earlier one's admission wave.
+        let conflict = {
+            let mut found = false;
+            for other in &self.queue {
+                if same(&other.id, &input.id)
+                    && (!same_lane(other.lane, input.lane) || !same_source(other.source, input.source))
+                {
+                    found = true;
+                }
+            }
+            found
+        };
+        if conflict {
+            return self.refuse(Refusal::DuplicateInput, phase);
+        }
         if !self.enqueue(input) {
             return self.refuse(Refusal::QueueFull, phase);
         }

@@ -40,7 +40,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `cancel` | empty | Ends the turn |
 
 - **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`.
-- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it. At most 256 wait.
+- **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it only when lane and source are the same; otherwise it is refused (`duplicate_input`) and the queued input keeps its place. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
 
 ## Effects
@@ -89,7 +89,7 @@ The transcripts in [core/conformance](../core/conformance/transcripts) show each
 | JSON that is not an envelope | `invalid_envelope` | Goes on |
 | A body that does not fit its type | `invalid_event` | Goes on |
 | Another run's `run_id` | `wrong_run` | Goes on |
-| An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack` or `queue_full` | Goes on |
+| An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack`, `queue_full` or `duplicate_input` | Goes on |
 | Another `v`, in any frame | `unsupported_version` | Exits 4 |
 | A length over the limit | `frame_too_large` | Exits 3 |
 

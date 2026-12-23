@@ -69,13 +69,41 @@ defmodule Forge.ConformanceTest do
 
   # Sends one event and takes every frame that answers it. An echo, which the core answers in any
   # state, marks the end: a frame that the transcript does not list would arrive before it.
-  defp answers(port, event, seq) do
+  defp answers(port, event, seq, expected_count \\ nil) do
     :ok = CorePort.send_frame(port, event_frame(event, seq))
-    probe = event_frame(%{"type" => "echo", "body" => %{"probe" => seq}}, seq + 1_000_000)
+    # The probe carries the event's own run_id, so a cross-run echo is refused like any other
+    # cross-run frame instead of being masked by a probe in the bound run.
+    probe_run_id = Map.get(event, "run_id", @run_id)
+    probe =
+      event_frame(
+        %{"type" => "echo", "body" => %{"probe" => seq}, "run_id" => probe_run_id},
+        seq + 1_000_000
+      )
+
     :ok = CorePort.send_frame(port, probe)
 
-    Stream.repeatedly(fn -> next(port) end)
-    |> Enum.take_while(&(&1 != probe))
+    if expected_count == nil do
+      Stream.repeatedly(fn -> next(port) end)
+      |> Enum.take_while(&(&1 != probe))
+    else
+      frames = Stream.repeatedly(fn -> next(port) end) |> Enum.take(expected_count)
+      terminator = next(port)
+
+      probe_refused =
+        case Envelope.decode(terminator) do
+          {:ok, decoded} ->
+            decoded.type == "error" and decoded.body == %{"reason" => "wrong_run"} and
+              decoded.run_id == probe_run_id
+
+          _ ->
+            false
+        end
+
+      assert terminator == probe or probe_refused,
+             "probe was not answered as the end of an event's frames: #{inspect(terminator)}"
+
+      frames
+    end
   end
 
   # Every frame that the core writes while it is given a transcript's events.
@@ -86,7 +114,9 @@ defmodule Forge.ConformanceTest do
       name
       |> steps()
       |> Enum.with_index()
-      |> Enum.map(fn {{event, expected}, seq} -> {event, expected, answers(port, event, seq)} end)
+      |> Enum.map(fn {{event, expected}, seq} ->
+        {event, expected, answers(port, event, seq, length(expected))}
+      end)
 
     CorePort.close(port)
     frames

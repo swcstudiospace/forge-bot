@@ -171,6 +171,7 @@ pub enum Refusal {
     UnknownCall,
     WrongAck,
     QueueFull,
+    DuplicateInput,
 }
 
 #[derive(Drop)]

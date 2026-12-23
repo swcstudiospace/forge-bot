@@ -56,3 +56,32 @@ fn nothing_follows_the_end()
     let later = machine.step(steering());
     assert!(matches!(later.first(), Some(Effect::Refused(_))));
 }
+
+fn queued_input(id: &[u8], lane: Lane, source: Source) -> Event {
+    let mut owned = Vec::new();
+    owned.extend_from_slice(id);
+    Event::Input(Input { id: owned, lane, source })
+}
+
+#[test]
+fn replacing_a_queued_input_needs_its_lane_and_source()
+    panics_only_if { ⊤ }
+{
+    let mut machine = Machine::new();
+    assert!(machine.step(open(4)).is_empty());
+    assert!(machine.step(steering()).len() == 1);
+    assert!(machine.step(Event::JournalAck { n: 0 }).len() == 1);
+    let follow_up = queued_input(b"x", Lane::FollowUp, Source::Operator);
+    assert!(machine.step(follow_up).is_empty());
+    let conflict = machine.step(queued_input(b"x", Lane::Steering, Source::Operator));
+    assert!(matches!(
+        conflict.first(),
+        Some(Effect::Refused(crate::types::Refusal::DuplicateInput))
+    ));
+    let same = queued_input(b"x", Lane::FollowUp, Source::Operator);
+    assert!(machine.step(same).is_empty());
+    let reply = Event::ModelDone { cut: false, empty_text: false, calls: Vec::new() };
+    assert!(matches!(machine.step(reply).first(), Some(Effect::Journal { .. })));
+    let admitted = machine.step(Event::JournalAck { n: 1 });
+    assert!(matches!(admitted.first(), Some(Effect::Journal { .. })));
+}
