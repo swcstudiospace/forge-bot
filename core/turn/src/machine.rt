@@ -314,19 +314,22 @@ impl Machine {
 
     /// Queues an input. A later one with the same id takes the place of the earlier one.
     fn enqueue(&mut self, input: Input) -> bool {
-        let queued = std::mem::replace(&mut self.queue, Vec::new());
-        let mut replaced = false;
-        for other in queued {
+        // A refusal changes nothing: a full queue that holds no such id refuses the new input
+        // before the queue is touched, so every queued input keeps its place.
+        let mut held = false;
+        for other in &self.queue {
             if same(&other.id, &input.id) {
-                replaced = true;
-            } else {
-                self.queue.push(other);
+                held = true;
             }
         }
-        // A refusal changes nothing: a full queue that holds no such id refuses the new input
-        // and keeps every queued one, the replaced one included when there is one.
-        if !replaced && self.queue.len() >= MAX_QUEUE {
+        if !held && self.queue.len() >= MAX_QUEUE {
             return false;
+        }
+        let queued = std::mem::replace(&mut self.queue, Vec::new());
+        for other in queued {
+            if !same(&other.id, &input.id) {
+                self.queue.push(other);
+            }
         }
         self.queue.push(input);
         true

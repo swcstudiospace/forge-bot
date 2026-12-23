@@ -1,0 +1,321 @@
+{
+  "briefHash": "f3eb184c064af23df51348d89c53781b7707aef8d133f80720b0d5e954ba07a0",
+  "verdict": {
+    "briefHash": "f3eb184c064af23df51348d89c53781b7707aef8d133f80720b0d5e954ba07a0",
+    "repo": "swcstudiospace/forge-bot",
+    "pr": 5,
+    "headSha": "5e786180c285bb98d5fae1a31d016e909d997d0e",
+    "round": 2,
+    "score": {
+      "score": 2.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "5e786180c285bb98d5fae1a31d016e909d997d0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "core/protocol/src/session.rt answer() returns Answer::Echo for echo frames before event() applies the run_id binding check, so an echo with another run_id after open is echoed instead of refused with ",
+        "body": "core/protocol/src/session.rt answer() returns Answer::Echo for echo frames before event() applies the run_id binding check, so an echo with another run_id after open is echoed instead of refused with wrong_run, contrary to docs/PROTOCOL.md stating that a later frame with another run_id is refused.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "5e786180c285bb98d5fae1a31d016e909d997d0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-1.json is a generated round-1 review artifact committed in this PR, but it records the verdict for superseded head edd69952729635da5bbd4b81791270b6d1e0ec8f rather than th",
+        "body": ".muse-review-artifacts/shadow-1.json is a generated round-1 review artifact committed in this PR, but it records the verdict for superseded head edd69952729635da5bbd4b81791270b6d1e0ec8f rather than the reviewed head, including findings since fixed at this head; landing it leaves a stale verdict in the tree and it should be removed from the PR.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/forge-bot",
+        "pr": 5,
+        "headSha": "5e786180c285bb98d5fae1a31d016e909d997d0e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "core/protocol/src/body.rt"
+        },
+        "title": "Duplicate tool names in open are not rejected: body.rt pushes every tool without a duplicate check and machine.rs tool() returns the first name match for class/decision/interruptible/ends_turn, while ",
+        "body": "Duplicate tool names in open are not rejected: body.rt pushes every tool without a duplicate check and machine.rs tool() returns the first name match for class/decision/interruptible/ends_turn, while a host executor building a name-keyed map conventionally keeps the last definition. The same name can therefore be judged by the core under one definition and executed by the host under another.\n\nChain: 1) Host/config or tool discovery supplies open.tools containing two entries named e.g. shell: first {class:read,decision:allow,required:[cmd]} and second {class:execute,decision:ask}. 2) Core accepts the open (no duplicate check; MAX_LIST only bounds count). 3) Model calls shell; plan/commit/fits and run() use tool() first-match, so no approval.request is emitted and the call is grouped as a parallel read segment. 4) Host executor resolves shell from its own name map (last definition, execute/ask) and runs the command with no operator approval, also interrupting it as a pure read if steering arrives. Impact: approval/segmentation bypass via definition ambiguity.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code asymmetry between body.rt open() tool list construction (no name dedup) and machine.rt tool() first-match lookup, combined with effect.rt emitting only id/name/args to the host\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "8 parts across 44 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.75"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 0 match(es) on added lines (44 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/forge-bot/forge-bot (cwd default)\nmuse: Agent delegation: auto unavailable: workspace is untrusted.\nrun ended with Failed: model did not reach a terminal state within 1 step(s))"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798036484959,
+    "signature": "d208cc9233fc49442ea952f1a43b08a150913ac0a192d62720d9fbf7ad45a143"
+  },
+  "panelScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 4.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 0 match(es) on added lines (47 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "core/protocol/src/body.rt|security|Duplicate tool names in open are not rejected: body.rt pushes every tool without a duplicate check and machine.rs tool()",
+      "|correctness|.muse-review-artifacts/shadow-1.json is a generated round-1 review artifact committed in this PR, but it records the ver",
+      "|correctness|core/protocol/src/session.rt answer() returns Answer::Echo for echo frames before event() applies the run_id binding che"
+    ],
+    "incumbentOnly": [
+      "core/turn/src/machine.rt|correctness|Enqueue refusal can discard queued input and corrupt queue: enqueue() replaces self.queue with empty, rebuilds it skippi"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/forge-bot-5-5e786180c285",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
