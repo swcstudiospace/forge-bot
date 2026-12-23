@@ -1,0 +1,9 @@
+-- Origin: forge
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.forge_protocol.crate.given as given
+
+-- `push_decimal` calls itself on a tenth of its number.
+abbrev pub session-push_decimal-size {𝓁} : given.session-push_decimal-size-type {𝓁}
+session-push_decimal-size out number = number

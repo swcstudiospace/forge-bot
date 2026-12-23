@@ -15,7 +15,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 
 ## Phases
 
-- [ ] **Phase 1: Repository, Bazel and merge gates** - A repo where nothing merges unchecked
+- [x] **Phase 1: Repository, Bazel and merge gates** - A repo where nothing merges unchecked
 - [ ] **Phase 2: Session Provider round trip** - Prove one prompt and reply through Muse
 - [ ] **Phase 3: Asterinas guest boot** - Prove the guest on this server
 - [ ] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
@@ -55,7 +55,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. `bazel test //...` passes on a clean checkout with the lockfile enforced
   2. A Rattle test binary and an Elixir test run through Bazel on the server
   3. A pull request with a failing check or a score under 5/5 does not merge
-**Plans**: 1 plan (01-01)
+**Plans**: 1 plan (01-01), merged as #2
 
 #### Phase 2: Session Provider round trip
 **Goal**: A recorded, repeatable way for a program to get one Muse reply through the Session Provider or the Space
@@ -87,7 +87,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Success Criteria** (what must be TRUE):
   1. A port echo of 1 MB frames works from Elixir
   2. Fuzzing the parser finds no panic, and its totality is stated as a proof or listed as unproved
-**Plans**: TBD
+**Plans**: 1 plan (04-01), in review
 
 #### Phase 5: Turn state machine
 **Goal**: The merged turn loop as a pure function of events

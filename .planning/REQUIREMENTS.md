@@ -106,7 +106,7 @@
 | FND-01, FND-02, FND-03 | 1 | Pending |
 | SPK-01 | 2 | Pending |
 | SPK-02 | 3 | Pending |
-| CORE-01 | 4 | Pending |
+| CORE-01 | 4 | In review |
 | CORE-02, CORE-03, CORE-04 | 5 | Pending |
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Pending |
 | EXEC-01, EXEC-02 | 7 | Pending |

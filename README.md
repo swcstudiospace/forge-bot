@@ -2,7 +2,7 @@
 
 One bot that rebuilds Omega Prime from the ground up and merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. Rattle core, Erlang/OTP and Elixir host, Bazel, and a guest machine of its own for tool calls.
 
-**Status:** Phase 1, the build and merge gates. No agent logic yet.
+**Status:** Phase 4, the core protocol: a Rattle core that reads and writes frames, and the host's end of its pipe. No agent logic yet.
 
 ## Build and test
 
@@ -23,5 +23,6 @@ Erlang/OTP and Elixir are downloaded at pinned versions. `MODULE.bazel.lock` is 
 A pull request merges only with every check green and a Muse review of 5/5. Every code file names its origin in its first lines (`Origin: forge`, or `Origin: <source>:<path>` for a port), and CI refuses a port from a source that [sources.toml](sources.toml) does not clear.
 
 - [Specification](docs/SPEC.md)
+- [Core protocol](docs/PROTOCOL.md)
 - [Roadmap: 6 milestones, 25 phases](.planning/ROADMAP.md)
 - [Requirements](.planning/REQUIREMENTS.md)
