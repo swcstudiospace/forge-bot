@@ -19,7 +19,8 @@ jobs:
     name: Plan check
     needs: bazel
     if: always()
-    runs-on: ubuntu-24.04
+    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: Require the Bazel tests
@@ -37,12 +38,26 @@ jobs:
 
   bazel:
     name: Bazel test
-    runs-on: ubuntu-24.04
+    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A self-hosted runner has no Bazel of its own, so both kinds get the same pinned Bazelisk.
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: "1.31.0"
+          BAZELISK_SHA256: "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 --max-filesize 50000000 -o "$RUNNER_TEMP/bazelisk" "$asset"
+          echo "${BAZELISK_SHA256}  $RUNNER_TEMP/bazelisk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
       # Not //core: Rattle publishes no compiler, and building it takes hours on far more memory
       # than this runner has. Core crates are tested on a host with toolchain/test.sh.
