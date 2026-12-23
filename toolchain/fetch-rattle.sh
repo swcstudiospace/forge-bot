@@ -21,6 +21,7 @@ if [[ ! -e .rattle && ! -L .rattle ]]; then
 	git -C "$partial" fetch -q --depth 1 "${RATTLE_SRC:-https://github.com/anthropics/rattle}" "$commit"
 	git -C "$partial" checkout -q FETCH_HEAD
 	mv -- "$partial" .rattle
+	trap - EXIT
 fi
 
 [[ -d .rattle/.git && ! -L .rattle ]] || fail "is not a checkout of its own"

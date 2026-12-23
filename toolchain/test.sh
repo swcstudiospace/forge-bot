@@ -9,6 +9,7 @@ if grep -qw avx2 /proc/cpuinfo; then
 	exec bazel test //...
 fi
 
+command -v qemu-x86_64 >/dev/null || { echo "qemu-x86_64 is needed on a processor without AVX2" >&2; exit 1; }
 bazel test -- //... -//core/...
 # Each rattle_test as "package:name".
 tests="$(bazel query 'kind("_crate_test rule", //core/...)' --output=label)"

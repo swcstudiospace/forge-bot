@@ -116,6 +116,16 @@ class Gate(unittest.TestCase):
             self.assertEqual(len(found), 1, found)
             self.assertIn("unknown source", found[0])
 
+    def test_the_base_entry_decides_what_may_be_ported(self) -> None:
+        loosened = SOURCES.replace('["vendor/shell"]', "[]")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, text in (("sources.toml", loosened), ("NOTICE", NOTICE), ("a.py", "# Origin: lib:vendor/shell/a.py\n")):
+                (root / name).write_text(text, encoding="utf-8")
+            found = gate.check(root, ["a.py"], cleared=SOURCES)
+            self.assertEqual(len(found), 1, found)
+            self.assertIn("excluded", found[0])
+
     def test_a_listed_file_that_is_missing_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "sources.toml").write_text(SOURCES, encoding="utf-8")

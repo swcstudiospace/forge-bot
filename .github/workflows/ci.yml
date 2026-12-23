@@ -39,7 +39,8 @@ jobs:
           python3 -I scripts/test_check_provenance.py
           git rev-parse --verify --quiet 'HEAD^1' >/dev/null
           cleared=()
-          if git cat-file -e 'HEAD^1:sources.toml' 2>/dev/null; then
+          # Only the change that adds the gate has no manifest in its base. After that a missing one fails.
+          if git cat-file -e 'HEAD^1:scripts/check_provenance.py' 2>/dev/null; then
             git show 'HEAD^1:sources.toml' > "$RUNNER_TEMP/cleared.toml"
             cleared=(--cleared "$RUNNER_TEMP/cleared.toml")
           fi

@@ -12,7 +12,7 @@ file is one with a known suffix, in any case, a Bazel file, or a script that sta
 
 It checks what a file declares, not where its text really came from: review has to catch a port
 declared as `forge`. With `--cleared`, only sources in that manifest (the base branch's) may be
-ported from, so one change cannot clear a source and take from it.
+ported from, on that manifest's terms, so one change cannot clear a source and take from it.
 """
 
 from __future__ import annotations
@@ -100,7 +100,8 @@ def check(root: Path, names: list[str], cleared: str | None = None) -> list[str]
     sources, errors = load_sources((root / "sources.toml").read_text(encoding="utf-8"))
     if cleared is not None:
         base, _ = load_sources(cleared)
-        sources = {name: source for name, source in sources.items() if name in base}
+        # The base's entry decides, so a change cannot loosen a source and port from it at once.
+        sources = {name: base[name] for name in sources if name in base}
     notice_path = root / "NOTICE"
     notice = notice_path.read_text(encoding="utf-8") if notice_path.is_file() else ""
     for name in names:

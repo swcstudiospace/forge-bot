@@ -54,8 +54,13 @@ defmodule Forge.Conformance do
   # A core that raises, exits or answers in the wrong shape is a mismatch at that line.
   defp answer(core, state, event) do
     case core.step(state, event) do
-      {next, effects} when is_list(effects) -> {next, effects}
-      other -> {state, {:crash, {:bad_return, other}}}
+      {next, effects} = result when is_list(effects) ->
+        if Enum.all?(effects, &is_map/1),
+          do: {next, effects},
+          else: {state, {:crash, {:bad_return, result}}}
+
+      other ->
+        {state, {:crash, {:bad_return, other}}}
     end
   catch
     kind, reason -> {state, {:crash, {kind, reason}}}
