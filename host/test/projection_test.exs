@@ -143,6 +143,10 @@ defmodule Wanda.ProjectionTest do
     assert Projection.load(commits) == {:ok, state(entries)}
   end
 
+  test "a programming error in build/1 is raised, not masked as corrupt" do
+    assert_raise Protocol.UndefinedError, fn -> Projection.load(:not_commits) end
+  end
+
   @tag :capture_log
   test "a known kind that fits no state is corrupt, and logged" do
     commits = [%{seq: 0, at: 1, entries: [%{"kind" => "started", "id" => "x"}]}]

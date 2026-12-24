@@ -114,21 +114,31 @@ defmodule Wanda.Session do
   # of filling its mailbox. Only the task that owns the emit ref, still running, is passed on:
   # a finished task's reused pid cannot broadcast, since its ref was dropped when it finished.
   def handle_call({:delta, emit_ref, delta}, {pid, _tag}, state) do
-    case state.emits do
-      %{^emit_ref => {^pid, :model, _meta}} -> broadcast(state, {:delta, delta})
-      _other -> :ok
-    end
+    reply =
+      case state.emits do
+        %{^emit_ref => {^pid, :model, _meta}} ->
+          broadcast(state, {:delta, delta})
+          :ok
 
-    {:reply, :ok, state}
+        _other ->
+          {:error, :dropped}
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:output, emit_ref, output}, {pid, _tag}, state) do
-    case state.emits do
-      %{^emit_ref => {^pid, :tool, id}} -> broadcast(state, {:output, id, output})
-      _other -> :ok
-    end
+    reply =
+      case state.emits do
+        %{^emit_ref => {^pid, :tool, id}} ->
+          broadcast(state, {:output, id, output})
+          :ok
 
-    {:reply, :ok, state}
+        _other ->
+          {:error, :dropped}
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call(:cancel, _from, %{core: nil} = state), do: {:reply, :ok, state}
@@ -384,14 +394,14 @@ defmodule Wanda.Session do
 
   defp effect("model.request", %{"nudge" => nudge}, state) do
     %{provider: {provider, opts}} = state.config
-    projection = state.projection
+    # Only the reversed message list, not the whole projection, is retained by the task.
+    context = Projection.context(state.projection)
     session = self()
     emit_ref = make_ref()
 
-    # Context is built in the task, not the session process, so scanning it cannot block input.
     emit = fn delta -> emit_call(session, {:delta, emit_ref, delta}, emit_timeout(state.config, :model)) end
 
-    work = fn -> provider.reply(Projection.context(projection), nudge, emit, opts) end
+    work = fn -> provider.reply(context, nudge, emit, opts) end
     {start_task(state, :model, nil, work, emit_ref), []}
   end
 
@@ -469,15 +479,15 @@ defmodule Wanda.Session do
     request = call |> request() |> Map.put(:session, state.id)
     session = self()
     emit_ref = make_ref()
-    projection = state.projection
+    # Only the reversed message list, not the whole projection, is retained by the task.
+    # executor.context/3 (the slow scan) still runs in the task, never in the session.
+    context = Projection.context(state.projection)
     emit = fn output -> emit_call(session, {:output, emit_ref, output}, emit_timeout(state.config, :tool)) end
 
-    # Context building and executor.context/3 run in the task (under the tool timeout), never
-    # in the session process, so a slow scan cannot block input/cancel/etc.
     start_task(state, :tool, call["id"], fn ->
       request =
         if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3),
-          do: Map.put(request, :context, executor.context(request, Projection.context(projection), opts)),
+          do: Map.put(request, :context, executor.context(request, context, opts)),
           else: request
 
       executor.run(request, emit, opts)
@@ -529,13 +539,17 @@ defmodule Wanda.Session do
       Enum.any?(state.config.tools, &match?(%{"name" => ^name, "class" => "read"}, &1))
   end
 
-  # :same / :different for an id already queued or admitted, else :new. Admitted inputs are
-  # found in the context messages (already retained for the model), not a separate forever-set.
+  # :same / :different for an id already queued or admitted in the current turn, else :new.
+  # Only the current turn's admitted inputs count, as `called/2` restricts to the current
+  # batch: an input admitted in an earlier turn may legitimately reuse its id in a new turn.
   defp duplicate_input(state, %{"id" => id} = input) do
     queued = Enum.find(state.projection.queue, &(&1["id"] == id))
 
     admitted =
-      Enum.find(state.projection.messages, &(&1["role"] == "user" and &1["id"] == id))
+      case state.projection.turn do
+        %{inputs: inputs} -> Enum.find(inputs, &(&1["id"] == id))
+        _none -> nil
+      end
 
     existing = queued || admitted
 
@@ -592,10 +606,14 @@ defmodule Wanda.Session do
   defp start_task(state, kind, meta, work, emit_ref \\ nil) do
     task = Task.async(work)
 
-    # Never crash the session on an unexpected kind: fall back to the defaults.
+    # A missing or invalid timeout is a corrupt config (Host validates it at start), so
+    # refuse loudly instead of silently masking it with a hard-coded fallback.
     within =
-      Map.get(state.config.timeouts, kind) ||
-        Map.get(%{model: 600_000, tool: 1_800_000, hook: 60_000, approval: 86_400_000, question: 86_400_000}, kind, :infinity)
+      case Map.fetch(state.config.timeouts, kind) do
+        {:ok, :infinity} -> :infinity
+        {:ok, value} when is_integer(value) and value in 1..86_400_000 -> value
+        _other -> exit({:bad_timeout, kind})
+      end
 
     timer =
       case within do
@@ -738,7 +756,9 @@ defmodule Wanda.Session do
           Map.delete(state.emits, emit_ref)
 
         _other ->
-          Map.reject(state.emits, fn {_ref, {pid, _kind, _meta}} -> pid == task.pid end)
+          # This task registered no emit ref, so it owns none: never drop another
+          # (possibly concurrent, pid-sharing) task's emit registration.
+          state.emits
       end
     %{state | tasks: Map.delete(state.tasks, ref), timers: timers, emits: emits}
   end

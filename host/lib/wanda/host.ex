@@ -265,9 +265,18 @@ defmodule Wanda.Host do
 
     with [_ | _] <- unknown, do: refuse("unknown options: #{inspect(unknown)}")
 
+    # Prefer the atom key when both forms are present: yielding both would put a
+    # duplicate key in the keyword list and let Map.new/1 pick arbitrarily.
     for key <- @options,
-        {:ok, value} <- [Map.fetch(given, key), Map.fetch(given, Atom.to_string(key))],
+        {:ok, value} <- [fetch_option(given, key)],
         do: {key, value}
+  end
+
+  defp fetch_option(given, key) do
+    case Map.fetch(given, key) do
+      {:ok, _value} = ok -> ok
+      :error -> Map.fetch(given, Atom.to_string(key))
+    end
   end
 
   defp attempt(config, session, request, deadline) do
@@ -381,8 +390,37 @@ defmodule Wanda.Host do
       is_boolean(Map.get(tool, "ends_turn", false)) and
       names?(Map.get(tool, "required", [])) and
       Map.get(tool, "required", []) ==
-        Enum.uniq(Map.get(tool, "required", []))
+        Enum.uniq(Map.get(tool, "required", [])) and
+      required_consistent?(tool)
   end
+
+  # When parameters declare properties, the top-level required must name only those.
+  defp required_consistent?(tool) do
+    case Map.get(tool, "parameters") do
+      params when is_map(params) ->
+        case prop_keys(params) do
+          keys when is_list(keys) -> Enum.all?(Map.get(tool, "required", []), &(&1 in keys))
+          _other -> false
+        end
+
+      _other ->
+        true
+    end
+  end
+
+  # Property names as strings (atom and string keys both encode to the same JSON
+  # name), or nil when `properties` is present but not a map.
+  defp prop_keys(params) do
+    props = Map.get(params, "properties", Map.get(params, :properties, %{}))
+
+    if is_map(props),
+      do: Enum.map(Map.keys(props), &key_string/1),
+      else: nil
+  end
+
+  defp key_string(key) when is_binary(key), do: key
+  defp key_string(key) when is_atom(key), do: Atom.to_string(key)
+  defp key_string(_key), do: :__invalid_key__
 
   defp json?(value) do
     JSON.encode!(value)
@@ -395,23 +433,28 @@ defmodule Wanda.Host do
 
   defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
 
-  # Deep JSON-safety: string keys only, and no tuples/atoms (other than bool/nil),
-  # pids, functions or invalid UTF-8 anywhere nested.
+  # Deep JSON-safety: no key or value that JSON cannot encode (tuples, pids,
+  # functions, invalid UTF-8). Atom keys/values encode to their name as a string
+  # through JSON.encode!/1, so declaration helpers using atom keys are accepted.
   defp json_safe?(value) when is_map(value),
-    do: Enum.all?(value, fn {k, v} -> is_binary(k) and String.valid?(k) and json_safe?(v) end)
+    do:
+      Enum.all?(value, fn {k, v} ->
+        (is_binary(k) and String.valid?(k) or is_atom(k)) and json_safe?(v)
+      end)
 
   defp json_safe?(value) when is_list(value), do: Enum.all?(value, &json_safe?/1)
   defp json_safe?(value) when is_binary(value), do: String.valid?(value)
   defp json_safe?(value) when is_number(value) or is_boolean(value) or is_nil(value), do: true
+  defp json_safe?(value) when is_atom(value), do: true
   defp json_safe?(_value), do: false
 
   defp parameters?(params) when is_map(params) do
-    required = Map.get(params, "required", [])
-    props = Map.get(params, "properties", %{})
+    required = Map.get(params, "required", Map.get(params, :required, []))
+    keys = prop_keys(params)
 
-    json_safe?(params) and is_map(props) and is_list(required) and
+    json_safe?(params) and is_list(keys) and is_list(required) and
       Enum.all?(required, &name?/1) and required == Enum.uniq(required) and
-      Enum.all?(required, &(not is_map(props) or is_map_key(props, &1) or props == %{}))
+      Enum.all?(required, &(&1 in keys))
   end
 
   defp parameters?(_other), do: false
@@ -426,9 +469,11 @@ defmodule Wanda.Host do
   defp timeouts(given) do
     unless is_map(given), do: refuse("timeouts is a map")
 
+    # Capped at one day: Process.send_after/3 behaviour is undefined past the
+    # timers' range, so an unbounded value must be refused here, not at task start.
     for {kind, within} <- given,
         not (is_map_key(@defaults.timeouts, kind) and
-               (within == :infinity or (is_integer(within) and within > 0))),
+               (within == :infinity or (is_integer(within) and within in 1..86_400_000))),
         do: refuse("not a timeout: #{inspect({kind, within})}")
 
     Map.merge(@defaults.timeouts, given)
@@ -491,7 +536,16 @@ defmodule Wanda.Host do
 
   defp resolve_parts(dir, [], _links), do: dir
   defp resolve_parts(dir, ["." | rest], links), do: resolve_parts(dir, rest, links)
-  defp resolve_parts(dir, [".." | rest], links), do: resolve_parts(Path.dirname(dir), rest, links)
+
+  # ".." climbs from the *kernel-resolved* dir, not the lexical one: if dir (or a
+  # component of it) is itself a symlink, dirname/1 of the lexical path would climb
+  # to the wrong parent. Re-resolving dir first restores kernel semantics.
+  defp resolve_parts(dir, [".." | rest], links) do
+    case resolve_path(dir, links) do
+      :unresolved -> :unresolved
+      resolved -> resolve_parts(Path.dirname(resolved), rest, links)
+    end
+  end
 
   defp resolve_parts(dir, [part | rest], links) do
     next = Path.join(dir, part)
@@ -502,7 +556,12 @@ defmodule Wanda.Host do
           [top | parts] = Path.split(target)
           resolve_parts(top, parts ++ rest, links - 1)
         else
-          resolve_parts(dir, Path.split(target) ++ rest, links - 1)
+          # A relative target is resolved against the directory containing the
+          # symlink, kernel-resolved first (dir may itself contain a symlink).
+          case resolve_path(dir, links) do
+            :unresolved -> :unresolved
+            resolved -> resolve_parts(resolved, Path.split(target) ++ rest, links - 1)
+          end
         end
 
       {:ok, _target} ->
