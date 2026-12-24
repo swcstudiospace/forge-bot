@@ -45,7 +45,10 @@ def open_no_follow(parts, flags):
     except BaseException:
         os.close(fd)
         raise
-parts = os.path.abspath(target).split(os.sep) + ["wasm32-unknown-unknown", "release"]
+# F-6 (round-2): realpath resolves symlinked prefix components
+# (e.g. /home -> ...) so the O_NOFOLLOW walk does not fail on common
+# layouts; each resolved component is still opened O_NOFOLLOW below.
+parts = os.path.realpath(target).split(os.sep) + ["wasm32-unknown-unknown", "release"]
 dir_fd = open_no_follow(parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 try:
     src_fd = os.open("forge_attestation_canister.wasm", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -57,15 +60,26 @@ try:
     # F-19: pin the destination directory with a per-component
     # O_NOFOLLOW walk (like the source side) so a swapped/symlinked
     # dest directory cannot redirect the tmp file or the rename.
-    dest_abs = os.path.abspath(dest)
+    dest_abs = os.path.realpath(dest)
     dest_dir_parts = dest_abs.split(os.sep)[:-1]
     dest_base = dest_abs.split(os.sep)[-1]
     ddir_fd = open_no_follow(dest_dir_parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     try:
         tmp = dest_base + ".tmp.%d" % os.getpid()
         h = hashlib.sha256()
-        with os.fdopen(src_fd, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=ddir_fd), "wb") as out:
-            src_fd = None
+        # F-6 (round-2): sequential opens (no multi-item with). Transfer
+        # src_fd ownership to the file object BEFORE opening tmp, so a
+        # tmp-open failure cannot double-close src_fd in finally.
+        src = os.fdopen(src_fd, "rb")
+        src_fd = None
+        tmp_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=ddir_fd)
+        try:
+            out = os.fdopen(tmp_fd, "wb")
+        except BaseException:
+            os.close(tmp_fd)
+            src.close()
+            raise
+        with src, out:
             while True:
                 b = src.read(65536)
                 if not b:

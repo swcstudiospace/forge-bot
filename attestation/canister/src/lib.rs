@@ -637,8 +637,21 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
         });
     }
     let n = effective_count();
-    if anchor_next > n || n - anchor_next > MAX_SCAN_PER_CALL {
+    if anchor_next > n {
         return false;
+    }
+    if n - anchor_next > MAX_SCAN_PER_CALL {
+        // F-4 (round-2): a lagging anchor must not fall back to genesis
+        // merely for being >1 window behind the tip — verify is
+        // read-only and a quiescent long log would become permanently
+        // unverifiable. Beyond one window we cannot walk to ROOT in
+        // one call, so tie by predecessor recomputation (the same
+        // check the corrupt-ROOT branch above uses); within one
+        // window the full recompute-to-ROOT walk below still applies,
+        // so a bridged fork anchor still fails there.
+        return LOG.with(|l| l.borrow().get(&(anchor_next - 1))).is_some_and(|e| {
+            e.log_index == anchor_next - 1 && recomputed_entry_root(&e) == Some(anchor_root)
+        });
     }
     let mut root = anchor_root;
     for i in anchor_next..n {
@@ -915,8 +928,18 @@ fn raw_log_tip() -> Option<u64> {
 /// can never make a shorter window posing as the tip pass. An empty
 /// log (`end == 0`, no raw tip) is clean.
 fn tip_end_is_clean(end: u64) -> bool {
+    // F-2 (round-2): `effective_count` now counts the raw tip, so a
+    // corrupt raw tip would satisfy the length check alone — also
+    // require the raw tip record itself to be non-corrupt.
     end == effective_count()
-        && raw_log_tip().map_or(end == 0, |raw| raw.saturating_add(1) == end)
+        && raw_log_tip().map_or(end == 0, |raw| {
+            raw.saturating_add(1) == end
+                && LOG.with(|l| {
+                    l.borrow()
+                        .get(&raw)
+                        .is_some_and(|e| !is_corrupt_record(raw, &e))
+                })
+        })
 }
 
 fn last_valid_entry() -> Option<(u64, Attestation)> {
@@ -1052,6 +1075,36 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
     // successor-walk to ROOT below, may trust this entry.
     if trusted_checkpoint_anchor().0 > 0 && is_valid_stored_entry(idx, entry) {
         return true;
+    }
+    // F-1/F-3 (round-2): checkpoint-covered deep dedup. An entry far
+    // behind the anchor (>1 window from anchor and tip) cannot be
+    // successor-walked in one call, yet trapping its idempotent
+    // resubmission permanently breaks outbox at-least-once retry.
+    // Accept it O(1) when self-valid and covered by a ROOT-tied /
+    // predecessor-tied anchor: last-covered entry must recompute to
+    // the anchor root, earlier ones must link to a self-valid stored
+    // successor (a single-entry tamper breaks that link).
+    let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
+    if anchor_next > 0 && idx < anchor_next && stored_entry_self_valid(idx, entry) {
+        if idx + 1 == anchor_next {
+            if recomputed_entry_root(entry) == Some(anchor_root) {
+                return true;
+            }
+        } else if let Some(succ) = get_attestation(idx + 1) {
+            if succ.log_index == idx + 1
+                && succ.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
+                && stored_entry_self_valid(idx + 1, &succ)
+            {
+                return true;
+            }
+        }
+    }
+    // Tip entry ties directly to ROOT regardless of anchor distance.
+    if root_cell_ok() && stored_entry_self_valid(idx, entry) {
+        let n = effective_count();
+        if idx.checked_add(1) == Some(n) && recomputed_entry_root(entry) == Some(current_root()) {
+            return true;
+        }
     }
     let n = effective_count();
     if idx >= n || n - idx > MAX_SCAN_PER_CALL {
@@ -1221,7 +1274,13 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     }
     let log_nonempty = LOG.with(|l| !l.borrow().is_empty());
     let inconclusive = match log_tip() {
-        Some(tip) => !matches!(reconciled.as_ref(), Some((i, _)) if *i == tip),
+        // F-2 (round-2): a corrupt raw tip beyond the last valid entry
+        // is inconclusive too — never allocate its index (overwriting
+        // the corrupt record / its evidence).
+        Some(tip) => {
+            raw_log_tip() != Some(tip)
+                || !matches!(reconciled.as_ref(), Some((i, _)) if *i == tip)
+        }
         None => log_nonempty,
     };
     if inconclusive {
@@ -1241,9 +1300,11 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     let tip_index = log_tip();
     let log_index = match tip_index {
         // Reuse reconcile's last-valid scan instead of re-walking to genesis.
-        Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => {
-            stored_count.max(tip.saturating_add(1))
-        }
+        // F-2 (round-2): next index derives from the RAW tip so a
+        // corrupt tip key is never reused/overwritten.
+        Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => stored_count
+            .max(raw_log_tip().map(|r| r.saturating_add(1)).unwrap_or(0))
+            .max(tip.saturating_add(1)),
         // F-20: tip exists but reconcile is inconclusive/mismatched —
         // never fork from stored_count/prev_hash alone; fail closed.
         Some(tip) => panic!(
@@ -1357,10 +1418,12 @@ pub fn controller_gate_allows(caller: &str, is_listed: bool) -> bool {
 }
 
 fn is_controller_caller(caller: &str) -> bool {
-    let is_listed = CONTROLLERS.with(|m| {
-        m.borrow().get(&canonical_principal(caller)).unwrap_or(false)
-    });
-    controller_gate_allows(caller, is_listed)
+    // F-11 (round-2): gate on the canonical spelling (the same form
+    // the lookup used), so a variant spelling of a listed controller
+    // is not rejected by re-parsing the raw input.
+    let canonical = canonical_principal(caller);
+    let is_listed = CONTROLLERS.with(|m| m.borrow().get(&canonical).unwrap_or(false));
+    controller_gate_allows(&canonical, is_listed)
 }
 
 /// F-71/F-16: controller-only allowlist management. `allowed=true` lists
@@ -1447,8 +1510,11 @@ pub fn find_by_pr(repo: String, pr: u64) -> Vec<Attestation> {
 /// that the tip is not yet reconciled; an orphan whose ROOT write also
 /// trapped still fails verify closed until reconcile lands ROOT.
 fn effective_count() -> u64 {
-    let tip = log_tip();
-    count().max(tip.map(|t| t.saturating_add(1)).unwrap_or(0))
+    // F-2 (round-2): bound by the RAW tip, not `log_tip` (which skips
+    // corrupt records) — hiding a corrupt tip key would let scans /
+    // snapshot report a shorter log and attest reuse its index.
+    let raw = raw_log_tip();
+    count().max(raw.map(|t| t.saturating_add(1)).unwrap_or(0))
 }
 
 /// Bounded window scan: at most `MAX_SCAN_PER_CALL` entries starting at
@@ -1618,17 +1684,39 @@ fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 
         advance_checkpoint_toward(log_index - 1);
     }
     if !is_valid_stored_entry(log_index - 1, &prev) {
-        // Fallback for a predecessor far *behind* the anchor (anchor
-        // advanced past it): checkpoint distance alone must not reject
-        // it. Require local linkage instead — self-valid, recomputes
-        // to its stored hash (checked below), and its prev_hash names
-        // the stored hash of the entry before it (or genesis at 0).
-        // Global membership is then proven by the caller's window-end
-        // tie (tip ROOT / anchor) in `chain_window`/`chain_certified`.
         if !stored_entry_self_valid(log_index - 1, &prev) {
             return None;
         }
-        if log_index - 1 > 0 {
+        if advance_checkpoint_first {
+            // F-5 (round-2): the attest (write) path has no caller
+            // window-end tie after this call, so local linkage alone
+            // must never make a forked pair canonical. Require an
+            // O(1) consensus tie: checkpoint-covered (recomputes to
+            // the anchor root, or links to a self-valid successor
+            // toward it), recomputes exactly to ROOT (tip), or
+            // extends ROOT by one (prev_hash == ROOT, orphan tip).
+            let pred = log_index - 1;
+            let (a_next, a_root) = trusted_checkpoint_anchor();
+            let covered = a_next > 0
+                && pred < a_next
+                && (if pred + 1 == a_next {
+                    recomputed_entry_root(&prev) == Some(a_root)
+                } else {
+                    get_attestation(pred + 1).is_some_and(|s| {
+                        s.log_index == pred + 1
+                            && s.prev_hash.eq_ignore_ascii_case(&prev.entry_hash)
+                            && stored_entry_self_valid(pred + 1, &s)
+                    })
+                });
+            let tip_tied = root_cell_ok()
+                && (recomputed_entry_root(&prev) == Some(current_root())
+                    || prev.prev_hash.eq_ignore_ascii_case(&hex::encode(current_root())));
+            if !covered && !tip_tied {
+                return None;
+            }
+        } else if log_index - 1 > 0 {
+            // Verify path: local linkage only; `chain_window` /
+            // `chain_certified` add the tip/anchor/ROOT tie after.
             match get_attestation(log_index - 2) {
                 Some(p2)
                     if p2.log_index == log_index - 2
@@ -2619,7 +2707,9 @@ mod tests {
         let mut corrupt = e1.clone();
         corrupt.log_index = u64::MAX;
         plant(&[(0, e0.clone()), (1, e1.clone()), (2, corrupt)], root_of(&e1), 2);
-        assert_eq!(effective_count(), 2);
+        // F-2 (round-2): effective bound counts the RAW corrupt tip.
+        assert_eq!(effective_count(), 3);
+        assert!(!tip_end_is_clean(3), "corrupt raw tip is never clean");
         assert!(!tip_end_is_clean(2));
         assert_eq!(effective_end_root(2, ""), "");
         assert!(!chain_window(0, 2, &e1.entry_hash));
@@ -2838,12 +2928,13 @@ mod tests {
         assert!(!chain_window(0, 100, &entries[99].1.entry_hash));
         assert!(chain_window(100, 200, &entries[199].1.entry_hash));
         assert!(chain_window(200, 251, ""));
-        // Deep dedup (far behind the tip anchor) likewise fails closed
-        // instead of recomputing the whole suffix in one attest call.
+        // F-1/F-3 (round-2): deep dedup covered by the tip anchor is
+        // acked O(1) (checkpoint-covered + successor-linked), so an
+        // outbox retry of a committed entry never traps permanently.
         let key = dedup_key(&with_ci("deep"), &reviewer);
         DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
         REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
-        assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
+        assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 9999), 0);
         assert_eq!(count(), 251);
         // A self-consistent tamper of the deep entry breaks the
         // successor link and must still trap on revalidation.

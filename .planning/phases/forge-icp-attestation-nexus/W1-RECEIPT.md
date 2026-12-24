@@ -1,5 +1,12 @@
 # W1 Receipt — Phase 0 local replica spike
 
+> **STATUS: NOT W1-COMPLETE (F-10, round-2).** This receipt records a
+> drill run against pre-fix code. A fresh-install re-drill at reviewed
+> HEAD (install -> `set_reviewer_allowed` -> submit -> flush -> verify)
+> was **not executed**, and W1 exit proof is **NOT receipted** below.
+> Do not merge or cite this PR as proving W1 exit; re-receipt at HEAD
+> is required first. See "W1 exit proof" at the end of this file.
+
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.
 Realm gate: muse-ssh binding PROVEN for `/home/administrator/src/repos/Forge`

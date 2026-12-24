@@ -180,6 +180,13 @@ fn classify_delivery_error(_msg: &str) -> FailureKind {
     FailureKind::Counted
 }
 
+/// F-8 (round-2): flush preserves seq order for EVERY failure kind —
+/// stop after a non-quarantined failure (reviewer mismatch, decode,
+/// delivery alike); only a quarantined entry may be skipped over.
+fn flush_should_stop(quarantined: bool) -> bool {
+    !quarantined
+}
+
 /// F-76/F-89: record one failed delivery attempt; returns true iff the
 /// entry is now quarantined (skipped by later flushes, no longer
 /// blocking). Only permanent failures count toward quarantine.
@@ -455,23 +462,25 @@ fn spawn_heartbeat(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            // F-7 (round-2): check + write under ONE lock hold, so the
+            // lease cannot be reclaimed between check and write.
             let ours = {
-                let f = file.lock().unwrap();
-                let own = f.metadata();
-                match (own, std::fs::metadata(&path), std::fs::read_to_string(&path)) {
+                let mut f = file.lock().unwrap();
+                let checked = match (f.metadata(), std::fs::metadata(&path), std::fs::read_to_string(&path)) {
                     (Ok(own), Ok(pm), Ok(c)) => {
                         c.trim() == token && (pm.dev(), pm.ino()) == (own.dev(), own.ino())
                     }
                     _ => false,
+                };
+                if checked {
+                    let _ = f.seek(std::io::SeekFrom::Start(0));
+                    let _ = f.write_all(token.as_bytes());
+                    let _ = f.set_len(token.len() as u64); // F-43: no trailing bytes
                 }
+                checked
             };
             if !ours {
                 return;
-            }
-            if let Ok(mut f) = file.lock() {
-                let _ = f.seek(std::io::SeekFrom::Start(0));
-                let _ = f.write_all(token.as_bytes());
-                let _ = f.set_len(token.len() as u64); // F-43: no trailing bytes
             }
         }
     })
@@ -587,6 +596,14 @@ struct WriteFence {
 
 impl WriteFence {
     fn acquire(data_dir: &Path) -> Result<Self> {
+        // F-7 (round-2): short bounded wait. The fence is held only
+        // across tmp-write+rename (never network), so 120s let a busy
+        // fence defeat submit's 2s bounded-lock promise and hang
+        // flush per-ack; 2s matches submit's budget and fails closed.
+        Self::acquire_with_timeout(data_dir, std::time::Duration::from_secs(2))
+    }
+
+    fn acquire_with_timeout(data_dir: &Path, timeout: std::time::Duration) -> Result<Self> {
         use std::os::unix::io::AsRawFd;
         std::fs::create_dir_all(data_dir)?;
         let file = std::fs::OpenOptions::new()
@@ -594,7 +611,7 @@ impl WriteFence {
             .write(true)
             .create(true)
             .open(data_dir.join("outbox.write.lock"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
@@ -1365,6 +1382,12 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
     for _attempt in 0..5 {
         let (count, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= count {
+            // F-9 (round-2): mirror verify_first_window — a stable
+            // snapshot with index past the tip is a plain rejection
+            // (Ok(false)), not retry-then-Err inconclusive.
+            if fetch_chain_snapshot(agent, canister).await? == (count, root) {
+                return Ok(false);
+            }
             continue;
         }
         let mut start = index;
@@ -1564,6 +1587,10 @@ async fn main() -> Result<()> {
                         lock_lost = true;
                         break;
                     }
+                    // F-8 (round-2): preserve seq order — stop unless quarantined.
+                    if flush_should_stop(quarantined) {
+                        break;
+                    }
                     continue;
                 }
                 let encoded = match Encode!(&verdict) {
@@ -1608,6 +1635,10 @@ async fn main() -> Result<()> {
                             if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
                                 eprintln!("flush: seq={seq} attempt persist failed ({e:#}); aborting (lock lost)");
                                 lock_lost = true;
+                                break;
+                            }
+                            // F-8 (round-2): preserve seq order — stop unless quarantined.
+                            if flush_should_stop(quarantined) {
                                 break;
                             }
                             continue;
@@ -1942,6 +1973,20 @@ mod tests {
         std::fs::write(dir.join("outbox-spill.claim.1000"), format!("{}\n", serde_json::to_string(&extra).unwrap())).unwrap();
         let fresh = orphan_claim_entries(&dir, &[OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 }], true).unwrap();
         assert_eq!(fresh.len(), 1, "one unmatched duplicate copy must be recovered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_stops_after_each_nonquarantined_failure_kind() {
+        // F-8 (round-2): reviewer-mismatch / decode / delivery all stop
+        // flush until quarantined, preserving seq order.
+        assert!(flush_should_stop(false));
+        assert!(!flush_should_stop(true));
+        let dir = temp_data_dir("fence");
+        let _held = WriteFence::acquire(&dir).unwrap();
+        let t = std::time::Instant::now();
+        assert!(WriteFence::acquire_with_timeout(&dir, std::time::Duration::from_millis(100)).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "fence wait is bounded short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
