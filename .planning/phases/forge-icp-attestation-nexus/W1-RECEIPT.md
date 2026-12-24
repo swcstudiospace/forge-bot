@@ -65,7 +65,7 @@ provisioner ran `realm up` because the sandbox was `unbound` — self-report).
   historical count, not a current one; re-run the command on a fresh
   checkout for the current count and result.
 - `bash build-canister.sh` → WASM_EXIT=0; `forge-attestation.wasm` 907,735 bytes.
-- `cargo build --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
+- `cargo build --locked --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
 
 ## Local replica + canister
 

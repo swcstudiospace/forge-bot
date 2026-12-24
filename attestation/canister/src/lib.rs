@@ -723,9 +723,41 @@ fn root_cell_ok() -> bool {
 /// anchor to the canonical ROOT hex therefore fails. A planted fork anchor
 /// whose predecessor merely recomputes to its root fails this and falls
 /// back to the genesis anchor in `trusted_checkpoint_anchor`.
+/// F-2: the genesis anchor is ROOT-tied only when recomputing the
+/// stored chain from genesis (within one bounded walk) lands exactly
+/// on the ROOT cell. A self-consistent <=100-entry genesis fork whose
+/// tip never reaches ROOT must not validate early entries merely
+/// because they link locally — `is_valid_stored_entry` gates on this.
+fn genesis_anchor_tied_to_root() -> bool {
+    if !root_cell_ok() {
+        return false;
+    }
+    let n = clean_tip_count();
+    if n == 0 {
+        return current_root() == genesis_root();
+    }
+    if n > MAX_CHAIN_WALK_PER_CALL {
+        return false;
+    }
+    let mut root = genesis_root();
+    for i in 0..n {
+        let Some(e) = LOG.with(|l| l.borrow().get(&i)) else {
+            return false;
+        };
+        if e.log_index != i {
+            return false;
+        }
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    root == current_root()
+}
+
 fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
     if anchor_next == 0 {
-        return anchor_root == genesis_root();
+        return anchor_root == genesis_root() && genesis_anchor_tied_to_root();
     }
     if !root_cell_ok() {
         // F-29 (round-3): a short/corrupt ROOT cannot tie an anchor.
@@ -987,6 +1019,12 @@ fn chain_valid_to_genesis(
 fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
     // F-17: only a ROOT-tied anchor may trust entries.
     let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
+    // F-2: `trusted_checkpoint_anchor` falls back to genesis when the
+    // persisted anchor is untied, and that fallback must never trust
+    // entries without its own ROOT tie (see genesis_anchor_tied_to_root).
+    if anchor_next == 0 && !genesis_anchor_tied_to_root() {
+        return false;
+    }
     valid_from_anchor(idx, entry, anchor_next, anchor_root, |i| {
         LOG.with(|l| l.borrow().get(&i))
     })
@@ -1093,33 +1131,52 @@ fn tip_end_is_clean(end: u64) -> bool {
 /// panicking inconclusive forever. Non-corrupt records are kept.
 fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
     let keep = valid_tip.map(|t| t.saturating_add(1)).unwrap_or(0);
+    // F-13: walk only the numeric-key suffix at/after `keep` (rev
+    // take_while stops at the first key below it), never collect the
+    // whole map — a 1M-entry log with a corrupt tip must not O(n)-collect
+    // in memory on every reconcile. Cost is proportional to the pruned
+    // suffix, not the log. DEDUP is keyed by hash string, so its value
+    // filter cannot range by index; collect only matching keys (bounded
+    // by the pruned count, not the whole map) instead of every key.
     LOG.with(|l| {
-        let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+        let keys: Vec<u64> = l
+            .borrow()
+            .iter()
+            .rev()
+            .take_while(|(k, _)| *k >= keep)
+            .map(|(k, _)| *k)
+            .collect();
         for k in keys {
-            if k >= keep
-                && l
-                    .borrow()
-                    .get(&k)
-                    .is_some_and(|e| is_corrupt_record(k, &e))
+            if l
+                .borrow()
+                .get(&k)
+                .is_some_and(|e| is_corrupt_record(k, &e))
             {
                 let _ = l.borrow_mut().remove(&k);
             }
         }
     });
     CERTIFIED.with(|c| {
-        let keys: Vec<u64> = c.borrow().iter().map(|(k, _)| k).collect();
+        let keys: Vec<u64> = c
+            .borrow()
+            .iter()
+            .rev()
+            .take_while(|(k, _)| *k >= keep)
+            .map(|(k, _)| *k)
+            .collect();
         for k in keys {
-            if k >= keep {
-                let _ = c.borrow_mut().remove(&k);
-            }
+            let _ = c.borrow_mut().remove(&k);
         }
     });
     DEDUP.with(|d| {
-        let keys: Vec<String> = d.borrow().iter().map(|(k, _)| k.clone()).collect();
+        let keys: Vec<String> = d
+            .borrow()
+            .iter()
+            .filter(|(_, v)| dedup_log_index(*v) >= keep)
+            .map(|(k, _)| k.clone())
+            .collect();
         for k in keys {
-            if d.borrow().get(&k).is_some_and(|v| dedup_log_index(v) >= keep) {
-                let _ = d.borrow_mut().remove(&k);
-            }
+            let _ = d.borrow_mut().remove(&k);
         }
     });
     if checkpoint_anchor().0 > keep {
@@ -1684,8 +1741,12 @@ fn init(controllers: Vec<Principal>) {
 /// F-16: controller gate — caller must be an authenticated
 /// (non-anonymous, parseable) principal AND on the stored list.
 pub fn controller_gate_allows(caller: &str, is_listed: bool) -> bool {
+    // F-4: reject the management canister (`aaaaa-aa`) too — init and
+    // set_controller refuse it, and the gate itself must fail closed
+    // even if it were ever inserted by corruption/migration.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(caller) {
-        Ok(p) => p != Principal::anonymous() && is_listed,
+        Ok(p) => p != Principal::anonymous() && p != management && is_listed,
         Err(_) => false,
     }
 }
@@ -1750,6 +1811,15 @@ fn controller_listed_count() -> u64 {
 }
 
 fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
+    // F-5: authorize the caller before validating the target principal,
+    // mirroring `set_reviewer_allowed_as`, so non-controllers get no
+    // validation oracle for arbitrary principal strings.
+    if !is_controller_caller(caller) {
+        // F-26: no claim path, even on an empty list. An install with
+        // no seeded controller (anonymous deployer) stays bricked /
+        // redeployable; the first stranger must not become controller.
+        return Err("set_controller: caller is not a canister controller".to_string());
+    }
     let principal = canonical_principal(controller_principal);
     // F-41: mirror `derive_init_controllers` — the management canister
     // (`aaaaa-aa`) can never authenticate as a user identity, so it must
@@ -1758,12 +1828,6 @@ fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) ->
     match Principal::from_text(&principal) {
         Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => return Err("set_controller: invalid controller principal".to_string()),
-    }
-    if !is_controller_caller(caller) {
-        // F-26: no claim path, even on an empty list. An install with
-        // no seeded controller (anonymous deployer) stays bricked /
-        // redeployable; the first stranger must not become controller.
-        return Err("set_controller: caller is not a canister controller".to_string());
     }
     CONTROLLERS.with(|m| {
         let mut m = m.borrow_mut();
@@ -1889,7 +1953,13 @@ pub fn chain_snapshot() -> (u64, String) {
     // F-14: report the effective LOG tip (same bound verify/scan paths
     // use) paired with ROOT in one execution, so an unreconciled orphan
     // is visible to client verification instead of spuriously failing.
-    (effective_count(), log_root())
+    // F-3: report the CLEAN tip count paired with ROOT — when a corrupt
+    // raw suffix sits beyond a ROOT-matching last valid entry, the
+    // raw effective count would pair ROOT with a count whose tip
+    // window includes the hidden corrupt index and always fails,
+    // while canister verify certifies the clean tip. Snapshot and
+    // verify now agree on the same tip.
+    (clean_tip_count(), log_root())
 }
 
 /// F-39: a broken predecessor link must trap instead of falling back to
@@ -2833,7 +2903,7 @@ mod tests {
         // dedup packing rejects wrapping indices/totals.
         assert!(!controller_gate_allows("2vxsx-fae", true));
         assert!(!controller_gate_allows("not-a-principal", true));
-        assert!(controller_gate_allows("aaaaa-aa", true));
+        assert!(!controller_gate_allows("aaaaa-aa", true), "F-4: management canister never passes the controller gate");
         assert!(!dedup_packable(1u64 << 32, 1));
         assert!(!dedup_packable(1, 1u64 << 31));
         assert!(dedup_packable((1u64 << 32) - 1, (1u64 << 31) - 1));
@@ -3217,6 +3287,10 @@ mod tests {
         assert!(chain_window(0, 2, &e1.entry_hash));
         assert!(chain_window(0, 2, ""));
         assert!(chain_certified(0));
+        // F-3: snapshot pairs the CLEAN tip (2) with ROOT, not the raw
+        // corrupt-inclusive effective count (3), so outbox and canister
+        // verify agree on the same tip.
+        assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
         // Write-path reconcile prunes the corrupt record for real.
         assert!(reconcile_state().is_some());
         assert_eq!(raw_log_tip(), Some(1));
@@ -3305,6 +3379,12 @@ mod tests {
         assert_eq!(recomputed_entry_root(&f1), Some(root_of(&f1)));
         assert!(!is_valid_stored_entry(1, &f1), "planted fork anchor must not trust f1");
         assert!(is_valid_stored_entry(1, &e1), "canonical entry still validates from genesis");
+        // F-2: LOG itself replaced by a self-consistent genesis fork
+        // while ROOT still names the canonical tip — genesis-anchored
+        // validity must fail closed, never trust local linkage alone.
+        plant(&[(0, f0.clone()), (1, f1.clone())], root_of(&e1), 2);
+        assert!(!is_valid_stored_entry(0, &f0), "F-2: genesis fork entry must not validate untied to ROOT");
+        assert!(!is_valid_stored_entry(1, &f1), "F-2: genesis fork successor must not validate untied to ROOT");
     }
 
     #[test]

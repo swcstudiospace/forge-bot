@@ -36,7 +36,10 @@ the caller as contiguous windows to a tip-tied final window (outbox
 `verify_chain`/`verify_first_window` under a stable snapshot), which
 verifies valid entries >200 behind the tip on a checkpoint-at-tip log;
 standalone `chain_window` still fails untied windows closed.
-Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
+Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48;
+it also refuses compiler-redirection env such as `RUSTFLAGS`/`RUSTC_WRAPPER`, uses an
+unpredictable tmp name, and honors an optional `FORGE_ATTESTATION_WASM_SHA256` pin, F-1).
+Build the outbox likewise with `cargo build --locked --release -p forge-attestation-outbox` (F-12).
 
 ## Deployment & bootstrap (F-24)
 
@@ -116,6 +119,10 @@ principal explicitly, per the install command above.
 > `set_reviewer_allowed` -> submit -> flush -> verify) is executed
 > and receipted in `W1-RECEIPT.md`. Host unit tests (incl. the
 > round-10 F-40/F-41 regressions) are not that proof.
+> Round-11 (F-9): still NOT executed or receipted at reviewed HEAD in
+> this session (no replica/network run); merge remains blocked as
+> Phase-0/W1 proof until that fresh-install re-drill is executed and
+> receipted — do not cite host unit tests as that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

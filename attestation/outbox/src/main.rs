@@ -441,11 +441,21 @@ fn lock_token() -> String {
     // would make lock/tmp/claim names pre-plantable in a shared data_dir.
     let rand_hex = {
         use std::io::Read;
-        let mut f = std::fs::File::open("/dev/urandom")
-            .expect("F-26: /dev/urandom unavailable; refusing predictable lock token");
-        f.read_exact(&mut rnd)
-            .expect("F-26: /dev/urandom read failed; refusing predictable lock token");
-        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        // F-15: never panic here — lock_token is reachable from Drop
+        // (OutboxLock/SpillLock trash names), where a panic during
+        // unwinding aborts. Fall back to a splitmix64 mix of
+        // pid/nanos/counter (still unique per call via the counter).
+        match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd)) {
+            Ok(()) => rnd.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            Err(_) => {
+                let mut z = (nanos as u64)
+                    ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ COUNTER.load(Ordering::SeqCst).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                format!("{:016x}", z ^ (z >> 31))
+            }
+        }
     };
     format!(
         "{}-{nanos}-{}-{rand_hex}",
@@ -1245,9 +1255,12 @@ fn sweep_orphan_claims(
         .collect();
     let mut fresh = orphan_claim_entries(data_dir, entries, true)?;
     if !fresh.is_empty() {
+        // F-16: compute next seq once, not per entry (was O(n^2)).
+        let mut next_seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
         for e in fresh.iter_mut() {
             force_pending(e);
-            e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
+            e.seq = next_seq;
+            next_seq = next_seq.saturating_add(1);
             entries.push(e.clone());
         }
         write_entries(data_dir, entries, lock)?;
@@ -1303,9 +1316,12 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
             }
         }
     };
+    // F-16: compute next seq once, not per entry (was O(n^2)).
+    let mut next_seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
     for mut e in spilled {
         force_pending(&mut e);
-        e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
+        e.seq = next_seq;
+        next_seq = next_seq.saturating_add(1);
         entries.push(e);
     }
     if let Err(e) = write_entries(data_dir, entries, lock) {
@@ -1490,16 +1506,11 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
     let bytes = agent.query(canister, "chain_snapshot").call().await?;
     let snap: (u64, String) = Decode!(bytes.as_slice(), (u64, String))?;
-    // F-29: effective_count counts a corrupt raw tip, pairing it with a
-    // ROOT that does not name it; refuse to treat such a snapshot as a
-    // complete log (verify fails closed rather than silently truncating).
-    if snap.0 > 0 {
-        let tip = snap.0 - 1;
-        let b = agent.query(canister, "is_corrupt_attestation").with_arg(Encode!(&tip)?).call().await?;
-        if Decode!(b.as_slice(), bool)? {
-            anyhow::bail!("verify: corrupt tip at index {tip} (snapshot count {} includes it); log is not complete — see is_corrupt_attestation", snap.0);
-        }
-    }
+    // F-3/F-8: do not bail Err on a corrupt tip — the canister snapshot
+    // now reports the clean tip, and when the count still includes a
+    // corrupt tip the windows below fail closed as Ok(false) (matching
+    // canister verify_attestation), not an inconclusive anyhow Err.
+    // A corrupt record in a middle window likewise fails its window.
     Ok(snap)
 }
 
