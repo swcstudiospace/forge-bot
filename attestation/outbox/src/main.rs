@@ -143,14 +143,19 @@ struct OutboxEntry {
 const MAX_DELIVERY_ATTEMPTS: u64 = 3;
 
 /// F-89: only permanent failures (a verdict that can never encode) may
-/// quarantine an entry. Transient failures — replica/network delivery
-/// errors, allowlist traps, decode errors, reviewer/identity mismatch —
-/// are fixable by retrying with the cause fixed, so they burn no
-/// attempts and never quarantine; flush stops to preserve seq order.
+/// quarantine an entry immediately. Transient failures — replica/network
+/// delivery errors, allowlist traps — are fixable by retrying with the
+/// cause fixed, so they burn no attempts and never quarantine; flush
+/// stops to preserve seq order. F-30: per-entry poison failures (an
+/// undecodable `attest` response, a reviewer/identity mismatch) are
+/// `Counted` instead: each burns one attempt, flush continues to later
+/// seqs, and after `MAX_DELIVERY_ATTEMPTS` the entry is quarantined
+/// (recoverable via `reset`) rather than wedging the queue forever.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FailureKind {
     Transient,
     Permanent,
+    Counted,
 }
 
 fn classify_delivery_error(_msg: &str) -> FailureKind {
@@ -178,7 +183,23 @@ fn record_delivery_failure(entry: &mut OutboxEntry, kind: FailureKind) -> bool {
             true
         }
         FailureKind::Transient => false,
+        FailureKind::Counted => {
+            entry.attempts = entry.attempts.saturating_add(1);
+            if entry.attempts >= MAX_DELIVERY_ATTEMPTS {
+                entry.status = "quarantined".to_string();
+                true
+            } else {
+                false
+            }
+        }
     }
+}
+
+/// F-31: window end without overflowing near `u64::MAX` (a CLI-supplied
+/// `--index` can be arbitrarily large; plain `+ 100` panics in debug
+/// and wraps to a small end in release, defeating the snapshot check).
+fn window_end(start: u64, count: u64) -> u64 {
+    start.saturating_add(100).min(count)
 }
 
 /// F-89: un-quarantine an entry (the `reset` CLI): back to pending with
@@ -1260,7 +1281,7 @@ where
             }
             continue;
         }
-        let end = (index + 100).min(cnt);
+        let end = window_end(index, cnt);
         let end_root = fetch_entry_hash(agent, canister, end - 1).await?;
         let arg = make_arg(end, end_root)?;
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
@@ -1295,7 +1316,7 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         let mut ok = true;
         let mut inconclusive = false;
         while start < count {
-            let end = (start + 100).min(count);
+            let end = window_end(start, count);
             let expected_end_root = if end == count {
                 String::new()
             } else {
@@ -1456,10 +1477,20 @@ async fn main() -> Result<()> {
                 // can never attest on-chain, so count it as a failed attempt
                 // instead of trapping every flush at the head of the queue.
                 if !reviewer_matches_identity(&verdict.reviewer_principal, &identity_principal) {
-                    // F-89: fixable by flushing with the reviewer identity; burn no attempts.
+                    // F-30: per-entry failure — record/persist the attempt
+                    // and continue to later seqs instead of breaking and
+                    // wedging the queue behind this entry forever.
+                    // Quarantined after MAX_DELIVERY_ATTEMPTS (recoverable
+                    // via `reset` with the reviewer identity).
                     failed += 1;
-                    eprintln!("flush: seq={seq} reviewer != delivery identity; retry with the reviewer identity (no attempt burned)");
-                    break;
+                    let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Counted);
+                    eprintln!("flush: seq={seq} reviewer != delivery identity; attempts={} quarantined={quarantined}, continuing (retry with the reviewer identity or reset)", entries[idx].attempts);
+                    if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
+                        eprintln!("flush: seq={seq} attempt persist failed ({e:#}); aborting (lock lost)");
+                        lock_lost = true;
+                        break;
+                    }
+                    continue;
                 }
                 let encoded = match Encode!(&verdict) {
                     Ok(b) => b,
@@ -1493,13 +1524,19 @@ async fn main() -> Result<()> {
                             // mismatch affecting all entries — never
                             // quarantine (the verdict may already be
                             // attested; canister dedup makes retry safe).
+                            // F-30: one poison ack must not stall later
+                            // seqs — count/persist the attempt and
+                            // continue; quarantined at the cap. Retry is
+                            // safe (canister dedup) if it did attest.
                             failed += 1;
-                            let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Transient);
-                            eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
-                            if quarantined {
-                                continue;
+                            let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Counted);
+                            eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, continuing to later seqs", entries[idx].attempts);
+                            if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
+                                eprintln!("flush: seq={seq} attempt persist failed ({e:#}); aborting (lock lost)");
+                                lock_lost = true;
+                                break;
                             }
-                            break;
+                            continue;
                         }
                     },
                     Err(e) => {
@@ -1856,6 +1893,13 @@ mod tests {
         }
         assert_eq!(e.status, "pending");
         assert_eq!(e.attempts, 0);
+        // F-30: counted poison failures burn attempts and quarantine at the cap.
+        let mut p = OutboxEntry { seq: 1, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        assert!(!record_delivery_failure(&mut p, FailureKind::Counted));
+        assert_eq!((p.attempts, p.status.as_str()), (1, "pending"));
+        assert!(!record_delivery_failure(&mut p, FailureKind::Counted));
+        assert!(record_delivery_failure(&mut p, FailureKind::Counted));
+        assert_eq!((p.attempts, p.status.as_str()), (MAX_DELIVERY_ATTEMPTS, "quarantined"));
         assert!(record_delivery_failure(&mut e, FailureKind::Permanent));
         assert_eq!(e.status, "quarantined");
         assert!(reset_entry(&mut e));
@@ -1957,6 +2001,11 @@ mod tests {
         assert_eq!(window_outcome(false, false, true), ChainWalkOutcome::Retry);
         assert_eq!(window_outcome(false, true, true), ChainWalkOutcome::Rejected);
         assert_eq!(window_outcome(false, true, false), ChainWalkOutcome::Retry);
+        // F-31: saturating window end near u64::MAX (no wrap/panic).
+        assert_eq!(window_end(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(window_end(u64::MAX - 50, u64::MAX), u64::MAX);
+        assert_eq!(window_end(0, 5), 5);
+        assert_eq!(window_end(10, 1000), 110);
     }
 
     #[test]

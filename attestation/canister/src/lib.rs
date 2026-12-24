@@ -900,6 +900,23 @@ fn log_tip() -> Option<u64> {
     })
 }
 
+/// F-30 (canister): highest stored key, corrupt or not — unlike
+/// `log_tip`, which skips corrupt records.
+fn raw_log_tip() -> Option<u64> {
+    LOG.with(|l| l.borrow().iter().rev().next().map(|(k, _)| k))
+}
+
+/// F-30 (canister): `end` may certify against the ROOT cell only when
+/// it is the clean effective tip: `end == effective_count()` *and* the
+/// highest stored record is the last valid entry inside the window
+/// (`raw == end - 1`), so a corrupt/missing tip skipped by `log_tip`
+/// can never make a shorter window posing as the tip pass. An empty
+/// log (`end == 0`, no raw tip) is clean.
+fn tip_end_is_clean(end: u64) -> bool {
+    end == effective_count()
+        && raw_log_tip().map_or(end == 0, |raw| raw.saturating_add(1) == end)
+}
+
 fn last_valid_entry() -> Option<(u64, Attestation)> {
     let tip = log_tip()?;
     // F-10/F-47: advance the checkpoint all the way toward the tip in
@@ -1624,7 +1641,7 @@ fn effective_end_root(end: u64, expected_end_root: &str) -> String {
     }
     // F-32: tip means the effective (LOG-tip) tip, matching the bound
     // used by scans/verify so an unreconciled orphan is not excluded.
-    if end == effective_count() {
+    if tip_end_is_clean(end) {
         hex::encode(current_root())
     } else {
         String::new()
@@ -1641,14 +1658,14 @@ fn effective_end_root(end: u64, expected_end_root: &str) -> String {
 /// the window start anchor only, never proof of membership.
 fn bounded_window_tied(
     end: u64,
-    tip: u64,
+    is_tip: bool,
     anchor_next: u64,
     end_root: [u8; 32],
     anchor_root: [u8; 32],
     root_cell: [u8; 32],
     end_links_to_anchor: bool,
 ) -> bool {
-    if end == tip {
+    if is_tip {
         return end_root == root_cell;
     }
     if anchor_next == 0 {
@@ -1711,7 +1728,7 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         });
     bounded_window_tied(
         end,
-        effective_count(),
+        tip_end_is_clean(end),
         anchor_next,
         prev_root,
         anchor_root,
@@ -1735,6 +1752,12 @@ fn chain_certified(log_index: u64) -> bool {
     // by the same tip (suffix must still reach the ROOT cell).
     let n = effective_count();
     if log_index >= n || !within_verify_window(log_index, n) {
+        return false;
+    }
+    // F-30 (canister): a corrupt/missing raw tip skipped by `log_tip`
+    // must not let a suffix ending at the last valid entry certify
+    // against ROOT as if it were the whole log.
+    if !tip_end_is_clean(n) {
         return false;
     }
     let mut entries = Vec::with_capacity((n - log_index) as usize);
@@ -2532,12 +2555,12 @@ mod tests {
         // F-31 pure table: genesis anchor alone never ties a window.
         let root = [7u8; 32];
         let anchor = [9u8; 32];
-        assert!(!bounded_window_tied(2, 3, 0, root, genesis_root(), root, true));
-        assert!(bounded_window_tied(3, 3, 0, root, genesis_root(), root, false));
-        assert!(!bounded_window_tied(3, 3, 0, root, genesis_root(), anchor, false));
-        assert!(bounded_window_tied(2, 3, 2, anchor, anchor, root, false));
-        assert!(bounded_window_tied(2, 3, 5, root, anchor, root, true));
-        assert!(!bounded_window_tied(2, 3, 5, root, anchor, root, false));
+        assert!(!bounded_window_tied(2, false, 0, root, genesis_root(), root, true));
+        assert!(bounded_window_tied(3, true, 0, root, genesis_root(), root, false));
+        assert!(!bounded_window_tied(3, true, 0, root, genesis_root(), anchor, false));
+        assert!(bounded_window_tied(2, false, 2, anchor, anchor, root, false));
+        assert!(bounded_window_tied(2, false, 5, root, anchor, root, true));
+        assert!(!bounded_window_tied(2, false, 5, root, anchor, root, false));
     }
 
     #[test]
@@ -2560,6 +2583,25 @@ mod tests {
         plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
         assert!(chain_window(0, 2, &e1.entry_hash));
         assert!(chain_window(0, 2, ""));
+    }
+
+    #[test]
+    fn corrupt_tip_blocks_tip_certification() {
+        // F-30 (canister): corrupt record at the raw tip (key 2) is
+        // skipped by `log_tip`, so `effective_count()` is still 2 and
+        // window [0,2) reaches ROOT — but it must not certify as tip.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "ct-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "ct-b");
+        let mut corrupt = e1.clone();
+        corrupt.log_index = u64::MAX;
+        plant(&[(0, e0.clone()), (1, e1.clone()), (2, corrupt)], root_of(&e1), 2);
+        assert_eq!(effective_count(), 2);
+        assert!(!tip_end_is_clean(2));
+        assert_eq!(effective_end_root(2, ""), "");
+        assert!(!chain_window(0, 2, &e1.entry_hash));
+        assert!(!chain_window(0, 2, ""));
+        assert!(!chain_certified(0));
     }
 
     #[test]
