@@ -18,7 +18,6 @@ defmodule Wanda.Projection do
   defstruct queue: [],
             turn: nil,
             turns: 0,
-            admitted: MapSet.new(),
             messages: [],
             held: false,
             mode: "work",
@@ -46,7 +45,6 @@ defmodule Wanda.Projection do
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
-          admitted: MapSet.t(String.t()),
           messages: [map()],
           held: boolean(),
           mode: String.t(),
@@ -71,7 +69,9 @@ defmodule Wanda.Projection do
   def load(commits) do
     {:ok, build(commits)}
   rescue
-    # Only the kind of the error is logged: its message can hold what the session holds.
+    # Only the kind of the error and the top stack frame (module.function/arity, no args)
+    # are logged: messages/values can hold what the session holds. The {:error,:corrupt}
+    # return is what Session.init stops on and the warden marks the session down for.
     error ->
       kind =
         case error do
@@ -79,11 +79,25 @@ defmodule Wanda.Projection do
           _other -> "non-exception"
         end
 
-      Logger.error("a journal does not add up to a session: #{kind}")
+      where =
+        case __STACKTRACE__ do
+          [{mod, fun, arity, _loc} | _] when is_integer(arity) -> " at #{inspect(mod)}.#{fun}/#{arity}"
+          [{mod, fun, _args, _loc} | _] -> " at #{inspect(mod)}.#{fun}"
+          _none -> ""
+        end
+
+      Logger.error("a journal does not add up to a session: #{kind}#{where}")
       {:error, :corrupt}
   catch
     kind, _reason ->
-      Logger.error("a journal does not add up to a session: #{kind}")
+      where =
+        case __STACKTRACE__ do
+          [{mod, fun, arity, _loc} | _] when is_integer(arity) -> " at #{inspect(mod)}.#{fun}/#{arity}"
+          [{mod, fun, _args, _loc} | _] -> " at #{inspect(mod)}.#{fun}"
+          _none -> ""
+        end
+
+      Logger.error("a journal does not add up to a session: #{kind}#{where}")
       {:error, :corrupt}
   end
 
@@ -198,7 +212,6 @@ defmodule Wanda.Projection do
     %{
       state
       | queue: without(state.queue, id),
-        admitted: MapSet.put(state.admitted, id),
         messages: [message | state.messages],
         turn: %{state.turn | last: :input}
     }

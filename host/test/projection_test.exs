@@ -122,10 +122,10 @@ defmodule Wanda.ProjectionTest do
     assert state([busy, busy, %{"kind" => "stable"}]).failures == 0
   end
 
-  test "an admitted input is remembered by its id" do
+  test "an admitted input is remembered by its id in the context, a queued one is not" do
     state = state(turn([admitted("u1")]))
-    assert MapSet.member?(state.admitted, "u1")
-    refute MapSet.member?(state([accepted("a")]).admitted, "a")
+    assert Enum.any?(state.messages, &(&1["role"] == "user" and &1["id"] == "u1"))
+    refute Enum.any?(state([accepted("a")]).messages, &(&1["id"] == "a"))
   end
 
   test "a kind that this version does not know changes nothing" do

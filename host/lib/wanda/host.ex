@@ -56,11 +56,9 @@ defmodule Wanda.Host do
   @sources ~w(operator runtime)
   @id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @max_content 1_048_576
-  @wait_ms 5_000
-  # Well longer than a 30 s core step plus a slow journal commit/load, so legitimate slow
-  # loads do not surface as spurious :interrupted/:restarting.
-  @call_ms 180_000
-  @frame_overhead 512
+  # Overall bound for one Host.call (locate + deliver, across restarts). A core step takes at
+  # most 30 s, so this also bounds how long a caller can be held by a slow/busy session.
+  @wait_ms 30_000
 
   defmodule Refuse do
     @moduledoc "The approver when none is configured: it refuses."
@@ -93,7 +91,7 @@ defmodule Wanda.Host do
     config =
       case opts_or_config do
         opts when is_list(opts) -> config(opts)
-        %{} = given -> config(Map.to_list(Map.drop(given, [:registry, :events, :sessions, :ends_turn])))
+        %{} = given -> config(pick_options(given))
         _other -> refuse("options are a keyword list")
       end
 
@@ -158,7 +156,7 @@ defmodule Wanda.Host do
          config = config!(host),
          :ok <- known(config, session),
          {:ok, warden} <- ensure(config, session) do
-      GenServer.call(warden, :revive, @call_ms)
+      GenServer.call(warden, :revive, @wait_ms)
     end
   end
 
@@ -215,7 +213,7 @@ defmodule Wanda.Host do
   # Waits out a restart. A session that dies with the request in hand may or may not have taken it,
   # which only the caller can decide what to do about.
   defp call(config, session, request, deadline) do
-    case attempt(config, session, request) do
+    case attempt(config, session, request, deadline) do
       {:error, :restarting} = waiting ->
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(20)
@@ -229,23 +227,40 @@ defmodule Wanda.Host do
     end
   end
 
-  defp attempt(config, session, request) do
-    with {:ok, warden} <- ensure(config, session),
-         {:ok, pid} <- locate(warden) do
-      deliver(pid, request)
+  # Only @options are taken from a stored config map: internal keys (registry/events/
+  # sessions/ends_turn, atom or string) and any other extras are re-derived, not refused.
+  defp pick_options(given) do
+    for key <- @options,
+        {:ok, value} <- [Map.fetch(given, key), Map.fetch(given, Atom.to_string(key))],
+        do: {key, value}
+  end
+
+  defp attempt(config, session, request, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :restarting}
+    else
+      with {:ok, warden} <- ensure(config, session),
+           {:ok, pid} <- locate(warden, remaining) do
+        deliver(pid, request, deadline - System.monotonic_time(:millisecond))
+      end
     end
   end
 
   # Nothing has been sent yet, so a warden that is gone or still starting its session is waited for.
-  # Loading a long journal can take longer than a call's default wait.
-  defp locate(warden) do
-    GenServer.call(warden, :session, @call_ms)
+  defp locate(warden, remaining) when remaining > 0 do
+    GenServer.call(warden, :session, remaining)
   catch
     :exit, _reason -> {:error, :restarting}
   end
 
-  defp deliver(pid, request) do
-    GenServer.call(pid, request, @call_ms)
+  defp locate(_warden, _remaining), do: {:error, :restarting}
+
+  defp deliver(_pid, _request, remaining) when remaining <= 0, do: {:error, :restarting}
+
+  defp deliver(pid, request, remaining) do
+    GenServer.call(pid, request, remaining)
   catch
     # The process was already gone, so it took nothing.
     :exit, {:noproc, _call} -> {:error, :restarting}
@@ -309,16 +324,20 @@ defmodule Wanda.Host do
 
     names = Enum.map(tools, & &1["name"])
 
-    with [_ | _] = twice <- names -- Enum.uniq(names),
-         do: refuse("tools named twice: #{inspect(twice)}")
+    twice =
+      names
+      |> Enum.frequencies()
+      |> Enum.flat_map(fn {name, count} -> if count > 1, do: [name], else: [] end)
+      |> Enum.sort()
+
+    with [_ | _] = [_ | _] <- [twice], do: refuse("tools named twice: #{inspect(twice)}")
   end
 
-  @tool_keys ~w(name class decision interruptible ends_turn required description parameters)
-
   defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do
-    # Only keys the core/provider know, all JSON-encodable; description/parameters, when
+    # Extra keys are tolerated (forwarded/tolerated as before; not sent to the core, which
+    # receives only @tool_fields). Known fields are validated; description/parameters, when
     # present, must be of the shape declarations use, else first turn would fail per-call.
-    Map.keys(tool) -- @tool_keys == [] and json?(tool) and
+    json?(tool) and
       (not Map.has_key?(tool, "description") or is_binary(tool["description"])) and
       (not Map.has_key?(tool, "parameters") or is_map(tool["parameters"])) and
       name?(name) and Map.get(tool, "decision", "ask") in @decisions and
@@ -375,13 +394,18 @@ defmodule Wanda.Host do
         end
 
       :error ->
-        with {Wanda.Executor.Guest, opts} <- config.executor,
-             true <- Keyword.has_key?(opts, :guest),
-             do: refuse("give work_tree, so that the policy file is known to be outside it")
+        # Fail closed for the on-machine guest however its opts are shaped (keyword, map,
+        # atom, ...): without work_tree the policy file cannot be shown outside it.
+        if guest_executor?(config.executor),
+          do: refuse("give work_tree, so that the policy file is known to be outside it")
     end
   end
 
   defp check_policy(_config), do: :ok
+
+  defp guest_executor?({Wanda.Executor.Guest, _opts}), do: true
+  defp guest_executor?(Wanda.Executor.Guest), do: true
+  defp guest_executor?(_other), do: false
 
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
@@ -389,6 +413,13 @@ defmodule Wanda.Host do
   # The path with its symbolic links followed, as far as it exists; :unresolved on a loop.
   # Remaining components are kept after a link (its target may be relative, with ..).
   defp resolve(path, links \\ 40) do
+    # An empty (or ~) path names nothing definite: refuse it rather than resolving to cwd.
+    if not is_binary(path) or path == "" or path == "~" or String.starts_with?(path, "~/"),
+      do: :unresolved,
+      else: resolve_path(path, links)
+  end
+
+  defp resolve_path(path, links) do
     # Made absolute without collapsing "." or "..": those are walked below, after any
     # preceding symlink has been followed, as the kernel would walk them.
     absolute =
@@ -452,8 +483,7 @@ defmodule Wanda.Host do
   # The size is worked out once: the session needs it to see whether its journal has room.
   defp sized(content) do
     case byte_size(JSON.encode!(content)) do
-      # Include estimated framed-entry overhead so the journal_full boundary is not optimistic.
-      size when size <= @max_content -> {:ok, size + @frame_overhead}
+      size when size <= @max_content -> {:ok, size}
       _larger -> {:error, :invalid_content}
     end
   rescue

@@ -447,6 +447,12 @@ defmodule Wanda.SessionTest do
 
     :ok = Host.suspend(host, @session)
     :ok = input(host, "u2")
+    # A retry of a queued (accepted, not yet admitted) input is :ok and not journalled again;
+    # the same id with different content is refused.
+    assert input(host, "u2") == :ok
+    assert length(of_kind(context, "accepted")) == 2
+    other = %{id: "u2", lane: :steering, source: :operator, content: "other"}
+    assert Host.input(host, @session, other) == {:error, :duplicate_id}
     Process.sleep(100)
     assert {:ok, %{turn: nil, queue: [%{"id" => "u2"}]}} = Host.status(host, @session)
 
@@ -584,6 +590,11 @@ defmodule Wanda.SessionTest do
     settled(host)
     assert length(of_kind(context, "accepted")) == 1
     assert length(runs(context)) == 1
+
+    # The same id with different content is refused, not silently dropped.
+    other = %{id: "u1", lane: :steering, source: :operator, content: "other"}
+    assert Host.input(host, @session, other) == {:error, :duplicate_id}
+    assert length(of_kind(context, "accepted")) == 1
   end
 
   test "revive makes no session, and a suspend or resume that changes nothing writes nothing",
@@ -664,12 +675,13 @@ defmodule Wanda.SessionTest do
           {"wait", "the tool failed"}
         ] do
       root = Path.join(context.root, tool)
-      context = %{context | root: root}
+      {:ok, runs} = Agent.start_link(fn -> [] end)
+      context = %{context | root: root, runs: runs}
 
       {host, pid} =
         host(context,
           provider: {Provider, tool: tool},
-          executor: {Executor, runs: context.runs, mode: :crash}
+          executor: {Executor, runs: runs, mode: :crash}
         )
 
       :ok = input(host, "u1")
@@ -788,7 +800,11 @@ defmodule Wanda.SessionTest do
           {[timeouts: %{models: 1}], ~r/not a timeout/},
           {[policy: inside, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
-          {[policy: inside, executor: guest], ~r/give work_tree/}
+          {[policy: inside, executor: guest], ~r/give work_tree/},
+          {[policy: inside, executor: {Wanda.Executor.Guest, %{}}], ~r/give work_tree/},
+          {[policy: inside, executor: {Wanda.Executor.Guest, :guest_atom}], ~r/give work_tree/},
+          {[policy: {Wanda.Policy.JsonFile, ""}, work_tree: tree], ~r/cannot resolve/},
+          {[tools: tools() ++ [hd(tools())]], ~r/tools named twice: \["write"\]/}
         ] do
       assert_raise ArgumentError, message, fn -> host(context, opts) end
     end
@@ -796,6 +812,11 @@ defmodule Wanda.SessionTest do
     assert_raise ArgumentError, ~r/missing options/, fn ->
       Host.start_link(name: :incomplete, root: context.root)
     end
+
+    # A tool carrying an extra metadata key is tolerated, as before.
+    {extra_host, extra_pid} = host(context, tools: tools(%{"vendor" => "x"}))
+    assert is_atom(extra_host)
+    stop(extra_pid)
   end
 
   test "what the host cannot take is refused before it is journalled", context do

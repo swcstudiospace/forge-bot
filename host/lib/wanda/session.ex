@@ -44,6 +44,8 @@ defmodule Wanda.Session do
     :reply,
     working: false,
     tasks: %{},
+    timers: %{},
+    emits: %{},
     sent: MapSet.new()
   ]
 
@@ -92,9 +94,13 @@ defmodule Wanda.Session do
   @impl true
   def handle_call({:input, input, size}, from, state) do
     cond do
-      # A retry of an input that a turn already took: the model must not see it twice.
-      MapSet.member?(state.projection.admitted, input["id"]) ->
+      # A retry (queued or already admitted) with the same id/lane/source/content: the model
+      # must not see it twice. The same id with different content is refused, not dropped.
+      duplicate_input(state, input) == :same ->
         {:reply, :ok, state}
+
+      duplicate_input(state, input) == :different ->
+        {:reply, {:error, :duplicate_id}, state}
 
       state.journal.size + size > state.config.max_journal_bytes ->
         {:reply, {:error, :journal_full}, state}
@@ -104,18 +110,23 @@ defmodule Wanda.Session do
     end
   end
 
-  # Deltas and output are calls, so that a chatty task waits for the session instead of filling its
-  # mailbox. Only what runs now is passed on.
-  def handle_call({:delta, delta}, {pid, _tag}, state) do
-    if Enum.any?(state.tasks, &match?({_ref, {:model, _meta, %{pid: ^pid}}}, &1)),
-      do: broadcast(state, {:delta, delta})
+  # Deltas and output are calls, so that a chatty task waits (boundedly) for the session instead
+  # of filling its mailbox. Only the task that owns the emit ref, still running, is passed on:
+  # a finished task's reused pid cannot broadcast, since its ref was dropped when it finished.
+  def handle_call({:delta, emit_ref, delta}, {pid, _tag}, state) do
+    case state.emits do
+      %{^emit_ref => {^pid, :model, _meta}} -> broadcast(state, {:delta, delta})
+      _other -> :ok
+    end
 
     {:reply, :ok, state}
   end
 
-  def handle_call({:output, output}, {pid, _tag}, state) do
-    for {_ref, {:tool, id, %{pid: ^pid}}} <- state.tasks,
-        do: broadcast(state, {:output, id, output})
+  def handle_call({:output, emit_ref, output}, {pid, _tag}, state) do
+    case state.emits do
+      %{^emit_ref => {^pid, :tool, id}} -> broadcast(state, {:output, id, output})
+      _other -> :ok
+    end
 
     {:reply, :ok, state}
   end
@@ -166,11 +177,12 @@ defmodule Wanda.Session do
   def handle_info({:task_timeout, ref}, state) when is_map_key(state.tasks, ref) do
     {kind, _meta, task} = Map.fetch!(state.tasks, ref)
 
-    # An answer that came in as the time ran out is kept.
+    # An answer that came in as the time ran out is kept, except a tool's {:error,_} racing
+    # the timeout: it is reported with the timeout wording, like an unanswered tool.
     result =
       case Task.shutdown(task, :brutal_kill) do
         {:ok, result} ->
-          result
+          timed_out_result(kind, result)
 
         _unanswered ->
           Logger.warning("session #{state.id}: a #{kind} task ran out of time")
@@ -361,21 +373,23 @@ defmodule Wanda.Session do
     %{provider: {provider, opts}} = state.config
     projection = state.projection
     session = self()
+    emit_ref = make_ref()
 
     # Context is built in the task, not the session process, so scanning it cannot block input.
-    emit = fn delta -> emit_call(session, {:delta, delta}) end
+    emit = fn delta -> emit_call(session, {:delta, emit_ref, delta}) end
 
     work = fn -> provider.reply(Projection.context(projection), nudge, emit, opts) end
-    {start_task(state, :model, nil, work), []}
+    {start_task(state, :model, nil, work, emit_ref), []}
   end
 
-  # No timeout: an emitting provider/executor waits until the session has taken the piece
-  # (docs/HOST.md), however long the session is busy. Only a session that is already gone
-  # drops the piece, since there is no session left to take it.
+  # Bounded backpressure: an emitting provider/executor waits for the session (a core step is
+  # at most 30 s), then the piece is dropped. Any exit -- gone, shutdown, timeout, killed --
+  # drops the piece instead of crashing the task as an executor/model failure.
+  @emit_ms 30_000
   defp emit_call(session, message) do
-    GenServer.call(session, message, :infinity)
+    GenServer.call(session, message, @emit_ms)
   catch
-    :exit, {:noproc, _call} -> :ok
+    :exit, _reason -> :ok
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
@@ -431,8 +445,9 @@ defmodule Wanda.Session do
   defp execute(call, %{config: %{executor: {executor, opts}}} = state) do
     request = call |> request() |> Map.put(:session, state.id)
     session = self()
+    emit_ref = make_ref()
     projection = state.projection
-    emit = fn output -> emit_call(session, {:output, output}) end
+    emit = fn output -> emit_call(session, {:output, emit_ref, output}) end
 
     # Context building and executor.context/3 run in the task (under the tool timeout), never
     # in the session process, so a slow scan cannot block input/cancel/etc.
@@ -443,7 +458,7 @@ defmodule Wanda.Session do
           else: request
 
       executor.run(request, emit, opts)
-    end)
+    end, emit_ref)
   end
 
   # A question is a pure wait, which steering ends. An answer that came first is kept.
@@ -454,7 +469,7 @@ defmodule Wanda.Session do
         _unanswered -> {:error, "set aside: a new message arrived before an answer"}
       end
 
-    answered(%{state | tasks: Map.delete(state.tasks, ref)}, id, result)
+    answered(state |> drop_task(ref, task) , id, result)
   end
 
   # Plan mode refuses what only an approval would have let run.
@@ -468,21 +483,51 @@ defmodule Wanda.Session do
       # An earlier refusal may have ended the turn, and the rest with it.
       if is_map_key(state.tasks, ref) do
         Task.shutdown(task, :brutal_kill)
-        finished(:approval, id, false, %{state | tasks: Map.delete(state.tasks, ref)})
+        finished(:approval, id, false, drop_task(state, ref, task))
       else
         state
       end
     end)
   end
 
-  defp called(%{projection: %{turn: %{batch: batch}}}, id),
-    do: Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
+  defp called(state, id) do
+    from_turn =
+      case state.projection.turn do
+        %{batch: batch} -> Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
+        _none -> nil
+      end
 
-  defp called(_state, _id), do: nil
+    from_turn ||
+      Enum.find_value(state.projection.messages, fn
+        %{"calls" => calls} -> Enum.find_value(calls, &(&1["id"] == id && &1["name"]))
+        _other -> nil
+      end)
+  end
 
   defp reading?(state, id) do
     name = called(state, id)
-    Enum.any?(state.config.tools, &match?(%{"name" => ^name, "class" => "read"}, &1))
+
+    is_binary(name) and
+      Enum.any?(state.config.tools, &match?(%{"name" => ^name, "class" => "read"}, &1))
+  end
+
+  # :same / :different for an id already queued or admitted, else :new. Admitted inputs are
+  # found in the context messages (already retained for the model), not a separate forever-set.
+  defp duplicate_input(state, %{"id" => id} = input) do
+    fields = ["id", "lane", "source", "content"]
+
+    queued = Enum.find(state.projection.queue, &(&1["id"] == id))
+
+    admitted =
+      Enum.find(state.projection.messages, &(&1["role"] == "user" and &1["id"] == id))
+
+    existing = queued || admitted
+
+    cond do
+      is_nil(existing) -> :new
+      Map.take(existing, fields) == Map.take(input, fields) -> :same
+      true -> :different
+    end
   end
 
   # The calls of a model reply, or of a hook, as the callbacks see them.
@@ -522,16 +567,24 @@ defmodule Wanda.Session do
   defp input_event(input),
     do: {"input", input |> Map.take(["id", "lane", "source"]) |> Map.put("content", "")}
 
-  defp start_task(state, kind, meta, work) do
+  defp start_task(state, kind, meta, work, emit_ref \\ nil) do
     task = Task.async(work)
 
-    # A timer that outlives its task finds no task and is ignored.
-    case Map.fetch!(state.config.timeouts, kind) do
-      :infinity -> :ok
-      within -> Process.send_after(self(), {:task_timeout, task.ref}, within)
-    end
+    timer =
+      case Map.fetch!(state.config.timeouts, kind) do
+        :infinity -> nil
+        within -> Process.send_after(self(), {:task_timeout, task.ref}, within)
+      end
 
-    %{state | tasks: Map.put(state.tasks, task.ref, {kind, meta, task})}
+    timers = if timer, do: Map.put(state.timers, task.ref, timer), else: state.timers
+    emits = if emit_ref, do: Map.put(state.emits, emit_ref, {task.pid, kind, meta}), else: state.emits
+
+    %{
+      state
+      | tasks: Map.put(state.tasks, task.ref, {kind, meta, task}),
+        timers: timers,
+        emits: emits
+    }
   end
 
   defp late(:model), do: "the provider did not answer in time"
@@ -539,8 +592,8 @@ defmodule Wanda.Session do
   defp late(_approval_or_hook), do: "no answer came in time"
 
   defp finished(state, ref, result) do
-    {{kind, meta, _task}, tasks} = Map.pop!(state.tasks, ref)
-    finished(kind, meta, result, %{state | tasks: tasks})
+    {{kind, meta, task}, _tasks} = Map.fetch!(state.tasks, ref)
+    finished(kind, meta, result, drop_task(state, ref, task))
   end
 
   defp finished(:model, _meta, {:ok, reply}, state) do
@@ -621,14 +674,14 @@ defmodule Wanda.Session do
     drive(state, [{"model.error", %{}}])
   end
 
-  # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
-  # Framing overhead per journal entry (length+CRC, seq/parent/at, kind/id and wrapper keys).
-  @frame_overhead 512
+  defp timed_out_result(:tool, {:error, _content}), do: {:error, late(:tool)}
+  defp timed_out_result(_kind, result), do: result
 
+  # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
   defp kept?(state, content) do
     case json_size(content) do
       nil -> false
-      size -> size <= @max_kept and state.journal.size + size + @frame_overhead <= state.config.max_journal_bytes
+      size -> size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes
     end
   end
 
@@ -641,7 +694,21 @@ defmodule Wanda.Session do
   # A call that is cut here may have had effects, which the core's row says.
   defp stop_tasks(state) do
     for {_ref, {_kind, _meta, task}} <- state.tasks, do: Task.shutdown(task, :brutal_kill)
-    %{state | tasks: %{}}
+    for timer <- Map.values(state.timers), do: Process.cancel_timer(timer, async: true, info: false)
+    %{state | tasks: %{}, timers: %{}, emits: %{}}
+  end
+
+  # Removes a task's registrations: its timeout timer (cancelled, not left to fire a day
+  # later) and its emit ref (so a reused pid can no longer broadcast for it).
+  defp drop_task(state, ref, task) do
+    timers =
+      case Map.pop(state.timers, ref) do
+        {nil, timers} -> timers
+        {timer, timers} -> Process.cancel_timer(timer, async: true, info: false); timers
+      end
+
+    emits = Map.reject(state.emits, fn {_ref, {pid, _kind, _meta}} -> pid == task.pid end)
+    %{state | tasks: Map.delete(state.tasks, ref), timers: timers, emits: emits}
   end
 
   # What the core takes of a reply. It gives each call an id of its own, so that no model can name

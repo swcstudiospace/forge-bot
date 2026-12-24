@@ -14,7 +14,7 @@ Wanda.Host (rest_for_one)
 └── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits until the session has taken what it emitted.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits, boundedly (30 s), until the session has taken what it emitted; then the piece is dropped.
 
 ## Options
 
@@ -59,7 +59,7 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 | `gave_up`, `revived`, `suspended`, `resumed` | |
 | `mode` | The operator changes the mode, before the core is told |
 
-The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). A `kind` that the fold does not know, as after a rollback to an older host, is ignored. An input whose id a turn has already taken is answered `:ok` and dropped, so a caller that got `interrupted` can send it again. `parent` is kept so that the log can become a tree when branching is built.
+The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). A `kind` that the fold does not know, as after a rollback to an older host, is ignored. An input whose id a turn has already taken, or that is already queued, is answered `:ok` and dropped when id, lane, source and content all match, so a caller that got `interrupted` can send it again. The same id with different content is refused as `:duplicate_id`. `parent` is kept so that the log can become a tree when branching is built.
 
 ## One writer
 
