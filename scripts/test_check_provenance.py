@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 """Tests for check_provenance.py. Run with `python3 -I scripts/test_check_provenance.py`."""
 
 from __future__ import annotations
@@ -45,11 +45,11 @@ class Gate(unittest.TestCase):
 
     def test_files_with_a_recorded_origin_pass(self) -> None:
         files = {
-            "a.py": "# Origin: forge\n",
+            "a.py": "# Origin: wanda\n",
             "b.rt": "// Origin: lib:src/b.rt\n",
-            "c.sh": "#!/bin/sh\n# Origin: forge\n",
-            "d.antt": "-- Origin: forge\n",
-            "e.erl": "%% Origin: forge\n",
+            "c.sh": "#!/bin/sh\n# Origin: wanda\n",
+            "d.antt": "-- Origin: wanda\n",
+            "e.erl": "%% Origin: wanda\n",
         }
         self.assertEqual(self.errors(files), [])
 
@@ -58,8 +58,8 @@ class Gate(unittest.TestCase):
 
     def test_a_file_without_an_origin_is_refused(self) -> None:
         self.refused("print(1)\n", "no 'Origin:' comment")
-        self.refused("\n\n\n\n\n# Origin: forge\n", "no 'Origin:' comment")
-        self.refused('text = "Origin: forge"\n', "no 'Origin:' comment")
+        self.refused("\n\n\n\n\n# Origin: wanda\n", "no 'Origin:' comment")
+        self.refused('text = "Origin: wanda"\n', "no 'Origin:' comment")
 
     def test_a_port_needs_a_known_source_and_a_path(self) -> None:
         self.refused("# Origin: other:a.py\n", "unknown source")

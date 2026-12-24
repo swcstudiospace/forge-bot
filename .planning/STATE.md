@@ -15,12 +15,12 @@ progress:
 
 See: .planning/PROJECT.md (updated 2026-12-22)
 
-**Core value:** A session given to Forge is carried through to the end, on its own machine, surviving any crash without losing or repeating work.
+**Core value:** A session given to Wanda is carried through to the end, on its own machine, surviving any crash without losing or repeating work.
 **Current focus:** Phase 10
 
 ## Current Position
 
-Phase: 10 of 25 (Forge's own machine)
+Phase: 10 of 25 (Wanda's own machine)
 Plan: none yet
 Status: Waits on the owner's permission to install Kata and Nomad on the server
 Last activity: 2026-12-24 — phase 3: Asterinas boots under Kata on the target server

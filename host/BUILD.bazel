@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 filegroup(
@@ -25,7 +25,7 @@ elixir_test(
     name = "guest_test",
     size = "small",
     srcs = [":lib"],
-    data = ["//guest:forge-executor"],
+    data = ["//guest:wanda-executor"],
     tests = ["test/guest_test.exs"],
 )
 

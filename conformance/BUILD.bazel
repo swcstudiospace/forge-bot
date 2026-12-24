@@ -1,10 +1,10 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 elixir_test(
     name = "conformance_test",
     size = "small",
-    srcs = ["lib/forge/conformance.ex"],
+    srcs = ["lib/wanda/conformance.ex"],
     data = glob(["transcripts/*.jsonl"]),
     tests = ["test/conformance_test.exs"],
 )

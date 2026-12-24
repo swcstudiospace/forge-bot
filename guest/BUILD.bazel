@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("@rules_go//go:def.bzl", "go_binary", "nogo")
 
 # The analyzers that MODULE.bazel registers for the build.
@@ -16,9 +16,9 @@ exports_files(
 
 # Linked statically, so that it runs in a guest that holds nothing else.
 go_binary(
-    name = "forge-executor",
+    name = "wanda-executor",
     srcs = ["main.go"],
-    out = "forge-executor",
+    out = "wanda-executor",
     pure = "on",
     static = "on",
     visibility = ["//visibility:public"],

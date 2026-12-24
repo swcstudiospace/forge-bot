@@ -1,10 +1,10 @@
-# Origin: forge
-defmodule Forge.GuestSessionTest.Provider do
+# Origin: wanda
+defmodule Wanda.GuestSessionTest.Provider do
   @moduledoc """
   A model that follows a script: after `n` results since the last input it asks for the `n`th call,
   and when the script is done it says so. With `count: :all` it counts every result there is.
   """
-  @behaviour Forge.Provider
+  @behaviour Wanda.Provider
 
   @impl true
   def reply(context, _nudge, _emit, opts) do
@@ -23,23 +23,23 @@ defmodule Forge.GuestSessionTest.Provider do
   end
 end
 
-defmodule Forge.GuestSessionTest.Approve do
+defmodule Wanda.GuestSessionTest.Approve do
   @moduledoc false
-  @behaviour Forge.Approver
+  @behaviour Wanda.Approver
 
   @impl true
   def approve?(_call, _opts), do: true
 end
 
-defmodule Forge.GuestSessionTest do
+defmodule Wanda.GuestSessionTest do
   @moduledoc """
   One session from a prompt to a result with its tools in a guest, and what is left of it when the
   session or the guest is killed (roadmap, Phase 7).
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{Core, Guest, Host, Journal}
-  alias Forge.GuestSessionTest.{Approve, Provider}
+  alias Wanda.{Core, Guest, Host, Journal}
+  alias Wanda.GuestSessionTest.{Approve, Provider}
 
   @moduletag timeout: 280_000
   @moduletag :capture_log
@@ -58,12 +58,12 @@ defmodule Forge.GuestSessionTest do
     on_exit(fn -> File.rm_rf!(base) end)
 
     guest = :"guest#{System.unique_integer([:positive])}"
-    executor = Path.expand("guest/forge-executor")
+    executor = Path.expand("guest/wanda-executor")
     start_supervised!({Guest, executor: executor, root: tree, name: guest})
     %{base: base, tree: tree, guest: guest, root: Path.join(base, "sessions")}
   end
 
-  defp core, do: Core.command(Path.expand("core/main/forge_core"))
+  defp core, do: Core.command(Path.expand("core/main/wanda_core"))
 
   defp host(context, script, provider \\ []) do
     name = :"host#{System.unique_integer([:positive])}"
@@ -73,9 +73,9 @@ defmodule Forge.GuestSessionTest do
         name: name,
         root: context.root,
         core: core(),
-        tools: Forge.Executor.Guest.tools(),
+        tools: Wanda.Executor.Guest.tools(),
         provider: {Provider, [script: script] ++ provider},
-        executor: {Forge.Executor.Guest, guest: context.guest, core: core()},
+        executor: {Wanda.Executor.Guest, guest: context.guest, core: core()},
         approver: {Approve, nil},
         backoff: {10, 100},
         recover_every_ms: 1
@@ -108,7 +108,7 @@ defmodule Forge.GuestSessionTest do
   defp of_kind(context, kind), do: Enum.filter(entries(context), &(&1["kind"] == kind))
 
   defp ended(reason \\ "text_response"),
-    do: assert_receive({:forge, @session, {:turn_ended, ^reason}}, 60_000)
+    do: assert_receive({:wanda, @session, {:turn_ended, ^reason}}, 60_000)
 
   # Exactly one result for each call that the model made, in order.
   defp assert_one_result_each(context) do
@@ -156,24 +156,24 @@ defmodule Forge.GuestSessionTest do
 
     host(context, [
       call("read", %{"path" => "greet.sh"}),
-      call("edit", %{"path" => "greet.sh", "old" => "hello", "new" => "forge"}),
+      call("edit", %{"path" => "greet.sh", "old" => "hello", "new" => "wanda"}),
       shell("sh greet.sh; while [ ! -e go ]; do sleep 0.01; done; echo after"),
       call("read", %{"path" => "../secret"})
     ])
 
     # The output arrives while the command still waits to be let go.
-    assert_receive {:forge, @session, {:output, id, {"stdout", "forge\n"}}}, 60_000
+    assert_receive {:wanda, @session, {:output, id, {"stdout", "wanda\n"}}}, 60_000
     File.write!(Path.join(context.tree, "go"), "")
     ended()
 
     [read, edit, ran, escape] = assert_one_result_each(context)
     assert ran == id
-    assert File.read!(Path.join(context.tree, "greet.sh")) == "echo forge\n"
+    assert File.read!(Path.join(context.tree, "greet.sh")) == "echo wanda\n"
 
     outcomes = Map.new(of_kind(context, "outcome"), &{&1["id"], {&1["ok"], &1["content"]}})
     assert {true, %{"content" => "1:echo hello\n", "total_lines" => 1}} = outcomes[read]
     assert {true, %{"path" => "greet.sh"}} = outcomes[edit]
-    assert {true, %{"exit_code" => 0, "stdout" => "forge\nafter\n"}} = outcomes[ran]
+    assert {true, %{"exit_code" => 0, "stdout" => "wanda\nafter\n"}} = outcomes[ran]
     assert {false, "outside_tree: " <> _} = outcomes[escape]
   end
 
@@ -286,7 +286,7 @@ defmodule Forge.GuestSessionTest do
 
     host = host(context, script, count: :all)
 
-    assert_receive {:forge, @session, {:output, _id, {"stdout", "started\n"}}}, 60_000
+    assert_receive {:wanda, @session, {:output, _id, {"stdout", "started\n"}}}, 60_000
     :ok = input(host, "u2")
     ended()
 

@@ -1,10 +1,10 @@
-# Origin: forge
-defmodule Forge.PolicySessionTest.Provider do
+# Origin: wanda
+defmodule Wanda.PolicySessionTest.Provider do
   @moduledoc """
   A model that asks for the calls that it was given after each input, and says `done` once their
   results have come back.
   """
-  @behaviour Forge.Provider
+  @behaviour Wanda.Provider
 
   @impl true
   def reply(context, _nudge, _emit, calls) do
@@ -15,9 +15,9 @@ defmodule Forge.PolicySessionTest.Provider do
   end
 end
 
-defmodule Forge.PolicySessionTest.Executor do
+defmodule Wanda.PolicySessionTest.Executor do
   @moduledoc false
-  @behaviour Forge.Executor
+  @behaviour Wanda.Executor
 
   @impl true
   def run(call, _emit, test) do
@@ -26,15 +26,15 @@ defmodule Forge.PolicySessionTest.Executor do
   end
 end
 
-defmodule Forge.PolicySessionTest.Operator do
+defmodule Wanda.PolicySessionTest.Operator do
   @moduledoc "Answers when the test says so, or at once with what it was set up with."
-  @behaviour Forge.Approver
-  @behaviour Forge.Questioner
+  @behaviour Wanda.Approver
+  @behaviour Wanda.Questioner
 
-  @impl Forge.Approver
+  @impl Wanda.Approver
   def approve?(call, {test, answer}), do: answered(test, {:approval, call.name}, answer)
 
-  @impl Forge.Questioner
+  @impl Wanda.Questioner
   def ask(question, {test, answer}), do: answered(test, {:question, question.question}, answer)
 
   defp answered(test, what, :wait) do
@@ -51,14 +51,14 @@ defmodule Forge.PolicySessionTest.Operator do
   end
 end
 
-defmodule Forge.PolicySessionTest do
+defmodule Wanda.PolicySessionTest do
   @moduledoc """
   The policy, plan mode and questions through the host and the real core (roadmap, Phase 9).
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{Clarify, Core, Host, Journal}
-  alias Forge.PolicySessionTest.{Executor, Operator, Provider}
+  alias Wanda.{Clarify, Core, Host, Journal}
+  alias Wanda.PolicySessionTest.{Executor, Operator, Provider}
 
   @moduletag timeout: 280_000
   @moduletag :capture_log
@@ -90,7 +90,7 @@ defmodule Forge.PolicySessionTest do
     defaults = [
       name: name,
       root: context.root,
-      core: Core.command(Path.expand("core/main/forge_core")),
+      core: Core.command(Path.expand("core/main/wanda_core")),
       tools: @tools ++ [Clarify.declaration()],
       provider: {Provider, calls},
       executor: {Executor, self()},
@@ -118,7 +118,7 @@ defmodule Forge.PolicySessionTest do
     do: Host.input(host, @session, %{id: id, lane: lane, source: :operator, content: "do #{id}"})
 
   defp turn_over do
-    assert_receive {:forge, @session, {:turn_ended, reason}}, 60_000
+    assert_receive {:wanda, @session, {:turn_ended, reason}}, 60_000
     assert reason == "text_response"
   end
 
@@ -169,7 +169,7 @@ defmodule Forge.PolicySessionTest do
     missing = Path.join(context.root, "no-policy.json")
 
     host =
-      host(context, calls(~w(read write shell post)), policy: {Forge.Policy.JsonFile, missing})
+      host(context, calls(~w(read write shell post)), policy: {Wanda.Policy.JsonFile, missing})
 
     :ok = input(host, "u1")
     turn_over()
@@ -183,7 +183,7 @@ defmodule Forge.PolicySessionTest do
     File.mkdir_p!(context.root)
     path = Path.join(context.root, "policy.json")
     File.write!(path, ~s({"tools": {"write": "deny", "shell": "allow"}}))
-    host = host(context, calls(~w(write shell)), policy: {Forge.Policy.JsonFile, path})
+    host = host(context, calls(~w(write shell)), policy: {Wanda.Policy.JsonFile, path})
 
     :ok = input(host, "u1")
     turn_over()
@@ -268,7 +268,7 @@ defmodule Forge.PolicySessionTest do
     {:ok, state} = Host.status(host, @session)
 
     assert %{"content" => %{"answer" => "the first"}} =
-             Enum.find(Forge.Projection.context(state), &(&1["role"] == "tool"))
+             Enum.find(Wanda.Projection.context(state), &(&1["role"] == "tool"))
 
     # The question was the host's to put: the executor never saw it.
     assert ran() == []

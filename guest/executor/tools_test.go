@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -89,12 +89,12 @@ func TestAReadByLinesGivesWholeLines(t *testing.T) {
 
 func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	h := greeted(t)
-	file(t, h.dir, "a.go", "\ufeffpackage a\r\nfunc Forge() {}\n")
-	file(t, h.dir, "sub/b.txt", "forge\nnothing\nFORGE again\n")
-	file(t, h.dir, ".git/config", "forge\n")
-	file(t, h.dir, "binary", "forge\x00")
+	file(t, h.dir, "a.go", "\ufeffpackage a\r\nfunc Wanda() {}\n")
+	file(t, h.dir, "sub/b.txt", "wanda\nnothing\nWANDA again\n")
+	file(t, h.dir, ".git/config", "wanda\n")
+	file(t, h.dir, "binary", "wanda\x00")
 	file(t, h.dir, "cr", "ret\r\r\nret\r\nret\r")
-	file(t, h.dir, "wide", "forge"+strings.Repeat("\u00e9", maxMatchLine)+"\n")
+	file(t, h.dir, "wide", "wanda"+strings.Repeat("\u00e9", maxMatchLine)+"\n")
 	if err := os.Symlink("sub/b.txt", filepath.Join(h.dir, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +112,13 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 		return out
 	}
 
-	found := search(map[string]any{"pattern": "forge", "ignore_case": true})
+	found := search(map[string]any{"pattern": "wanda", "ignore_case": true})
 	if !slices.Equal(paths(found), []string{"a.go", "sub/b.txt", "wide"}) || found.Skipped != 1 || found.Truncated {
 		t.Fatalf("%v %+v", paths(found), found)
 	}
 	sub := found.Files[1]
-	if sub.Hash != hashOf("forge\nnothing\nFORGE again\n") || sub.Total != 3 ||
-		!slices.Equal(sub.Matches, []match{{Line: 1, Text: "forge"}, {Line: 3, Text: "FORGE again"}}) {
+	if sub.Hash != hashOf("wanda\nnothing\nWANDA again\n") || sub.Total != 3 ||
+		!slices.Equal(sub.Matches, []match{{Line: 1, Text: "wanda"}, {Line: 3, Text: "WANDA again"}}) {
 		t.Fatalf("%+v", sub)
 	}
 	if wide := found.Files[2].Matches[0]; !wide.Cut || len(wide.Text) > maxMatchLine {
@@ -133,27 +133,27 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	if found := search(map[string]any{"pattern": "a$"}); !slices.Equal(paths(found), []string{"a.go"}) {
 		t.Fatalf("%+v", found)
 	}
-	if found := search(map[string]any{"pattern": "forge", "path": "sub"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
+	if found := search(map[string]any{"pattern": "wanda", "path": "sub"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
 		t.Fatalf("%+v", found)
 	}
 	if found := search(map[string]any{"pattern": "nothing", "path": "sub/b.txt"}); len(found.Files) != 1 {
 		t.Fatalf("%+v", found)
 	}
-	if found := search(map[string]any{"pattern": "(?i)forge", "glob": "*.txt"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
+	if found := search(map[string]any{"pattern": "(?i)wanda", "glob": "*.txt"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
 		t.Fatalf("%+v", found)
 	}
-	if found := search(map[string]any{"pattern": "forge", "glob": "sub/*"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
+	if found := search(map[string]any{"pattern": "wanda", "glob": "sub/*"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
 		t.Fatalf("%+v", found)
 	}
 	// A byte order mark is not part of the first line.
 	if found := search(map[string]any{"pattern": "^package"}); !slices.Equal(paths(found), []string{"a.go"}) {
 		t.Fatalf("%+v", found)
 	}
-	found = search(map[string]any{"pattern": "(?i)forge", "max_matches": 2})
+	found = search(map[string]any{"pattern": "(?i)wanda", "max_matches": 2})
 	if !found.Truncated || len(found.Files) != 2 || len(found.Files[1].Matches) != 1 || found.Files[1].Total != 3 {
 		t.Fatalf("%+v", found)
 	}
-	file(t, h.dir, "deep/x/y/z.md", "forge\n")
+	file(t, h.dir, "deep/x/y/z.md", "wanda\n")
 	for glob, want := range map[string][]string{
 		"**/*.md":      {"deep/x/y/z.md"},
 		"deep/**":      {"deep/x/y/z.md"},
@@ -161,20 +161,20 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 		"**/y/**/*.go": {},
 		"**/*.txt":     {"sub/b.txt"},
 	} {
-		found := search(map[string]any{"pattern": "forge", "glob": glob})
+		found := search(map[string]any{"pattern": "wanda", "glob": glob})
 		if !slices.Equal(paths(found), want) {
 			t.Errorf("%s: %v", glob, paths(found))
 		}
 	}
 	// A file that is named is picked by the glob like any other.
-	if found := search(map[string]any{"pattern": "forge", "path": "sub/b.txt", "glob": "*.go"}); len(found.Files) != 0 {
+	if found := search(map[string]any{"pattern": "wanda", "path": "sub/b.txt", "glob": "*.go"}); len(found.Files) != 0 {
 		t.Fatalf("%+v", found)
 	}
-	if found := search(map[string]any{"pattern": "forge", "path": "sub/b.txt", "glob": "*.txt"}); len(found.Files) != 1 {
+	if found := search(map[string]any{"pattern": "wanda", "path": "sub/b.txt", "glob": "*.txt"}); len(found.Files) != 1 {
 		t.Fatalf("%+v", found)
 	}
 	// With a slash, a glob is taken from where the search starts.
-	if found := search(map[string]any{"pattern": "forge", "path": "deep", "glob": "x/**"}); !slices.Equal(paths(found), []string{"deep/x/y/z.md"}) {
+	if found := search(map[string]any{"pattern": "wanda", "path": "deep", "glob": "x/**"}); !slices.Equal(paths(found), []string{"deep/x/y/z.md"}) {
 		t.Fatalf("%+v", found)
 	}
 	for request, want := range map[*map[string]any]string{

@@ -1,8 +1,8 @@
-# Roadmap: Forge
+# Roadmap: Wanda
 
 ## Overview
 
-Forge starts as a walking skeleton with its two biggest unknowns tested first: can Muse be asked for work through the Session Provider, and does an Asterinas guest run on this server. It then runs a first real session, takes on the full merged agent logic, hosts the owner's plugins, takes over the Omega Prime Space, and is hardened on a Nomad cluster.
+Wanda starts as a walking skeleton with its two biggest unknowns tested first: can Muse be asked for work through the Session Provider, and does an Asterinas guest run on this server. It then runs a first real session, takes on the full merged agent logic, hosts the owner's plugins, takes over the Omega Prime Space, and is hardened on a Nomad cluster.
 
 ## Milestones
 
@@ -24,11 +24,11 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [x] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [x] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
-- [ ] **Phase 10: Forge's own machine** - Kata guest per session under Nomad
+- [ ] **Phase 10: Wanda's own machine** - Kata guest per session under Nomad
 - [ ] **Phase 11: Session Provider adapter** - First real task from KanbanOS or the Space
 - [ ] **Phase 12: Context and compaction** - Sessions longer than the window
 - [ ] **Phase 13: Memory and skills** - Curated memory, session search, safe skills
-- [ ] **Phase 14: Learning review and curator** - Forge improves its skills
+- [ ] **Phase 14: Learning review and curator** - Wanda improves its skills
 - [ ] **Phase 15: Subagents and messaging** - Supervised children
 - [ ] **Phase 16: Goals, schedules and autonomy** - Runs for days without spinning
 - [ ] **Phase 17: Parity** - Behaviour checked against Omega Prime
@@ -37,7 +37,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [ ] **Phase 20: Ultrathink** - Planning before work
 - [ ] **Phase 21: Core and Swarm** - Delivery loop and role agents
 - [ ] **Phase 22: Space experience** - Phoenix API, status page, React hookup
-- [ ] **Phase 23: Cutover** - Forge replaces Omega Prime in the Space
+- [ ] **Phase 23: Cutover** - Wanda replaces Omega Prime in the Space
 - [ ] **Phase 24: HashiCorp deployment** - Nomad, Vault, Consul, Terraform, Packer, Vagrant, Boundary, Waypoint
 - [ ] **Phase 25: Hardening** - Chaos, soak, security, SBOM
 
@@ -64,7 +64,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Success Criteria** (what must be TRUE):
   1. The reply to a test prompt is received by a program outside Muse
   2. The steps, limits, latency and usage charged are written down
-  3. The loop mode ("Forge drives" or "Muse drives") is decided from that evidence
+  3. The loop mode ("Wanda drives" or "Muse drives") is decided from that evidence
   4. The provider's source is under version control
 **Plans**: TBD
 **Needs from owner**: access to the provider's source on the Muse machine
@@ -120,14 +120,14 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 
 ### 📋 v2.0 First real session (Planned)
 
-**Milestone Goal:** A task sent from KanbanOS or the Space is done by Forge on its own machine.
+**Milestone Goal:** A task sent from KanbanOS or the Space is done by Wanda on its own machine.
 
 #### Phase 8: Coding tools
 **Goal**: The first tool roster
 **Depends on**: Phase 7
 **Requirements**: [TOOL-01, TOOL-02, TOOL-03]
 **Success Criteria** (what must be TRUE):
-  1. Forge can read, search and edit a repository in the guest
+  1. Wanda can read, search and edit a repository in the guest
   2. A stale or unseen-line edit is rejected with a clear error
   3. A timed-out command leaves no process behind
 **Plans**: 1 plan (08-01)
@@ -141,7 +141,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   2. Plan mode cannot write, execute or delegate writes
 **Plans**: 1 plan (09-01)
 
-#### Phase 10: Forge's own machine
+#### Phase 10: Wanda's own machine
 **Goal**: A guest per session, scheduled by a single-node Nomad
 **Depends on**: Phase 3, Phase 8
 **Requirements**: [EXEC-03, EXEC-04]
@@ -153,7 +153,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Needs from owner**: permission to install Nomad and to use the separate IP address if it is wanted here
 
 #### Phase 11: Session Provider adapter
-**Goal**: Real model work through the Muse path, behind `Forge.SessionProvider`
+**Goal**: Real model work through the Muse path, behind `Wanda.SessionProvider`
 **Depends on**: Phase 2, Phase 9, Phase 10
 **Requirements**: [SP-01, SP-02]
 **Success Criteria** (what must be TRUE):
@@ -223,7 +223,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 
 ### 📋 v4.0 Plugins (Planned)
 
-**Milestone Goal:** Ultrathink, Core, Substrate, Swarm and Realm work with Forge.
+**Milestone Goal:** Ultrathink, Core, Substrate, Swarm and Realm work with Wanda.
 
 #### Phase 18: Plugin harness
 **Goal**: Manifest, hook points, supervised transports, conformance suite
@@ -235,12 +235,12 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Plans**: TBD
 
 #### Phase 19: Realm and Substrate
-**Goal**: Sandbox backend and shared memory under a `forge` identity
+**Goal**: Sandbox backend and shared memory under a `wanda` identity
 **Depends on**: Phase 18
 **Requirements**: [PLG-02]
 **Success Criteria** (what must be TRUE):
-  1. A Forge tool call runs through Realm and fails closed when Realm is down
-  2. Substrate records Forge events attributed to Forge
+  1. A Wanda tool call runs through Realm and fails closed when Realm is down
+  2. Substrate records Wanda events attributed to Wanda
 **Plans**: TBD
 
 #### Phase 20: Ultrathink
@@ -253,20 +253,20 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Plans**: TBD
 
 #### Phase 21: Core and Swarm
-**Goal**: GSD phase loop and role agents run in Forge sessions
+**Goal**: GSD phase loop and role agents run in Wanda sessions
 **Depends on**: Phase 15, Phase 18
 **Requirements**: [PLG-04]
 **Success Criteria** (what must be TRUE):
-  1. A phase runs from plan to verification inside Forge
-  2. Open owner questions appear in Forge's question queue
+  1. A phase runs from plan to verification inside Wanda
+  2. Open owner questions appear in Wanda's question queue
 **Plans**: TBD
 
 ### 📋 v5.0 Space and cutover (Planned)
 
-**Milestone Goal:** Forge is the bot behind the Omega Prime Space.
+**Milestone Goal:** Wanda is the bot behind the Omega Prime Space.
 
 #### Phase 22: Space experience
-**Goal**: Phoenix API and Channels, LiveView status page, React server actions calling Forge
+**Goal**: Phoenix API and Channels, LiveView status page, React server actions calling Wanda
 **Depends on**: Phase 2, Phase 11
 **Requirements**: [SP-03]
 **Success Criteria** (what must be TRUE):
@@ -275,24 +275,24 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Plans**: TBD
 
 #### Phase 23: Cutover
-**Goal**: The Space's work moves from Omega Prime to Forge, reversibly
+**Goal**: The Space's work moves from Omega Prime to Wanda, reversibly
 **Depends on**: Phase 17, Phase 22
 **Requirements**: [SP-04]
 **Success Criteria** (what must be TRUE):
-  1. New work goes to Forge
+  1. New work goes to Wanda
   2. Switching back is tried and works
 **Plans**: TBD
 
 ### 📋 v6.0 Cluster and forever (Planned)
 
-**Milestone Goal:** Forge runs on the Nomad cluster, unattended.
+**Milestone Goal:** Wanda runs on the Nomad cluster, unattended.
 
 #### Phase 24: HashiCorp deployment
 **Goal**: The HashiCorp tools manage the whole system
 **Depends on**: Phase 23
 **Requirements**: [OPS-01, OPS-02, OPS-03]
 **Success Criteria** (what must be TRUE):
-  1. A clean server reaches a running Forge from the repository and Vault
+  1. A clean server reaches a running Wanda from the repository and Vault
   2. No secret is in the repository or a guest
   3. A local Vagrant cluster runs the same jobs
 **Plans**: TBD
@@ -319,7 +319,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 | 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 10. Forge's own machine | v2.0 | 0/TBD | Not started | - |
+| 10. Wanda's own machine | v2.0 | 0/TBD | Not started | - |
 | 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |

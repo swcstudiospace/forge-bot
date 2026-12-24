@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
@@ -11,7 +11,7 @@ go_library(
         "search.go",
         "server.go",
     ],
-    importpath = "github.com/swcstudiospace/forge-bot/guest/executor",
+    importpath = "github.com/swcstudiospace/wanda-bot/guest/executor",
     visibility = ["//guest:__subpackages__"],
 )
 

@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 # The host against the real core. It is under core/ because it needs a Rattle compiler, which CI
@@ -7,7 +7,7 @@ elixir_test(
     name = "port_test",
     size = "medium",
     srcs = ["//host:lib"],
-    data = ["//core/main:forge_core"],
+    data = ["//core/main:wanda_core"],
     tests = ["test/port_test.exs"],
 )
 

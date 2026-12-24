@@ -4,7 +4,7 @@ Built as planned. Checked on the Forge server (no AVX2), 23 December 2026 (Sydne
 
 | Check | Result |
 |---|---|
-| `bazel build //core/protocol:forge_protocol //core/main:forge_core`, with proofs | Passes. The first run, which also proves Rattle's libraries, took 21 minutes under QEMU |
+| `bazel build //core/protocol:wanda_protocol //core/main:wanda_core`, with proofs | Passes. The first run, which also proves Rattle's libraries, took 21 minutes under QEMU |
 | Rattle tests of the protocol crate, under QEMU | 3 of 3 pass |
 | `core/echo`: host against the core under QEMU | 9 tests pass: echo up to 1 MiB, every refusal and exit status, 2,000 noise frames, 3,000 damaged documents compared with Elixir's decoder |
 | `host` tests, against `cat` and `sh` | Pass |

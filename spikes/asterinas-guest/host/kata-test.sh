@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Origin: forge
+# Origin: wanda
 # Runs as root inside the container from run.sh. Installs the Kata release to /opt/kata, starts its
 # own containerd, and for each guest kernel: starts two guests, runs shell, Git, Python and the
 # executor tests in them, and stops them.
 set -euo pipefail
 
 tarball=/spike/kata-static-3.28.0-asterinas-amd64.tar.zst
-image=docker.io/library/forge-spk02-guest:1
+image=docker.io/library/wanda-spk02-guest:1
 log=/out/results.log
-lib=/var/lib/forge-kata
-sock=/run/forge-kata/containerd.sock
-guests=(forge-a forge-b)
+lib=/var/lib/wanda-kata
+sock=/run/wanda-kata/containerd.sock
+guests=(wanda-a wanda-b)
 failed=0
 
 : >"$log"
@@ -28,7 +28,7 @@ ctr_() { timeout 180 ctr -a "$sock" "$@"; }
 tar --zstd --no-same-owner -xf "$tarball" -C / ./opt/kata
 say "RESULT installed: $(/opt/kata/bin/kata-runtime --version | head -n 1)"
 
-mkdir -p /run/forge-kata "$lib/etc"
+mkdir -p /run/wanda-kata "$lib/etc"
 for kernel in asterinas qemu; do
   # The release names the host's virtiofsd; use the one it ships.
   sed -e 's#^virtio_fs_daemon = .*#virtio_fs_daemon = "/opt/kata/libexec/virtiofsd"#' \
@@ -38,7 +38,7 @@ done
 cat >"$lib/etc/containerd.toml" <<CONFIG
 version = 3
 root = "$lib/root"
-state = "/run/forge-kata/state"
+state = "/run/wanda-kata/state"
 disabled_plugins = ["io.containerd.grpc.v1.cri", "io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime"]
 [grpc]
   address = "$sock"
@@ -57,8 +57,8 @@ if [[ $ready -eq 0 ]]; then
 fi
 ctr_ images import /spike/guest.tar >/dev/null
 
-qemus() { pgrep -fc 'qemu.*sandbox-forge-' || true; }
-shims() { pgrep -fc 'containerd-shim-kata-v2 .*-id forge-' || true; }
+qemus() { pgrep -fc 'qemu.*sandbox-wanda-' || true; }
+shims() { pgrep -fc 'containerd-shim-kata-v2 .*-id wanda-' || true; }
 remove() {
   ctr_ task kill -s SIGKILL "$1" >/dev/null 2>&1 || true
   sleep 1
