@@ -153,7 +153,7 @@ if [ -n "${OVE_IDENTITY:-}" ]; then
 fi
 
 # Ledger balance of the legacy account, queried on-canister.
-VEC=$(echo "$FORGE_ACCOUNT" | sed 's/../0x&;/g' | sed 's/;$//' | tr ';' ' ')
+VEC=$(echo "$FORGE_ACCOUNT" | sed 's/../0x&; /g' | sed 's/; $//')
 if ! BALANCE_RAW="$("$ICP_CLI" canister call --network ic "$LEDGER" account_balance \
   "(record { account = vec { $VEC } })" 2>/dev/null)"; then
   echo "REFUSED: ledger account_balance call failed — cannot confirm funding (distinct from a zero balance)." >&2
@@ -209,7 +209,7 @@ fi
 # No `|| true`: under set -e a failed create aborts here.
 CREATE_OUT=$("$ICP_CLI" canister create --network ic --detached \
   --controller "$OVE_PRINCIPAL" \
-  --with-icp 2 --cycles 2000000000000)
+  --with-icp 2)
 echo "create reply: $CREATE_OUT"
 CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
 if [ -z "${CANISTER_ID:-}" ]; then
