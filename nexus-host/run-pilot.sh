@@ -8,6 +8,11 @@ H=$HOME/src/repos/anda-db/target/release/forge-nexus-host
 D=$HOME/forge-icp-nexus/db
 K=$HOME/src/repos/Forge/nexus-host/kip
 LOG=$HOME/forge-icp-stage/pilot-run.log
+# Pre-flight BEFORE any destructive step: verify the host binary and
+# the KIP directory exist, so a wrong-layout checkout fails here
+# instead of destroying the existing pilot DB at $D and then failing.
+[ -x "$H" ] || { echo "ERROR: host binary not executable: $H" >&2; exit 1; }
+[ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
 mkdir -p "$(dirname "$LOG")"
 exec > >(tee "$LOG") 2>&1
 
@@ -20,12 +25,31 @@ if [ -e "$D/.anda-nexus-writer.lock" ]; then
 fi
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so verify
-# each CREATE CONCEPT probe actually yielded its expected id before use.
+# each CREATE CONCEPT probe actually yielded its expected id before
+# use. Exact-token match only: C-1 must not match C-10. $3 (optional)
+# is the expected concept name, verifying the name-to-id mapping.
 check_id() {
-  case "$2" in
-    *"$1"*) ;;
-    *) echo "ERROR: expected concept id $1 in probe output, got: $2" >&2; exit 1 ;;
-  esac
+  if ! printf '%s\n' "$2" | grep -Eq "(^|[^A-Za-z0-9-])$1([^A-Za-z0-9-]|$)"; then
+    echo "ERROR: expected concept id $1 (exact token) in probe output, got: $2" >&2; exit 1
+  fi
+  if [ -n "${3:-}" ] && ! printf '%s\n' "$2" | grep -Fq -- "$3"; then
+    echo "ERROR: expected concept name '$3' for $1 in probe output, got: $2" >&2; exit 1
+  fi
+}
+
+# Classes are created in one statement: verify the ids AND the names
+# each appear in exactly the expected creation order (first-occurrence
+# order, duplicates ignored), so C-4..C-8 map to the intended classes.
+check_classes_ordered() {
+  local ids names
+  ids=$(printf '%s\n' "$1" | grep -oE 'C-[0-9]+' | awk '!seen[$0]++' || true)
+  names=$(printf '%s\n' "$1" | grep -oE 'class: [^"]+' | awk '!seen[$0]++' || true)
+  if [ "$ids" != "$(printf 'C-%s\n' 4 5 6 7 8)" ]; then
+    echo "ERROR: class concept ids out of order (expected C-4 C-5 C-6 C-7 C-8), got: $ids" >&2; exit 1
+  fi
+  if [ "$names" != "$(printf '%s\n' 'class: codebase invariant' 'class: recurring defect pattern' 'class: repo convention' 'class: tooling fact' 'class: gate state')" ]; then
+    echo "ERROR: class concept names out of order, got: $names" >&2; exit 1
+  fi
 }
 
 echo "=== wipe + bootstrap ==="
@@ -34,10 +58,11 @@ $H bootstrap --db "$D"
 
 echo "=== actor concepts ==="
 n=1
-for a in forge cosmo ove; do
+for spec in 'forge|Forge (Duet review leg)' 'cosmo|Cosmo (Super Intelligence)' 'ove|Ove (owner)'; do
+  a=${spec%%|*}; name=${spec#*|}
   out=$($H probe --db "$D" --as system --file "$K/actor-$a.kip")
   echo "$out"
-  check_id "C-$n" "$out"
+  check_id "C-$n" "$out" "$name"
   n=$((n + 1))
 done
 
@@ -49,7 +74,7 @@ $H bind --db "$D" --principal ove   --actor C-3
 echo "=== taxonomy classes ==="
 out=$($H probe --db "$D" --as system --file "$K/classes.kip")
 echo "$out"
-for n in 4 5 6 7 8; do check_id "C-$n" "$out"; done
+check_classes_ordered "$out"
 
 echo "=== draft predicates ==="
 for p in must-satisfy classified-as has-gate-state runs-on lacks-capability; do

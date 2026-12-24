@@ -44,6 +44,56 @@ fn principal_id(short: &str) -> String {
     format!("kip:principal:{short}")
 }
 
+/// True only for a positive "grant already present" duplicate error.
+/// Fail closed on negations ("does not exist", "not found") and on
+/// unrelated errors that merely contain "already" ("already locked").
+fn is_already_present_grant_error(msg_lower: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "does not exist",
+        "doesn't exist",
+        "not exist",
+        "no such",
+        "not found",
+        "already locked",
+        "locked",
+        "timeout",
+        "timed out",
+        "denied",
+        "invalid",
+    ];
+    if NEGATIONS.iter().any(|n| msg_lower.contains(n)) {
+        return false;
+    }
+    ["already exists", "already present", "duplicate grant", "duplicate"]
+        .iter()
+        .any(|p| msg_lower.contains(p))
+}
+
+/// Parse a --params file: it must be a JSON object. Any other valid
+/// JSON value is an error at load time, never silently dropped (which
+/// would run the statement with unresolved :parameters).
+fn parse_params(
+    raw: &str,
+    path: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).with_context(|| format!("--params file {path} is not valid JSON"))?;
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        other => bail!(
+            "--params file {path} must contain a JSON object, got {}",
+            match other {
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::Bool(_) => "boolean",
+                serde_json::Value::Null => "null",
+                serde_json::Value::Object(_) => unreachable!(),
+            }
+        ),
+    }
+}
+
 async fn connect(db_path: &str) -> Result<CognitiveNexus> {
     // Mirror anda_cognitive_nexus_server's storage stack exactly (its
     // main.rs build_object_store + DBConfig): a plain LocalFileSystem
@@ -133,8 +183,14 @@ async fn main() -> Result<()> {
                     Ok(_) => println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len()),
                     Err(e) => {
                         let msg = format!("{e:#}").to_lowercase();
-                        if msg.contains("exist") || msg.contains("duplicate") || msg.contains("already") {
-                            println!("grant already present for {pid} (bootstrap re-run)");
+                        if is_already_present_grant_error(&msg) {
+                            // Fail closed: no pinned-rev API used here
+                            // exposes the existing grant, so its actions
+                            // cannot be verified against PILOT_ACTIONS.
+                            // Never report unverified success.
+                            bail!(
+                                "grant already present for {pid} but its actions could not be verified against PILOT_ACTIONS; refusing unverified success: {e:#}"
+                            );
                         } else {
                             return Err(e);
                         }
@@ -190,10 +246,7 @@ async fn main() -> Result<()> {
             // the statement resolve against these.
             if let Some(w) = args.windows(2).find(|w| w[0] == "--params") {
                 let raw = std::fs::read_to_string(&w[1])?;
-                let value: serde_json::Value = serde_json::from_str(&raw)?;
-                if let serde_json::Value::Object(map) = value {
-                    request.parameters = Some(map);
-                }
+                request.parameters = Some(parse_params(&raw, &w[1])?);
             }
             let parsed = anda_kip::parse_kip(&statement)?;
             let response = session
@@ -213,5 +266,29 @@ async fn main() -> Result<()> {
             eprintln!("usage: bootstrap|bind|probe (see file header)");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_already_present_grant_error, parse_params};
+
+    #[test]
+    fn grant_error_classification_is_fail_closed() {
+        assert!(is_already_present_grant_error("grant already exists"));
+        assert!(is_already_present_grant_error("duplicate grant"));
+        assert!(!is_already_present_grant_error("grant does not exist"));
+        assert!(!is_already_present_grant_error("principal not found"));
+        assert!(!is_already_present_grant_error("already locked"));
+        assert!(!is_already_present_grant_error("permission denied"));
+    }
+
+    #[test]
+    fn params_must_be_a_json_object() {
+        assert!(parse_params(r#"{"actor":{"id":"C-1"}}"#, "p.json").is_ok());
+        for bad in [r#"[1,2]"#, r#""x""#, "42", "null", "true"] {
+            assert!(parse_params(bad, "p.json").is_err(), "accepted {bad}");
+        }
+        assert!(parse_params("{not json", "p.json").is_err());
     }
 }
