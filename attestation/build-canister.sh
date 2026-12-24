@@ -92,7 +92,15 @@ else
     rm -f -- "$TMP"
     exit 1
   fi
-  cp -- "$WASM_SRC" "$TMP"
+  # F-49: copy through the FD opened at exclusive-create time inside
+  # the same noclobber subshell — if the pathname is swapped for a
+  # symlink afterwards, cat still writes to the created inode, never
+  # through the symlink to an arbitrary target file.
+  ( exec 3<>"$TMP"; cat -- "$WASM_SRC" >&3 ) || {
+    echo "build-canister.sh: cannot copy wasm to tmp $TMP; refusing" >&2
+    rm -f -- "$TMP"
+    exit 1
+  }
   POST_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
   DEST_DIGEST="$(sha256sum -- "$TMP" | awk '{print $1}')"
   if [ -L "$WASM_SRC" ] || [ -L "$TMP" ] || [ "$PRE_DIGEST" != "$POST_DIGEST" ] || [ "$PRE_DIGEST" != "$DEST_DIGEST" ]; then

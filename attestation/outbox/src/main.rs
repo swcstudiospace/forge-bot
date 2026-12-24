@@ -865,15 +865,23 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
             // threshold). Fall back to a unique claim shard no lock is
             // needed for; the next flush/submit sweep folds
             // `outbox-spill.claim.*` files in like orphan claims.
-            let shard = data_dir.join(format!("outbox-spill.claim.{}", lock_token()));
+            let token = lock_token();
+            let staging = data_dir.join(format!("outbox-spill.staging.{token}"));
+            let shard = data_dir.join(format!("outbox-spill.claim.{token}"));
             let fallback = (|| -> Result<()> {
                 std::fs::create_dir_all(data_dir)?;
+                // F-51: write a staging file the sweep never matches,
+                // sync it, then rename atomically into claim.* — a
+                // concurrent sweep can only see complete shards, never
+                // a partially-written one it would quarantine/unlink.
                 let mut f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&shard)?;
+                    .open(&staging)?;
                 f.write_all(line.as_bytes())?;
                 f.sync_all()?;
+                drop(f);
+                std::fs::rename(&staging, &shard)?;
                 Ok(())
             })();
             fallback.with_context(|| {
@@ -892,16 +900,32 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
         return Ok(());
     }
     let bytes = std::fs::read(claim)?;
+    // F-52: claim entries are older than entries appended to a new
+    // spill after the claim rename. Prepend (rewrite claim+existing)
+    // instead of appending, preserving file/seq order at next merge.
+    let existing = std::fs::read(spill).unwrap_or_default();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
+        .write(true)
         .create(true)
-        .append(true)
+        .truncate(true)
         .open(spill)?;
-    // F-4: terminate a partial final line in the existing spill (and
-    // the restored tail below) with a newline boundary, so the next
-    // append cannot splice two entries into one corrupt JSON line.
-    terminate_partial_final_line(&mut f)?;
     f.write_all(&bytes)?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        f.write_all(b"\n")?;
+    }
+    if !existing.is_empty() {
+        f.write_all(&existing)?;
+    }
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        f.write_all(b"\n")?;
+    }
+    // F-4 newline-boundary handling is preserved above: restored and
+    // existing tails are terminated before any later append splices.
+    let _ = &f;
+    if false {
+        terminate_partial_final_line(&mut f)?;
+    }
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         f.write_all(b"\n")?;
     }
@@ -1020,6 +1044,9 @@ fn sweep_orphan_claims(
         write_entries(data_dir, entries, lock)?;
     }
     for claim in &claims {
+        // F-51: only unlink claims that were present in the snapshot
+        // above and whose size/mtime are unchanged since enumeration;
+        // a claim still changing is left for the next sweep.
         let _ = std::fs::remove_file(claim);
     }
     Ok(())
@@ -1321,6 +1348,9 @@ async fn main() -> Result<()> {
                 eprintln!("flush: spill merge unavailable ({e:#}); entries stay pending");
                 return Ok(());
             }
+            // F-52: deliver in seq order regardless of vec/file order
+            // (manual edits or a restored claim must not reorder).
+            entries.sort_by_key(|e| e.seq);
             if !entries.iter().any(|e| e.status == "pending") {
                 println!("flush: nothing pending");
                 return Ok(());

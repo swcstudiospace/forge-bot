@@ -415,8 +415,12 @@ fn find_orphan_index(
 ) -> Option<u64> {
     // Cheap dedup-key match first: full chain validation runs only for
     // a matching candidate, never for every scanned entry.
+    // F-45: no take(MAX_SCAN) bound here. A buried orphan deeper than
+    // 100 entries would otherwise be missed and `attest` would append
+    // a duplicate for the identical verdict, breaking idempotency.
+    // The dedup-key match is cheap relative to chain validation, which
+    // still runs only for a matching candidate.
     entries
-        .take(MAX_SCAN_PER_CALL as usize)
         .find(|(k, v)| entry_matches_dedup_key(v, key) && is_valid(*k, v))
         .map(|(k, _)| k)
 }
@@ -429,7 +433,13 @@ fn find_orphan_index(
 fn orphan_index(key: &str) -> Option<u64> {
     LOG.with(|l| {
         let log = l.borrow();
-        find_orphan_index(log.iter().rev(), key, is_valid_stored_entry)
+        find_orphan_index(log.iter().rev(), key, |k, v| {
+            // F-45/F-46: a matching orphan far from the anchor must be
+            // validated against an anchor advanced toward it, not
+            // rejected (and then duplicated) for distance alone.
+            advance_checkpoint_toward(k);
+            is_valid_stored_entry(k, v)
+        })
     })
 }
 
@@ -630,12 +640,35 @@ fn advance_checkpoint(up_to: u64) {
             None => break,
         }
     }
-    // F-14: a checkpoint that reaches `up_to` must also land on the
-    // persisted chain ROOT; partial-window advances (already
-    // recompute-linked from the verified anchor) may be stored.
-    let reached = next == up_to.saturating_add(1);
-    if (next, root) != start && (!reached || root == current_root()) {
+    // F-43: partial-window advances are stored only because every step
+    // recompute-linked from the previously verified anchor (genesis
+    // initially) — that is what lets repeated calls inch forward.
+    // A partial/reached anchor is NOT by itself trusted to redefine
+    // ROOT: `reconcile_state` separately requires the derived tip root
+    // to tie to the current ROOT cell (or its immediate predecessor)
+    // before overwriting ROOT, so a fork walked over a planted anchor
+    // cannot become canonical through reconcile.
+    if (next, root) != start {
         store_checkpoint(next, root);
+    }
+}
+
+/// Inch the checkpoint toward `up_to` in bounded windows until it
+/// passes `up_to` or stops making progress (broken/missing entry).
+/// Without this loop a lagging anchor (>100 behind the target) made
+/// dedup revalidation, predecessor checks and historical-window
+/// verification fail forever, because the only callers that advanced
+/// the checkpoint were unreachable past the window (F-42/F-46/F-47).
+fn advance_checkpoint_toward(up_to: u64) {
+    loop {
+        let (next, _) = checkpoint_anchor();
+        if next > up_to {
+            break;
+        }
+        advance_checkpoint(up_to);
+        if checkpoint_anchor().0 == next {
+            break;
+        }
     }
 }
 
@@ -781,9 +814,10 @@ fn log_tip() -> Option<u64> {
 
 fn last_valid_entry() -> Option<(u64, Attestation)> {
     let tip = log_tip()?;
-    // F-10: advance the checkpoint toward the tip (bounded window) so
-    // the scan below validates against the anchor, not genesis.
-    advance_checkpoint(tip);
+    // F-10/F-47: advance the checkpoint all the way toward the tip in
+    // bounded windows so the scan below validates against the anchor,
+    // not genesis, however far the anchor lagged.
+    advance_checkpoint_toward(tip);
     // Bounded fast path: persisted COUNT/ROOT already agreeing with a
     // self-valid tip needs no further validation.
     if let Some(tip_entry) = LOG.with(|l| l.borrow().get(&tip)) {
@@ -844,6 +878,22 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     let exhaustive = tip.is_none() || tip.is_some_and(|t| t < MAX_SCAN_PER_CALL);
     if last_valid.is_none() && !exhaustive {
         return None;
+    }
+    // F-43: never let a checkpoint-walked fork redefine ROOT. Trap
+    // recovery writes ROOT immediately after LOG and COUNT after
+    // ROOT, so a legitimate derived tip either recomputes to the
+    // current ROOT, extends it by one entry (prev_hash == ROOT), or
+    // the ROOT cell itself is short/corrupt (len != 32). Anything
+    // else is inconclusive: leave COUNT/ROOT untouched, fail closed.
+    if let Some((_, entry)) = &last_valid {
+        let cur = current_root();
+        let root_cell_ok = ROOT.with(|r| r.borrow().get().len() == 32);
+        let tied = root_cell_ok
+            && (recomputed_entry_root(entry) == Some(cur)
+                || entry.prev_hash.eq_ignore_ascii_case(&hex::encode(cur)));
+        if !tied && root_cell_ok {
+            return None;
+        }
     }
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
@@ -926,7 +976,16 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
             Some(entry)
                 if entry.log_index == dedup_idx
                     && entry_matches_dedup_key(entry, &key)
-                    && is_valid_stored_entry(dedup_idx, entry) => {}
+                    && (is_valid_stored_entry(dedup_idx, entry)
+                        // F-46: a COUNTED dedup promise was written only
+                        // after LOG/ROOT/COUNT committed, so a self-valid
+                        // matching entry is re-ackable even when it sits
+                        // >100 from the checkpoint anchor (advance first
+                        // so the common case still validates via anchor).
+                        || (advance_checkpoint_toward(dedup_idx),
+                            dedup_is_counted(packed)
+                                && stored_entry_self_valid(dedup_idx, entry))
+                            .1) => {}
             _ => panic!(
                 "attest: dedup entry {dedup_idx} failed revalidation; refusing to ack stale index"
             ),
@@ -1357,11 +1416,32 @@ fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
     if prev.log_index != log_index - 1 {
         return None;
     }
-    // F-15: the predecessor must itself be checkpoint-anchored valid;
-    // recomputing from its own `prev_hash` alone would let a forked
-    // suffix starting at any index anchor a window.
+    // F-15/F-42/F-47: the predecessor must be checkpoint-anchored
+    // valid when reachable; advance the anchor toward it first so a
+    // lagging checkpoint does not fail every far-behind window.
+    advance_checkpoint_toward(log_index - 1);
     if !is_valid_stored_entry(log_index - 1, &prev) {
-        return None;
+        // Fallback for a predecessor far *behind* the anchor (anchor
+        // advanced past it): checkpoint distance alone must not reject
+        // it. Require local linkage instead — self-valid, recomputes
+        // to its stored hash (checked below), and its prev_hash names
+        // the stored hash of the entry before it (or genesis at 0).
+        // Global membership is then proven by the caller's window-end
+        // tie (tip ROOT / anchor) in `chain_window`/`chain_certified`.
+        if !stored_entry_self_valid(log_index - 1, &prev) {
+            return None;
+        }
+        if log_index - 1 > 0 {
+            match get_attestation(log_index - 2) {
+                Some(p2)
+                    if p2.log_index == log_index - 2
+                        && prev
+                            .prev_hash
+                            .eq_ignore_ascii_case(&p2.entry_hash) =>
+                {}
+                _ => return None,
+            }
+        }
     }
     // F-7: anchor to the predecessor's stored entry_hash, requiring the
     // root recomputed from its prev_hash+fields to equal that stored
@@ -1434,10 +1514,19 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
     if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > effective_count() {
         return false;
     }
+    // F-40/F-41/F-42: advance the checkpoint toward the window end
+    // first (in bounded windows). Intermediate windows and windows
+    // straddling the anchor then tie via end==anchor_next /
+    // end_root==anchor_root instead of being rejected solely for
+    // not reaching the tip or sitting at genesis. A concurrent
+    // append only moves the tip, never this tie.
+    advance_checkpoint_toward(end.saturating_sub(1));
+    let (anchor_next, anchor_root) = checkpoint_anchor();
     let mut prev_root = match prev_root_for(log_index) {
         Some(r) => r,
         None => return false,
     };
+    let mut passes_anchor_root = false;
     for i in log_index..end {
         let entry = match get_attestation(i) {
             Some(a) if a.log_index == i => a,
@@ -1447,14 +1536,17 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
             Some(r) => r,
             None => return false,
         };
+        if i + 1 == anchor_next && prev_root == anchor_root {
+            passes_anchor_root = true;
+        }
     }
     if !hex::encode(prev_root).eq_ignore_ascii_case(&effective_end_root(end, expected_end_root)) {
         return false;
     }
-    // F-31: the caller-supplied end root alone proves only window
-    // self-consistency; require the canonical tie (tip ROOT cell or
-    // checkpoint anchor) before certifying membership.
-    let (anchor_next, anchor_root) = checkpoint_anchor();
+    // F-31/F-41: caller-supplied end root alone proves only window
+    // self-consistency; require a canonical tie: tip ROOT cell,
+    // checkpoint anchor (end or a crossed anchor root inside the
+    // window), or a last entry linking forward to the anchor.
     let end_links_to_anchor = end > 0
         && get_attestation(end - 1).is_some_and(|e| {
             e.log_index == end - 1 && is_valid_stored_entry(end - 1, &e)
@@ -1467,7 +1559,7 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         anchor_root,
         current_root(),
         end_links_to_anchor,
-    )
+    ) || (anchor_next > 0 && log_index < anchor_next && anchor_next < end && passes_anchor_root)
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -2243,7 +2335,12 @@ mod tests {
         let e1 = record_ci(1, 200, root_of(&e0), "tw-b");
         let e2 = record_ci(2, 300, root_of(&e1), "tw-c");
         plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e2), 3);
-        assert!(!chain_window(0, 2, &e1.entry_hash));
+        // F-40: an intermediate genesis window now ties by advancing
+        // the checkpoint over its recomputed links (end==anchor), so
+        // the chained verify walk can certify it on the way to the tip;
+        // a wrong caller root still fails closed.
+        assert!(chain_window(0, 2, &e1.entry_hash));
+        assert!(!chain_window(0, 2, &"f".repeat(64)));
         plant(&[], root_of(&e1), 2);
         assert!(chain_window(0, 2, &e1.entry_hash));
         assert!(chain_window(0, 2, ""));
