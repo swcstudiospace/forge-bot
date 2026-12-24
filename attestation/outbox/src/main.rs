@@ -60,6 +60,14 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    match Principal::from_text(&input.reviewer_principal) {
+        Ok(p) if p != Principal::anonymous() => {}
+        _ => {
+            return Err(
+                "reviewer_principal must be a valid non-anonymous principal".to_string(),
+            )
+        }
+    }
     check_field("score", &input.score, 16)?;
     check_field("verdict", &input.verdict, 32)?;
     check_field("ci_run_id", &input.ci_run_id, 128)?;
@@ -129,20 +137,59 @@ fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
 struct OutboxLock {
     path: PathBuf,
     token: String,
+    file: Arc<std::sync::Mutex<std::fs::File>>,
     stop: Arc<AtomicBool>,
     heartbeat: Option<std::thread::JoinHandle<()>>,
 }
 
+impl OutboxLock {
+    /// Fencing check: the lock path must still name our held file (same
+    /// inode) carrying our token. Fails if the lease was reclaimed while
+    /// this holder was suspended, so a stale holder never writes entries.
+    fn assert_held(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let content = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+        if content.trim() != self.token {
+            anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
+        }
+        let path_meta = std::fs::metadata(&self.path)?;
+        let own_meta = self.file.lock().unwrap().metadata()?;
+        if (path_meta.dev(), path_meta.ino()) != (own_meta.dev(), own_meta.ino()) {
+            anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
+        }
+        Ok(())
+    }
+}
+
 impl Drop for OutboxLock {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.heartbeat.take() {
             let _ = h.join();
         }
-        if let Ok(content) = std::fs::read_to_string(&self.path) {
-            if content.trim() == self.token {
-                let _ = std::fs::remove_file(&self.path);
+        // Atomically claim the path by rename, verify token+inode on the
+        // claimed file, and only then unlink it; a successor's lock is
+        // restored by hard-link (which never overwrites an existing path).
+        let trash = self
+            .path
+            .with_file_name(format!("outbox.lock.drop.{}", lock_token()));
+        if std::fs::rename(&self.path, &trash).is_ok() {
+            let ours = std::fs::read_to_string(&trash)
+                .map(|c| c.trim() == self.token)
+                .unwrap_or(false)
+                && std::fs::metadata(&trash)
+                    .map(|m| {
+                        let own = self.file.lock().unwrap().metadata();
+                        own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+            if !ours {
+                let _ = std::fs::hard_link(&trash, &self.path);
             }
+            let _ = std::fs::remove_file(&trash);
         }
     }
 }
@@ -164,11 +211,16 @@ fn lock_token() -> String {
 /// while the file still carries `token` (a reclaimed lock belongs to its
 /// new holder and must not be touched again).
 fn spawn_heartbeat(
+    file: Arc<std::sync::Mutex<std::fs::File>>,
     path: PathBuf,
     token: String,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
+    // Refresh via the held FD only (never reopen by path): if the path was
+    // reclaimed, writes go to the orphaned inode and touch no successor.
     std::thread::spawn(move || {
+        use std::io::Seek;
+        use std::os::unix::fs::MetadataExt;
         while !stop.load(Ordering::SeqCst) {
             for _ in 0..100 {
                 if stop.load(Ordering::SeqCst) {
@@ -176,13 +228,21 @@ fn spawn_heartbeat(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let ours = std::fs::read_to_string(&path)
-                .map(|c| c.trim() == token)
-                .unwrap_or(false);
+            let ours = {
+                let f = file.lock().unwrap();
+                let own = f.metadata();
+                match (own, std::fs::metadata(&path), std::fs::read_to_string(&path)) {
+                    (Ok(own), Ok(pm), Ok(c)) => {
+                        c.trim() == token && (pm.dev(), pm.ino()) == (own.dev(), own.ino())
+                    }
+                    _ => false,
+                }
+            };
             if !ours {
                 return;
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+            if let Ok(mut f) = file.lock() {
+                let _ = f.seek(std::io::SeekFrom::Start(0));
                 let _ = f.write_all(token.as_bytes());
             }
         }
@@ -190,28 +250,69 @@ fn spawn_heartbeat(
 }
 
 fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("outbox.lock");
-    for _ in 0..100 {
+    // Queue indefinitely for the lock: flush may hold it across network
+    // delivery for >60s, and submit must queue behind it (local write only,
+    // no network) instead of failing and losing the verdict.
+    loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
+            Ok(f) => {
                 let token = lock_token();
-                f.write_all(token.as_bytes())?;
-                drop(f);
+                let file = Arc::new(std::sync::Mutex::new(f));
+                file.lock().unwrap().write_all(token.as_bytes())?;
                 let stop = Arc::new(AtomicBool::new(false));
-                let heartbeat = spawn_heartbeat(path.clone(), token.clone(), stop.clone());
+                let heartbeat =
+                    spawn_heartbeat(file.clone(), path.clone(), token.clone(), stop.clone());
                 return Ok(OutboxLock {
                     path,
                     token,
+                    file,
                     stop,
                     heartbeat: Some(heartbeat),
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(m) = std::fs::metadata(&path) {
-                    if m.modified().map(|t| t.elapsed().map(|d| d.as_secs() > 60).unwrap_or(false)).unwrap_or(false) {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
+                let observed = std::fs::read_to_string(&path).ok();
+                let observed_meta = std::fs::metadata(&path).ok();
+                let stale = observed_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 60)
+                    .unwrap_or(false);
+                if stale {
+                    if let (Some(content), Some(meta)) = (observed, observed_meta) {
+                        let tok = content.trim().to_string();
+                        // Atomically claim the old inode by rename (only one
+                        // contender wins), then recheck token+inode+staleness
+                        // on the claimed file before unlinking it. A refreshed
+                        // or successor lock is restored via hard-link, which
+                        // never overwrites an existing path.
+                        let stale_path =
+                            path.with_file_name(format!("outbox.lock.stale.{}", lock_token()));
+                        if std::fs::rename(&path, &stale_path).is_ok() {
+                            let same = std::fs::read_to_string(&stale_path)
+                                .map(|c| c.trim() == tok)
+                                .unwrap_or(false)
+                                && std::fs::metadata(&stale_path)
+                                    .map(|m| {
+                                        (m.dev(), m.ino()) == (meta.dev(), meta.ino())
+                                            && m.modified()
+                                                .and_then(|t| t.elapsed())
+                                                .map(|d| d.as_secs() > 60)
+                                                .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false);
+                            if same {
+                                let _ = std::fs::remove_file(&stale_path);
+                            } else {
+                                let _ = std::fs::hard_link(&stale_path, &path);
+                                let _ = std::fs::remove_file(&stale_path);
+                            }
+                            continue;
+                        }
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -219,7 +320,6 @@ fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::bail!("timed out acquiring outbox lock {}", path.display())
 }
 
 fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
@@ -230,8 +330,18 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
         text.push_str(&serde_json::to_string(e)?);
         text.push('\n');
     }
-    std::fs::write(&tmp, text)?;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, outbox_path(data_dir))?;
+    // Fsync the parent directory so the rename itself survives power loss.
+    std::fs::File::open(data_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -304,6 +414,7 @@ async fn main() -> Result<()> {
                 verdict,
                 log_index: None,
             });
+            _lock.assert_held()?;
             write_entries(&data_dir, &entries)?;
             // Fire-and-forget: no network was touched.
             println!("queued seq={seq} (local outbox only; run flush to deliver)");
@@ -361,7 +472,7 @@ async fn main() -> Result<()> {
                             entries[idx].log_index = Some(log_index);
                             delivered += 1;
                             println!("flush: seq={seq} acked log_index={log_index}");
-                            if let Err(e) = write_entries(&data_dir, &entries) {
+                            if let Err(e) = _lock.assert_held().and_then(|()| write_entries(&data_dir, &entries)) {
                                 eprintln!("flush: seq={seq} ack persist failed ({e:#}); will retry final write");
                             }
                         }

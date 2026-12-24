@@ -9,7 +9,7 @@
 //! holds. Nothing in Forge blocks on this canister. This crate depends on ZERO
 //! Anda code, deliberately.
 
-use candid::{CandidType, Decode, Encode};
+use candid::{CandidType, Decode, Encode, Principal};
 use ic_stable_structures::memory_manager::{MemoryId, MemoryManager, VirtualMemory};
 use ic_stable_structures::storable::Bound;
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, StableCell};
@@ -104,7 +104,15 @@ impl ic_stable_structures::Storable for Attestation {
 /// caller must be the reviewer itself. Canister controllers may additionally
 /// attest on a reviewer's behalf (checked separately in `attest`).
 pub fn is_authorized_caller(caller: &str, reviewer_principal: &str) -> bool {
-    !caller.is_empty() && caller == reviewer_principal
+    let (Ok(caller), Ok(reviewer)) = (
+        Principal::from_text(caller),
+        Principal::from_text(reviewer_principal),
+    ) else {
+        return false;
+    };
+    caller != Principal::anonymous()
+        && reviewer != Principal::anonymous()
+        && caller == reviewer
 }
 
 fn check_field(name: &str, value: &str, max: usize) -> Result<(), String> {
@@ -124,6 +132,14 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    match Principal::from_text(&input.reviewer_principal) {
+        Ok(p) if p != Principal::anonymous() => {}
+        _ => {
+            return Err(
+                "reviewer_principal must be a valid non-anonymous principal".to_string(),
+            )
+        }
+    }
     check_field("score", &input.score, 16)?;
     check_field("verdict", &input.verdict, 32)?;
     check_field("ci_run_id", &input.ci_run_id, 128)?;
@@ -240,6 +256,18 @@ fn current_root() -> [u8; 32] {
     })
 }
 
+/// Publish the persisted chain root as certified data. Called on every
+/// write, on dedup hits, and from `post_upgrade` (upgrades clear certified
+/// data, so it must be restored from `ROOT` or certified reads stay stale).
+fn publish_root() {
+    ic_cdk::api::certified_data_set(current_root().to_vec());
+}
+
+#[ic_cdk::post_upgrade]
+fn post_upgrade() {
+    publish_root();
+}
+
 /// Append one attestation. Returns the log index assigned.
 /// Authorization: the transport caller must be `reviewer_principal` itself
 /// (or a canister controller attesting on its behalf); anything else traps,
@@ -259,6 +287,7 @@ pub fn attest(input: AttestationInput) -> u64 {
     }
     let key = dedup_key(&input);
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
+        publish_root();
         return existing;
     }
     let timestamp = ic_cdk::api::time();
@@ -299,7 +328,7 @@ pub fn attest(input: AttestationInput) -> u64 {
     });
     // Publish the chain root as certified data so certified reads can verify
     // the log's tip without trusting a single replica.
-    ic_cdk::api::certified_data_set(entry_hash.to_vec());
+    publish_root();
     log_index
 }
 
@@ -412,7 +441,8 @@ mod tests {
             repo: "swcstudiospace/Cosmo".to_string(),
             pr: 246,
             commit_sha: "ba29f223ba29f223ba29f223ba29f223ba29f223".to_string(),
-            reviewer_principal: "forge-test-principal".to_string(),
+            reviewer_principal: "7nnh4-i2ofs-jmnjh-mutdi-ualnq-ig6ki-7h7w3-cpnt7-dweze-ubzph-7q"
+                .to_string(),
             score: "2/5".to_string(),
             verdict: "changes-requested".to_string(),
             findings_hash: "a".repeat(64),
@@ -457,8 +487,14 @@ mod tests {
 
     #[test]
     fn only_the_reviewer_principal_is_authorized() {
-        assert!(is_authorized_caller("forge-p", "forge-p"));
-        assert!(!is_authorized_caller("attacker", "forge-p"));
+        let reviewer = "7nnh4-i2ofs-jmnjh-mutdi-ualnq-ig6ki-7h7w3-cpnt7-dweze-ubzph-7q";
+        assert!(is_authorized_caller(reviewer, reviewer));
+        assert!(!is_authorized_caller(
+            "aaaaa-aa",
+            reviewer
+        ));
+        assert!(!is_authorized_caller("2vxsx-fae", "2vxsx-fae"));
+        assert!(!is_authorized_caller("forge-p", "forge-p"));
         assert!(!is_authorized_caller("", ""));
     }
 
