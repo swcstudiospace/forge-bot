@@ -129,6 +129,40 @@ pub struct Attestation {
     pub entry_hash: String,
 }
 
+/// F-45: mirrors the canister's structured `attest` rejection type.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub enum AttestError {
+    CallerMismatch,
+    InvalidInput(String),
+    NotAllowlisted,
+    QuotaExceeded,
+    GlobalCapExceeded,
+    Transient(String),
+}
+
+/// F-45/F-68: map a structured canister rejection to a delivery outcome.
+/// Transient canister states (delisted, inconclusive reconcile) leave
+/// the entry pending — they may clear without any local change, so they
+/// must never burn attempts toward quarantine. Quota/global-cap
+/// rejections never clear on their own (reviewer counts and the global
+/// total are monotonic, with no decrement path), so they are `Counted`
+/// like delivery errors: each burns one attempt and quarantines at the
+/// cap, recoverable via `reset`, instead of wedging the queue head at
+/// attempts=0 forever. Only submission-intrinsic rejections are Permanent.
+fn classify_attest_error(e: &AttestError) -> FailureKind {
+    match e {
+        // F-81: NotAllowlisted (delisted reviewer) is operator-intentional
+        // and monotonic until relist — Transient wedged the flush head
+        // forever (never quarantines, later verdicts starve). Counted
+        // burns attempts and quarantines at cap (reset recovers after
+        // relist), like quota. Transient (inconclusive reconcile) stays.
+        AttestError::NotAllowlisted => FailureKind::Counted,
+        AttestError::Transient(_) => FailureKind::Transient,
+        AttestError::QuotaExceeded | AttestError::GlobalCapExceeded => FailureKind::Counted,
+        AttestError::InvalidInput(_) | AttestError::CallerMismatch => FailureKind::Permanent,
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct OutboxEntry {
     seq: u64,
@@ -281,7 +315,7 @@ fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) -> Result<()> {
 fn lossy_lines(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|b| *b == b'\n')
-        .map(|l| String::from_utf8_lossy(l).trim_end_matches('\r').into_owned())
+        .map(|l| String::from_utf8_lossy(l).trim_end_matches('\r').to_owned())
         .collect()
 }
 
@@ -362,6 +396,10 @@ impl OutboxLock {
     /// inode) carrying our token. Fails if the lease was reclaimed while
     /// this holder was suspended, so a stale holder never writes entries.
     fn assert_held(&self) -> Result<()> {
+        // F-84: heartbeat-loss signal (stop set by heartbeat on lease loss).
+        if self.stop.load(Ordering::SeqCst) {
+            anyhow::bail!("outbox lock {} lost (heartbeat lease loss)", self.path.display());
+        }
         use std::os::unix::fs::MetadataExt;
         // F-22: pin the path's dev/ino before reading its content and
         // re-check after, so a successor's rename+hardlink swap landing
@@ -372,8 +410,26 @@ impl OutboxLock {
         // entry is safely redelivered via canister dedup.
         let before = std::fs::metadata(&self.path)
             .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
-        let content = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+        // F-49: read the token through an O_NOFOLLOW fd and pin its
+        // inode, instead of a pathname read that can pair a successor's
+        // content with a stale inode view.
+        let content = {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)
+                .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+            let fm = f.metadata()?;
+            if (before.dev(), before.ino()) != (fm.dev(), fm.ino()) {
+                anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
+            }
+            let mut s = String::new();
+            f.read_to_string(&mut s)
+                .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+            s
+        };
         let path_meta = std::fs::metadata(&self.path)?;
         if (before.dev(), before.ino()) != (path_meta.dev(), path_meta.ino()) {
             anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
@@ -396,18 +452,14 @@ impl Drop for OutboxLock {
         if let Some(h) = self.heartbeat.take() {
             let _ = h.join();
         }
-        // F-17: if the path no longer names our inode/token, it belongs
-        // to a successor — never rename it away or strand it in trash.
-        let ours_now = std::fs::read_to_string(&self.path)
-            .map(|c| c.trim() == self.token)
-            .unwrap_or(false)
-            && std::fs::metadata(&self.path)
-                .map(|m| {
-                    let own = self.file.lock().unwrap().metadata();
-                    own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
+        // F-17/F-49: if the path no longer names our inode/token (via
+        // inode-pinned O_NOFOLLOW fd read), it belongs to a successor —
+        // never rename it away or strand it in trash.
+        let ours_now = {
+            let own = self.file.lock().unwrap().metadata();
+            own.map(|o| lock_path_carries(&self.path, &self.token, o.dev(), o.ino()))
+                .unwrap_or(false)
+        };
         if !ours_now {
             return;
         }
@@ -442,6 +494,34 @@ impl Drop for OutboxLock {
             }
         }
     }
+}
+
+/// F-49: true iff `path`, opened `O_NOFOLLOW` and read through that fd,
+/// still names inode `(dev, ino)` carrying `token`. Pins content and
+/// inode to one open file description instead of pairing a pathname
+/// content read with a separate pathname metadata read.
+fn lock_path_carries(path: &Path, token: &str, dev: u64, ino: u64) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let m = match f.metadata() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if (m.dev(), m.ino()) != (dev, ino) {
+        return false;
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)
+        .map(|_| s.trim() == token)
+        .unwrap_or(false)
 }
 
 fn lock_token() -> String {
@@ -486,14 +566,22 @@ fn make_private(f: &std::fs::File) {
     let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
 }
 
-/// F-21: create-new private write (0600) for quarantine copies.
-fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+/// F-60: create a new private file O_EXCL|O_NOFOLLOW, so a pre-planted
+/// symlink/file at a predictable tmp path fails closed instead of being
+/// followed/truncated/chmodded through `make_private`.
+fn create_private_new_nofollow(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    Ok(std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?)
+}
+
+/// F-21: create-new private write (0600) for quarantine copies.
+fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = create_private_new_nofollow(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -524,11 +612,31 @@ fn spawn_heartbeat(
             // lease cannot be reclaimed between check and write.
             let ours = {
                 let mut f = file.lock().unwrap();
-                let checked = match (f.metadata(), std::fs::metadata(&path), std::fs::read_to_string(&path)) {
-                    (Ok(own), Ok(pm), Ok(c)) => {
-                        c.trim() == token && (pm.dev(), pm.ino()) == (own.dev(), own.ino())
+                // F-49: verify via an inode-pinned O_NOFOLLOW fd read
+                // (as in assert_held), never pathname read+metadata.
+                let checked = match f.metadata() {
+                    Ok(own) => {
+                        use std::io::Read as _;
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        let opened = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&path)
+                            .and_then(|mut pf| {
+                                let pm = pf.metadata()?;
+                                let mut c = String::new();
+                                pf.read_to_string(&mut c)?;
+                                Ok((pm, c))
+                            });
+                        match opened {
+                            Ok((pm, c)) => {
+                                c.trim() == token
+                                    && (pm.dev(), pm.ino()) == (own.dev(), own.ino())
+                            }
+                            Err(_) => false,
+                        }
                     }
-                    _ => false,
+                    Err(_) => false,
                 };
                 if checked {
                     let _ = f.seek(std::io::SeekFrom::Start(0));
@@ -538,6 +646,10 @@ fn spawn_heartbeat(
                 checked
             };
             if !ours {
+                // F-84: signal lease loss to the main thread (stop flag)
+                // instead of exiting silently — flush must not keep
+                // delivering for 120s/entry believing it holds the lock.
+                stop.store(true, Ordering::SeqCst);
                 return;
             }
         }
@@ -629,7 +741,8 @@ fn acquire_lock_deadline(
                                     .map(|m| {
                                         (m.dev(), m.ino()) == (meta.dev(), meta.ino())
                                             && m.modified()
-                                                .and_then(|t| t.elapsed())
+                                                .ok()
+                                                .and_then(|t| t.elapsed().ok())
                                                 .map(|d| d.as_secs() > 60)
                                                 .unwrap_or(false)
                                     })
@@ -718,12 +831,10 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) ->
             text.push('\n');
         }
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            // F-60: O_EXCL|O_NOFOLLOW via helper — even if the
+            // lock_token fallback made `tmp` predictable, a planted
+            // symlink now errors instead of being followed.
+            let mut f = create_private_new_nofollow(&tmp)?;
             make_private(&f);
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
@@ -782,9 +893,24 @@ struct SpillLock {
 impl SpillLock {
     /// F-80 fencing: path must still name our inode carrying our token.
     fn assert_held(&self) -> Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            anyhow::bail!("spill lock {} lost (heartbeat lease loss)", self.path.display());
+        }
         use std::os::unix::fs::MetadataExt;
-        let content = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("spill lock {} lost", self.path.display()))?;
+        // F-49: token read through an O_NOFOLLOW fd pinned by inode.
+        let content = {
+            use std::io::Read as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)
+                .with_context(|| format!("spill lock {} lost", self.path.display()))?;
+            let mut s = String::new();
+            f.read_to_string(&mut s)
+                .with_context(|| format!("spill lock {} lost", self.path.display()))?;
+            s
+        };
         if content.trim() != self.token {
             anyhow::bail!("spill lock {} lost to another holder", self.path.display());
         }
@@ -804,17 +930,13 @@ impl Drop for SpillLock {
         if let Some(h) = self.heartbeat.take() {
             let _ = h.join();
         }
-        // F-17: successor's lock at the path is never renamed away.
-        let ours_now = std::fs::read_to_string(&self.path)
-            .map(|c| c.trim() == self.token)
-            .unwrap_or(false)
-            && std::fs::metadata(&self.path)
-                .map(|m| {
-                    let own = self.file.lock().unwrap().metadata();
-                    own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false);
+        // F-17/F-49: successor's lock at the path (checked via
+        // inode-pinned O_NOFOLLOW fd read) is never renamed away.
+        let ours_now = {
+            let own = self.file.lock().unwrap().metadata();
+            own.map(|o| lock_path_carries(&self.path, &self.token, o.dev(), o.ino()))
+                .unwrap_or(false)
+        };
         if !ours_now {
             return;
         }
@@ -894,7 +1016,8 @@ fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
                                     .map(|m| {
                                         (m.dev(), m.ino()) == (meta.dev(), meta.ino())
                                             && m.modified()
-                                                .and_then(|t| t.elapsed())
+                                                .ok()
+                                                .and_then(|t| t.elapsed().ok())
                                                 .map(|d| d.as_secs() > 60)
                                                 .unwrap_or(false)
                                     })
@@ -1502,7 +1625,10 @@ fn is_local_url(url: &str) -> bool {
     match url_host(url) {
         Some(h) => {
             h == "localhost"
-                || h.parse::<std::net::IpAddr>()
+                // `host_str` keeps the brackets around an IPv6 literal.
+                || h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
                     .map(|ip| ip.is_loopback())
                     .unwrap_or(false)
         }
@@ -1535,8 +1661,9 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// make the snapshot (and the post-failure "still current" comparison in
 /// `verify_chain`) certify against a pair that never coexisted.
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
+    // The canister's `(u64, String)` return is two candid values, not one record.
     let bytes = agent.query(canister, "chain_snapshot").call().await?;
-    let snap: (u64, String) = Decode!(bytes.as_slice(), (u64, String))?;
+    let snap = decode_chain_snapshot(&bytes)?;
     // F-3/F-8: do not bail Err on a corrupt tip — the canister snapshot
     // now reports the clean tip, and when the count still includes a
     // corrupt tip the windows below fail closed as Ok(false) (matching
@@ -1554,13 +1681,29 @@ async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u6
 // intermediate windows failed forever when the checkpoint anchor
 // lagged beyond one bounded walk and no write was advancing it —
 // verify is read-only, so a quiescent long log was unverifiable.
+fn decode_chain_snapshot(reply: &[u8]) -> Result<(u64, String)> {
+    Ok(Decode!(reply, u64, String)?)
+}
+
+/// F-48: an intermediate window end root must come from a present,
+/// well-indexed record. Missing/corrupt (the canister hides corrupt
+/// records as `None`) fails closed as Err (inconclusive verify) —
+/// never as an empty root, which the caller cannot distinguish from
+/// a valid untied window.
+fn end_root_or_bail(rec: Option<Attestation>, end: u64) -> Result<String> {
+    let idx = end.checked_sub(1).context("fetch_end_root: end=0")?;
+    let r = rec.with_context(|| format!("fetch_end_root: no attestation at index {idx} (missing/corrupt); cannot pin intermediate window end {end}"))?;
+    anyhow::ensure!(r.log_index == idx && !r.entry_hash.is_empty(), "fetch_end_root: record at {idx} has wrong index/empty hash; cannot pin intermediate window end {end}");
+    Ok(r.entry_hash)
+}
+
 async fn fetch_end_root(agent: &Agent, canister: &Principal, end: u64, cnt: u64, root: &str) -> Result<String> {
     if end >= cnt {
         return Ok(root.to_string());
     }
     let bytes = agent.query(canister, "get_attestation").with_arg(Encode!(&(end - 1))?).call().await?;
     let rec = Decode!(bytes.as_slice(), Option<Attestation>)?;
-    Ok(rec.map(|r| r.entry_hash).unwrap_or_default())
+    end_root_or_bail(rec, end)
 }
 
 /// F-36: outcome of one walk against the snapshot it started from.
@@ -1610,7 +1753,9 @@ async fn verify_first_window<F>(
 where
     F: Fn(u64, String) -> Result<Vec<u8>>,
 {
+    let mut last_stable_failure = false;
     for _attempt in 0..5 {
+        last_stable_failure = false;
         let (cnt, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= cnt {
             if fetch_chain_snapshot(agent, canister).await? == (cnt, root) {
@@ -1619,17 +1764,32 @@ where
             continue;
         }
         let end = window_end(index, cnt);
-        // F-33: explicit end root (tip: snapshot root; else fetched hash).
         let end_root = fetch_end_root(agent, canister, end, cnt, &root).await?;
+        // F-78: re-read snapshot immediately before the call; classify
+        // is_tip_window against THIS snapshot, not the stale one the
+        // end was computed from (log may have grown during end-root fetch).
+        let (cnt_now, root_now) = fetch_chain_snapshot(agent, canister).await?;
+        if (cnt_now, root_now.clone()) != (cnt, root.clone()) {
+            continue;
+        }
         let arg = make_arg(end, end_root)?;
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
         let ok = Decode!(b.as_slice(), bool)?;
         let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
-        match window_outcome(ok, end == cnt, stable) {
+        if stable && !ok {
+            last_stable_failure = true;
+        }
+        match window_outcome(ok, end == cnt_now, stable) {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
         }
+    }
+    // F-78: exhausted retries under a stable snapshot with a failing
+    // window are a genuine rejection (Ok(false)), not masked Err;
+    // only a snapshot that kept changing stays inconclusive (Err).
+    if last_stable_failure {
+        return Ok(false);
     }
     anyhow::bail!(
         "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
@@ -1645,6 +1805,7 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
     // (stable required for both pass and fail) keeps a stale pairing
     // from certifying. Exhausted retries are inconclusive (Err,
     // retry verify), never a false rejection.
+    let mut last_stable_failure = false;
     for _attempt in 0..5 {
         let (count, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= count {
@@ -1688,19 +1849,31 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
             start = end;
         }
         let stable = fetch_chain_snapshot(agent, canister).await? == (count, root);
-        let outcome = if inconclusive {
+        // F-78: a tip-window failure under a stable snapshot rejects
+        // even when an earlier intermediate window also failed;
+        // inconclusive only when tip passed (or snapshot unstable).
+        let outcome = if inconclusive && ok {
             ChainWalkOutcome::Retry
         } else {
             chain_walk_outcome(ok, stable)
         };
+        if stable && !ok {
+            last_stable_failure = true;
+        } else {
+            last_stable_failure = false;
+        }
         match outcome {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
         }
     }
+    // F-78: stable-snapshot failures exhausted = rejection, not Err mask.
+    if last_stable_failure {
+        return Ok(false);
+    }
     anyhow::bail!(
-        "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
+        "verify: inconclusive after 5 attempts (snapshot kept changing); NOT verified — treat as failed/alert and retry verify"
     )
 }
 
@@ -1833,7 +2006,7 @@ async fn main() -> Result<()> {
             };
             // F-76/F-89: delivery identity for the reviewer pre-check.
             // A fetch failure is transient: bail without burning attempts.
-            let identity_principal = match agent.get_principal().await {
+            let identity_principal = match agent.get_principal() {
                 Ok(p) => p.to_text(),
                 Err(e) => {
                     eprintln!("flush: delivery identity unavailable ({e:#}); entries stay pending (no attempt burned)");
@@ -1909,14 +2082,25 @@ async fn main() -> Result<()> {
                 // it a wedged-but-heartbeating flush holds the outbox lock
                 // forever (heartbeat refreshes mtime while the main thread
                 // is stuck in call_and_wait), starving every later flush.
+                // F-49: re-fence immediately before the network side
+                // effect, not only at loop top: a lease reclaimed while
+                // this holder encoded the entry must not deliver. (A
+                // call already in flight when the lease is reclaimed
+                // may still land; canister dedup makes that safe, and
+                // the per-ack persist fence stops any further delivery.)
+                if let Err(e) = _lock.assert_held() {
+                    eprintln!("flush: lock lost before delivery ({e:#}); aborting, entries stay pending");
+                    lock_lost = true;
+                    break;
+                }
                 let delivery = tokio::time::timeout(
                     std::time::Duration::from_secs(120),
                     agent.update(&canister, "attest").with_arg(encoded).call_and_wait(),
                 )
                 .await;
                 match delivery {
-                    Ok(Ok(bytes)) => match Decode!(bytes.as_slice(), u64) {
-                        Ok(log_index) => {
+                    Ok(Ok(bytes)) => match Decode!(bytes.as_slice(), Result<u64, AttestError>) {
+                        Ok(Ok(log_index)) => {
                             entries[idx].status = "acked".to_string();
                             entries[idx].log_index = Some(log_index);
                             delivered += 1;
@@ -1926,6 +2110,25 @@ async fn main() -> Result<()> {
                                 lock_lost = true;
                                 break;
                             }
+                        }
+                        Ok(Err(ae)) => {
+                            // F-45: structured canister rejection. Transient
+                            // kinds (delisted/quota/cap/inconclusive) stay
+                            // pending WITHOUT burning an attempt; permanent
+                            // kinds quarantine immediately. Persist + stop
+                            // to preserve seq order unless quarantined.
+                            failed += 1;
+                            let quarantined = record_delivery_failure(&mut entries[idx], classify_attest_error(&ae));
+                            eprintln!("flush: seq={seq} attest rejected {ae:?}; attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined", entries[idx].attempts);
+                            if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
+                                eprintln!("flush: seq={seq} rejection persist failed ({e:#}); aborting (lock lost)");
+                                lock_lost = true;
+                                break;
+                            }
+                            if flush_should_stop(quarantined) {
+                                break;
+                            }
+                            continue;
                         }
                         Err(e) => {
                             // F-19: decode failure may be a transient
@@ -2344,6 +2547,17 @@ mod tests {
         ] {
             assert_eq!(classify_delivery_error(msg), FailureKind::Counted, "{msg}");
         }
+        // F-45/F-68: structured canister rejections — transient states
+        // (delisted, inconclusive reconcile) never burn attempts;
+        // quota/global-cap are terminal/monotonic, so Counted (burn
+        // attempts, quarantine at cap, resettable); only
+        // submission-intrinsic ones are Permanent.
+        assert_eq!(classify_attest_error(&AttestError::NotAllowlisted), FailureKind::Counted, "F-81: delisted burns/quarantines via reset, never wedges head forever");
+        assert_eq!(classify_attest_error(&AttestError::QuotaExceeded), FailureKind::Counted);
+        assert_eq!(classify_attest_error(&AttestError::GlobalCapExceeded), FailureKind::Counted);
+        assert_eq!(classify_attest_error(&AttestError::Transient("x".into())), FailureKind::Transient);
+        assert_eq!(classify_attest_error(&AttestError::InvalidInput("x".into())), FailureKind::Permanent);
+        assert_eq!(classify_attest_error(&AttestError::CallerMismatch), FailureKind::Permanent);
         let mut blocked = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
         let kind = classify_delivery_error("attest: reviewer is not on the allowlist");
         assert!(!record_delivery_failure(&mut blocked, kind));
@@ -2459,6 +2673,37 @@ mod tests {
     }
 
     #[test]
+    fn chain_snapshot_decodes_the_two_value_reply() {
+        // `chain_snapshot : () -> (nat64, text)` in forge-attestation.did.
+        let reply = Encode!(&3u64, &"ab").unwrap();
+        assert_eq!(decode_chain_snapshot(&reply).unwrap(), (3, "ab".to_string()));
+    }
+
+    #[test]
+    fn fetch_end_root_missing_record_fails_closed() {
+        // F-48: missing/corrupt intermediate tip entry is Err, never Ok("").
+        assert!(end_root_or_bail(None, 5).is_err());
+        let mut rec = Attestation {
+            log_index: 4,
+            repo: "r".into(),
+            pr: 1,
+            commit_sha: "a".repeat(40),
+            reviewer_principal: sample().reviewer_principal,
+            score: "2/5".into(),
+            verdict: "pass".into(),
+            findings_hash: "a".repeat(64),
+            ci_run_id: "1".into(),
+            timestamp: 0,
+            attested_by: sample().reviewer_principal,
+            prev_hash: "0".repeat(64),
+            entry_hash: "f".repeat(64),
+        };
+        assert_eq!(end_root_or_bail(Some(rec.clone()), 5).unwrap(), "f".repeat(64));
+        rec.log_index = 9;
+        assert!(end_root_or_bail(Some(rec), 5).is_err(), "wrong index must fail closed");
+    }
+
+    #[test]
     fn chain_walk_outcome_requires_stable_snapshot() {
         // F-36: only a stable snapshot yields a verdict; a pass or fail
         // against a snapshot that kept changing is inconclusive (retry),
@@ -2529,6 +2774,26 @@ mod tests {
         assert!(append_spill_entry(&dir, &entry).is_err(), "symlinked spill must be refused");
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me", "target must not be appended to");
         assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644, "target must not be chmodded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_create_new_nofollow_refuses_symlink() {
+        // F-60: pre-planted symlink at the tmp path must fail closed;
+        // its target is neither written nor chmodded.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("tmplink");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp = dir.join("outbox.jsonl.tmp.planted");
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+        assert!(create_private_new_nofollow(&tmp).is_err(), "F-60: symlinked tmp must be refused (O_EXCL|O_NOFOLLOW)");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644);
+        // Existing regular file is likewise refused; fresh path is 0600-capable.
+        assert!(create_private_new_nofollow(&outside).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -14,10 +14,10 @@ concurrency:
 
 jobs:
   plan:
-    # Branch protection requires this check by name, so it also fails when the Bazel job did not
-    # succeed. `always()`, because a skipped required check counts as passed.
+    # Branch protection requires this check by name, so it also fails when the Bazel, host or attestation
+    # job did not succeed. `always()`, because a skipped required check counts as passed.
     name: Plan check
-    needs: [bazel, nexus-host]
+    needs: [bazel, nexus-host, attestation]
     if: always()
     # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
@@ -27,7 +27,8 @@ jobs:
         env:
           BAZEL_RESULT: ${{ needs.bazel.result }}
           HOST_RESULT: ${{ needs.nexus-host.result }}
-        run: test "$BAZEL_RESULT" = success && test "$HOST_RESULT" = success
+          ATTESTATION_RESULT: ${{ needs.attestation.result }}
+        run: test "$BAZEL_RESULT" = success && test "$HOST_RESULT" = success && test "$ATTESTATION_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -61,6 +62,27 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --manifest-path nexus-host/Cargo.toml
+
+  attestation:
+    # The attestation crates are Cargo projects outside the Bazel build.
+    name: Attestation test
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+      - run: cargo test --locked -p forge-attestation-canister -p forge-attestation-outbox
+      - run: cargo check --locked --target wasm32-unknown-unknown -p forge-attestation-canister
 
   bazel:
     name: Bazel test

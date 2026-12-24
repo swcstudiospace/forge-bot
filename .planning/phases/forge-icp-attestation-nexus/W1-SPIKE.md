@@ -25,6 +25,18 @@ merge as Phase-0/W1 proof until that re-drill is executed and receipted.
 Round-10 (F-42): still not executed or receipted at reviewed HEAD
 `684c0b0bfcfe28c896653c67acd09be223778fe8` (no replica run in that
 session); W1 exit is not claimed by this spike.
+Round-13 (F-64): still not executed or receipted at reviewed HEAD
+`a6161ad975340f5aa52d849f6dc4278c2e655b9e`; W1 exit is not claimed by
+this spike and merge as Phase-0/W1 proof remains blocked until the
+fresh-install re-drill is executed and receipted.
+F-72: still not executed or receipted at reviewed HEAD
+`beaf7fe776c27aaa10664356990c86440cbdfeea` (no replica run in this
+review-fix session; shell execution disabled). The only drill in
+`W1-RECEIPT.md` remains the historical pre-fix transcript, predating
+the explicit `(vec principal)` init and fail-closed allowlist; do not
+merge as Phase-0/W1 proof until the fresh-install re-drill (install ->
+`set_reviewer_allowed` -> submit -> flush -> verify on a fresh
+replica) is run and receipted there.
 
 Components live under `attestation/` in this repo (branch
 `feat/forge-icp-attestation-spike`): canister crate, outbox client, candid
