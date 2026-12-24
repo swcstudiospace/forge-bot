@@ -57,8 +57,12 @@ impl Session {
         Session { seq: 0, machine: Machine::new(), run: None }
     }
 
-    /// Answers one frame's payload, which the caller has held to `MAX_FRAME`.
+    /// Answers one frame's payload. A payload over `MAX_FRAME` is refused as too large here as
+    /// well as by the reader in `main`, so a direct caller cannot bypass the limit.
     pub fn handle(&mut self, payload: &[u8]) -> Answer {
+        if payload.len() > MAX_FRAME {
+            return Answer::TooLarge(self.error(b"", Reason::FrameTooLarge));
+        }
         let nodes = match json::parse(payload) {
             Ok(nodes) => nodes,
             Err(_) => return one(self.error(b"", Reason::InvalidJson)),

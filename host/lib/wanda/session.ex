@@ -38,6 +38,7 @@ defmodule Wanda.Session do
     :core,
     :reply,
     working: false,
+    pending_hook: nil,
     tasks: %{},
     sent: MapSet.new()
   ]
@@ -271,6 +272,13 @@ defmodule Wanda.Session do
              reason in ["invalid_event", "invalid_json"] ->
         refused(%{state | core: core}, type, body, reason, events)
 
+      # A stray or late hook answer names no call the core is waiting for. The core changed
+      # nothing, so it is dropped rather than answered.
+      {:ok, [%{type: "error", body: %{"reason" => "unknown_call"}}], core}
+      when type == "hook.result" ->
+        Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
+        drive(%{state | core: core}, events)
+
       {:ok, effects, core} ->
         {state, more} =
           Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
@@ -293,9 +301,31 @@ defmodule Wanda.Session do
   end
 
   defp refused(state, "hook.result", body, _reason, events) do
-    stop = body |> Map.take(["id"]) |> Map.put("stop", true)
+    # The id is taken from the hook that is pending, never copied blindly from the refused
+    # body: a malformed id copied verbatim would be refused again and again. An id that no
+    # pending call claims, or that the core could not read as a name, is not sent.
+    pending =
+      case state.pending_hook do
+        {:before_tool, id} -> id
+        _other -> nil
+      end
+
+    id =
+      cond do
+        valid_id?(pending) -> pending
+        state.pending_hook == nil and valid_id?(body["id"]) -> body["id"]
+        true -> nil
+      end
+
+    stop = %{"stop" => true}
+    stop = if id, do: Map.put(stop, "id", id), else: stop
     drive(state, [{"hook.result", stop} | events])
   end
+
+  defp valid_id?(id),
+    do:
+      is_binary(id) and String.valid?(id) and byte_size(id) in 1..@max_name and
+        not String.match?(id, ~r/["\\\x00-\x1F]/)
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))
@@ -514,8 +544,19 @@ defmodule Wanda.Session do
 
     # The core takes an answer about a call only under that call's id.
     body = if id, do: Map.put(body, "id", id), else: body
-    drive(state, [{"hook.result", body}])
+    drive(%{state | pending_hook: {point, id}}, [{"hook.result", body}])
   end
+
+  # A hook task started by any other shape of meta answers as the point it names, with no
+  # call id unless the meta is the id itself.
+  defp finished(:hook, id, answer, state) when is_binary(id),
+    do: finished(:hook, {:before_tool, id}, answer, state)
+
+  defp finished(:hook, point, answer, state) when is_atom(point),
+    do: finished(:hook, {point, nil}, answer, state)
+
+  defp finished(:hook, _meta, answer, state),
+    do: finished(:hook, {:before_tool, nil}, answer, state)
 
   # Records what a call came to, and gives the event that tells the core.
   defp answered(state, id, result) do

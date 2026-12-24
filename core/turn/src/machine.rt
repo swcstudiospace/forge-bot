@@ -542,12 +542,23 @@ impl Machine {
         None
     }
 
-    /// Makes one slot for each call, and settles the ones that can never run.
+    /// Makes one slot for each call, and settles the ones that can never run. A second call
+    /// with an id already in the batch can never run either: results name a call by its id
+    /// alone, so the protocol refuses the reply whole and this keeps the same promise for a
+    /// caller that builds the event itself.
     fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for call in calls {
+            let mut repeated = false;
+            for slot in &slots {
+                if slot.call.id == call.id {
+                    repeated = true;
+                }
+            }
             let state = if cut {
                 State::Done(Status::NotExecuted(Why::ReplyCut))
+            } else if repeated {
+                State::Done(Status::NotExecuted(Why::BadArguments))
             } else if self.tool(&call.name).is_none() {
                 State::Done(Status::NotExecuted(Why::UnknownTool))
             } else {

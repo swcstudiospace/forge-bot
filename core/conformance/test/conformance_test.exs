@@ -200,29 +200,43 @@ defmodule Wanda.ConformanceTest do
       Enum.any?(rows(steps), &(&1["status"] == "may_have_had_effects")) and
         Enum.any?(rows(steps), &(&1["status"] == "not_executed"))
 
-  defp shows?(3, steps),
-    do:
-      Enum.any?(events(steps), &(&1["body"]["stop"] == "length" and &1["body"]["calls"] != [])) and
-        effects(steps, "tool.execute") == []
+  defp shows?(3, steps) do
+    at =
+      Enum.find_index(steps, fn {event, _out} ->
+        event["body"]["stop"] == "length" and event["body"]["calls"] != []
+      end)
 
-  defp shows?(4, steps),
-    do:
-      Enum.any?(events(steps), &(&1["body"]["stop"] == "end" and &1["body"]["calls"] != [])) and
-        effects(steps, "tool.execute") != []
+    not is_nil(at) and effects(Enum.drop(steps, at), "tool.execute") == [] and
+      Enum.any?(rows(steps), &(&1["why"] == "reply_cut"))
+  end
 
-  # An acknowledgement that is not the one waited for starts nothing.
-  defp shows?(5, steps),
-    do:
-      Enum.any?(effects(steps, "error"), &(&1["reason"] == "wrong_ack")) and
-        effects(steps, "tool.execute") != []
+  defp shows?(4, steps) do
+    at =
+      Enum.find_index(steps, fn {event, _out} ->
+        event["body"]["stop"] == "end" and event["body"]["calls"] != []
+      end)
 
-  # An input came while a call ran, and was journalled after the result.
+    not is_nil(at) and effects(Enum.drop(steps, at), "tool.execute") != []
+  end
+
+  # An acknowledgement that is not the one waited for starts nothing, and the step it delayed
+  # still runs after it.
+  defp shows?(5, steps) do
+    at = Enum.find_index(steps, fn {_event, out} -> has?(out, "error") and Enum.any?(out, &(&1["body"]["reason"] == "wrong_ack")) end)
+
+    not is_nil(at) and effects(Enum.drop(steps, at + 1), "tool.execute") != []
+  end
+
+  # An input came while a call ran, and its row was journalled after that call's result row.
   defp shows?(6, steps) do
-    running = Enum.drop_while(steps, fn {_event, out} -> not has?(out, "tool.execute") end)
+    tool_at = Enum.find_index(steps, fn {_event, out} -> has?(out, "tool.execute") end)
+    running = if tool_at, do: Enum.drop(steps, tool_at), else: []
+    journalled = rows(running)
+    result_at = Enum.find_index(journalled, &(&1["row"] == "result"))
+    input_row_at = Enum.find_index(journalled, &(&1["row"] == "input"))
 
-    Enum.any?(events(running), &(&1["type"] == "input")) and
-      match?([%{"row" => "result"} | _], rows(running)) and
-      Enum.any?(rows(running), &(&1["row"] == "input"))
+    not is_nil(tool_at) and Enum.any?(events(running), &(&1["type"] == "input")) and
+      not is_nil(result_at) and not is_nil(input_row_at) and input_row_at > result_at
   end
 
   defp shows?(7, steps), do: Enum.any?(rows(steps), &(&1["row"] == "note"))
@@ -257,9 +271,13 @@ defmodule Wanda.ConformanceTest do
   defp paired?([%{"row" => "assistant", "calls" => calls} | rest]) do
     {results, rest} = Enum.split(rest, length(calls))
 
-    Enum.map(results, &{&1["row"], &1["id"]}) == Enum.map(calls, &{"result", &1["id"]}) and
+    Enum.map(results, &{Map.get(&1, "row"), Map.get(&1, "id")}) ==
+      Enum.map(calls, &{"result", Map.get(&1, "id")}) and
       paired?(rest)
   end
+
+  # An assistant row with no calls list is not a row to skip: it breaks the pairing.
+  defp paired?([%{"row" => "assistant"} | _rest]), do: false
 
   defp paired?([_row | rest]), do: paired?(rest)
   defp paired?([]), do: true
@@ -320,20 +338,23 @@ defmodule Wanda.ConformanceTest do
     CorePort.close(port)
   end
 
-  test "an edit check names a limit, and takes runs that touch as shown" do
+  test "an edit check past its limits does not fit, and one run must hold a part" do
     port = start()
     edits = for line <- 0..256, do: [line, line + 1]
     over = %{"lines" => 300, "shown" => [[0, 300]], "edits" => edits}
     touching = %{"lines" => 9, "shown" => [[0, 3], [3, 6]], "edits" => [[1, 5]]}
 
-    assert [%{type: "edit.refused", body: refusal}] = last_answer(port, [{"edit.check", over}])
+    assert [%{type: "error", body: %{"reason" => "invalid_event"}}] =
+             last_answer(port, [{"edit.check", over}])
 
-    assert refusal == %{"reason" => "too_many", "edit" => 0, "line" => 0}
-
-    assert [%{type: "edit.accepted"}] =
+    # The host sends runs joined; two runs that touch were not joined, so the part that needs
+    # both is refused at the first line past the run that held its start.
+    assert [%{type: "edit.refused", body: refusal}] =
              port
              |> answers(%{"type" => "edit.check", "body" => touching}, 1)
              |> Enum.map(&decode!/1)
+
+    assert refusal == %{"reason" => "unseen_lines", "edit" => 0, "line" => 3}
 
     CorePort.close(port)
   end

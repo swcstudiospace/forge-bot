@@ -1,7 +1,7 @@
 // Origin: wanda
 
 use crate::json;
-use crate::session::{Answer, Session};
+use crate::session::{Answer, MAX_FRAME, Session};
 
 fn accepts(input: &[u8]) -> bool {
     json::parse(input).is_ok()
