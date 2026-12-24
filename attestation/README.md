@@ -21,7 +21,10 @@ bounded (<=100-entry) windows for long logs (F-33/F-51). Score is `0/5`..`5/5`
 and verdict is `pass`/`changes-requested` only (F-37). Loopback root-key
 fetch requires `--allow-local-replica` (F-40); flush stops at the first
 failure to preserve seq order (F-41); corrupt outbox lines are quarantined
-to `*.corrupt.*`, never bricking the queue (F-46).
+to `*.corrupt.*`, never bricking the queue (F-46). After a trap between
+the LOG insert and the COUNT write (F-45), an orphan tip remains visible
+via `get_attestation`/`find_by_pr*` but is not certified-verifiable
+until the next `attest`/`post_upgrade` reconciles COUNT/ROOT.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on

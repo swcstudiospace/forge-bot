@@ -162,10 +162,14 @@ fn classify_delivery_error(msg: &str) -> FailureKind {
     // F-11: "caller is not the reviewer" is a transient identity
     // mismatch (wrong/rotated delivery identity), fixable by retrying
     // with the right identity — never permanent/quarantining.
-    if m.contains("quota exceeded")
+    if m.contains("quota")
         || m.contains("global attestation cap")
+        || m.contains("global cap")
+        || m.contains("cap reached")
         || m.contains("invalid input")
+        || m.contains("invalid reviewer")
         || m.contains("encoded record exceeds")
+        || m.contains("record exceeds")
     {
         FailureKind::Permanent
     } else {
@@ -890,7 +894,13 @@ fn orphan_claim_entries(
     // entry absorbs at most one claim copy, so legitimate duplicate
     // submissions of an identical verdict are not dropped.
     fn key_of(e: &OutboxEntry) -> String {
-        serde_json::to_string(&e.verdict).unwrap_or_default()
+        // F-35: normalize spelling variants (hex case, principal form)
+        // so older/manual claim entries dedup against merged entries.
+        let mut v = e.verdict.clone();
+        v.commit_sha.make_ascii_lowercase();
+        v.findings_hash.make_ascii_lowercase();
+        v.reviewer_principal = canonical_principal(&v.reviewer_principal);
+        serde_json::to_string(&v).unwrap_or_default()
     }
     let mut known: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in entries {
@@ -909,6 +919,15 @@ fn orphan_claim_entries(
     Ok(out)
 }
 
+/// F-34: entries recovered from spill/claim files are always pending on
+/// creation; force that state so an acked/quarantined copy restored
+/// verbatim after a crash is redelivered (canister dedup), never stranded.
+fn force_pending(e: &mut OutboxEntry) {
+    e.status = "pending".to_string();
+    e.log_index = None;
+    e.attempts = 0;
+}
+
 /// F-87 startup sweep: fold orphan claims into `entries`, persist under
 /// the fenced write, then unlink the claims. On persist error the
 /// claims stay on disk for the next sweep — entries are never lost.
@@ -924,6 +943,7 @@ fn sweep_orphan_claims(
     let mut fresh = orphan_claim_entries(data_dir, entries, true)?;
     if !fresh.is_empty() {
         for e in fresh.iter_mut() {
+            force_pending(e);
             e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
             entries.push(e.clone());
         }
@@ -971,6 +991,7 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
         }
     };
     for mut e in spilled {
+        force_pending(&mut e);
         e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
         entries.push(e);
     }
@@ -1300,7 +1321,12 @@ async fn main() -> Result<()> {
                         Err(e) => {
                             // F-89: transient — no attempt burned, but stop to preserve order.
                             failed += 1;
-                            let quarantined = record_delivery_failure(&mut entries[idx], classify_delivery_error(&e.to_string()));
+                            // F-36: a candid decode error never contains the
+                            // permanent-trap substrings, so string classification
+                            // would leave it transient forever at the queue head.
+                            // A successful attest returning undecodable bytes is
+                            // a protocol mismatch for this entry: quarantine it.
+                            let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Permanent);
                             eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
                             if quarantined {
                                 continue;
@@ -1392,11 +1418,10 @@ async fn main() -> Result<()> {
                             // F-17: "" anchors only at the tip; an
                             // intermediate window needs its explicit end
                             // root (verify_chain then chains to the tip).
-                            let end_root = if end == cnt {
-                                String::new()
-                            } else {
-                                fetch_entry_hash(&agent, &canister, end - 1).await?
-                            };
+                            // F-37: always pass the explicit end root — "" only
+                            // anchors when end==current count, so a concurrent
+                            // append against this stale snapshot would fail.
+                            let end_root = fetch_entry_hash(&agent, &canister, end - 1).await?;
                             let b = agent
                                 .update(&canister, "verify_attestation_full_bounded")
                                 .with_arg(Encode!(&index, &exp, &end, &end_root)?)
@@ -1418,11 +1443,8 @@ async fn main() -> Result<()> {
                             // F-17: "" anchors only at the tip; an
                             // intermediate window needs its explicit end
                             // root (verify_chain then chains to the tip).
-                            let end_root = if end == cnt {
-                                String::new()
-                            } else {
-                                fetch_entry_hash(&agent, &canister, end - 1).await?
-                            };
+                            // F-37: explicit end root (see full_bounded above).
+                            let end_root = fetch_entry_hash(&agent, &canister, end - 1).await?;
                             let b = agent
                                 .update(&canister, "verify_attestation_bounded")
                                 .with_arg(Encode!(&index, &findings_hash, &end, &end_root)?)
@@ -1649,6 +1671,15 @@ mod tests {
         assert_eq!(classify_delivery_error("attest: reviewer is not on the allowlist"), FailureKind::Transient);
         // F-11: identity mismatch is transient/fixable, never quarantining.
         assert_eq!(classify_delivery_error("attest: caller is not the reviewer principal"), FailureKind::Transient);
+        // F-36: wrapped permanent traps still classify permanent.
+        assert_eq!(classify_delivery_error("attest: reviewer quota exceeded (10000 entries)"), FailureKind::Permanent);
+        assert_eq!(classify_delivery_error("attest: global attestation cap reached"), FailureKind::Permanent);
+        // F-34: recovered spill/claim entries are forced pending.
+        let mut recovered = OutboxEntry { seq: 9, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 };
+        force_pending(&mut recovered);
+        assert_eq!(recovered.status, "pending");
+        assert_eq!(recovered.log_index, None);
+        assert_eq!(recovered.attempts, 0);
         let mut e = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
         for _ in 0..5 {
             assert!(!record_delivery_failure(&mut e, FailureKind::Transient));

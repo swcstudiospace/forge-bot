@@ -50,8 +50,18 @@ fn global_cap_exceeded(total: u64) -> bool {
 /// reachable before allowlist population cannot be flooded by
 /// free-to-mint principals up to the global cap. The controller must
 /// list reviewers via `set_reviewer_allowed` before any attestation.
-fn attest_gate_allows(_allowlist_empty: bool, is_listed: bool) -> bool {
-    is_listed
+fn attest_gate_allows(allowlist_empty: bool, is_listed: bool) -> bool {
+    // F-33: enforce fail-closed here, not only in callers — an empty
+    // allowlist admits nobody even if a stale map entry were reported
+    // as listed, so the empty check can never become dead/masked logic.
+    !allowlist_empty && is_listed
+}
+
+/// F-38: orphan adoption heals REVIEWER_COUNTS by incrementing it, so it
+/// must respect the same per-reviewer quota as a fresh append — an
+/// orphan must not push a reviewer already at the cap to MAX+1.
+fn orphan_adoption_allowed(reviewer_count: u64) -> bool {
+    !quota_exceeded(reviewer_count)
 }
 
 /// F-61: a `verify_attestation*` call may walk at most one bounded window
@@ -424,11 +434,10 @@ fn stored_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
     Some(root)
 }
 
-fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
-    // F-9: a matching log_index alone must not adopt a corrupt/forged tip.
-    // Require attested_by == reviewer_principal and a recomputed chain
-    // hash equal to the stored entry_hash; when the predecessor is
-    // stored, also require prev_hash to link to its stored entry_hash.
+/// Self-consistency of one stored entry (F-9): matching index, reviewer
+/// binding, and a recomputed chain hash equal to the stored
+/// `entry_hash`; genesis additionally anchors to the zero root.
+fn stored_entry_self_valid(idx: u64, entry: &Attestation) -> bool {
     if entry.log_index != idx || !binding_ok(entry) {
         return false;
     }
@@ -438,20 +447,49 @@ fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
     if recomputed_entry_root(entry) != Some(stored) {
         return false;
     }
-    if idx == 0 {
-        return entry
+    idx != 0
+        || entry
             .prev_hash
-            .eq_ignore_ascii_case(&hex::encode(genesis_root()));
+            .eq_ignore_ascii_case(&hex::encode(genesis_root()))
+}
+
+/// F-40: validity is recursive — an entry is valid only if every
+/// predecessor back to genesis is itself valid and linked. Checking
+/// only the immediate predecessor would adopt a tip whose earlier
+/// history was forked/corrupt under a self-consistent successor.
+/// `get_prev` fetches the stored predecessor by index (production:
+/// LOG; tests: an in-memory map), so the walk stays host-testable.
+fn chain_valid_to_genesis(
+    idx: u64,
+    entry: &Attestation,
+    mut get_prev: impl FnMut(u64) -> Option<Attestation>,
+) -> bool {
+    if !stored_entry_self_valid(idx, entry) {
+        return false;
     }
-    match LOG.with(|l| l.borrow().get(&(idx - 1))) {
-        Some(prev) => {
-            prev.log_index == idx - 1
-                && prev.entry_hash.eq_ignore_ascii_case(&entry.prev_hash)
+    let mut cur_idx = idx;
+    let mut cur = entry.clone();
+    while cur_idx > 0 {
+        let Some(prev) = get_prev(cur_idx - 1) else {
+            // F-18: fail closed — a missing predecessor is a gap.
+            return false;
+        };
+        if prev.log_index != cur_idx - 1
+            || !prev.entry_hash.eq_ignore_ascii_case(&cur.prev_hash)
+            || !stored_entry_self_valid(cur_idx - 1, &prev)
+        {
+            return false;
         }
-        // F-18: fail closed — a missing predecessor is a gap in
-        // history, never a unit-test convenience in production.
-        None => false,
+        cur_idx -= 1;
+        cur = prev;
     }
+    true
+}
+
+fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
+    chain_valid_to_genesis(idx, entry, |i| {
+        LOG.with(|l| l.borrow().get(&i))
+    })
 }
 
 /// Last valid entry, scanning down from the tip. A corrupt tip record
@@ -563,6 +601,11 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if let Some(orphan_idx) = orphan_index(&key) {
         let orphan_reviewer_count =
             REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
+        // F-38: adoption increments the reviewer count, so it must not
+        // push a reviewer already at the cap past MAX.
+        if !orphan_adoption_allowed(orphan_reviewer_count) {
+            panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
+        }
         DEDUP.with(|d| {
             d.borrow_mut()
                 .insert(key, orphan_idx)
@@ -602,7 +645,8 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     let prev_root = if log_index == 0 {
         genesis_root()
     } else {
-        prev_root_for(log_index).unwrap_or_else(current_root)
+        // F-39: trap on a broken predecessor instead of forking from ROOT.
+        require_prev_root(log_index, prev_root_for(log_index))
     };
     let prev_hash = hex::encode(prev_root);
     let entry_hash = chain_hash(&prev_root, &prev_hash, log_index, &input, timestamp, &attested_by);
@@ -718,8 +762,18 @@ fn binding_ok(a: &Attestation) -> bool {
 /// Bounded scan of the most recent `MAX_SCAN_PER_CALL` entries.
 #[ic_cdk::query]
 pub fn find_by_pr(repo: String, pr: u64) -> Vec<Attestation> {
-    let start = count().saturating_sub(MAX_SCAN_PER_CALL);
+    let start = effective_count().saturating_sub(MAX_SCAN_PER_CALL);
     find_by_pr_page(repo, pr, start, MAX_SCAN_PER_CALL)
+}
+
+/// F-45: COUNT can lag LOG after a trap between the LOG insert and the
+/// COUNT write. Queries cannot reconcile (no mutation), so scans bound
+/// by the LOG tip instead — an orphan tip stays visible here (and via
+/// `get_attestation`) until the next update reconciles COUNT; certified
+/// verify of such an orphan still waits for that reconcile.
+fn effective_count() -> u64 {
+    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
+    count().max(tip.map(|t| t.saturating_add(1)).unwrap_or(0))
 }
 
 /// Bounded window scan: at most `MAX_SCAN_PER_CALL` entries starting at
@@ -727,7 +781,7 @@ pub fn find_by_pr(repo: String, pr: u64) -> Vec<Attestation> {
 /// limits however long the log grows. Walk windows to cover full history.
 #[ic_cdk::query]
 pub fn find_by_pr_page(repo: String, pr: u64, from_index: u64, limit: u64) -> Vec<Attestation> {
-    let n = count();
+    let n = effective_count();
     let start = from_index.min(n);
     let end = start.saturating_add(limit.min(MAX_SCAN_PER_CALL)).min(n);
     (start..end)
@@ -744,6 +798,18 @@ pub fn count() -> u64 {
 #[ic_cdk::query]
 pub fn log_root() -> String {
     hex::encode(current_root())
+}
+
+/// F-39: a broken predecessor link must trap instead of falling back to
+/// the persisted ROOT, which would append an entry whose `prev_hash`
+/// forks from its predecessor and can never verify via the chain walk.
+fn require_prev_root(log_index: u64, prev_root: Option<[u8; 32]>) -> [u8; 32] {
+    match prev_root {
+        Some(r) => r,
+        None => panic!(
+            "attest: predecessor chain broken at index {log_index}; refusing to append an unverifiable entry"
+        ),
+    }
 }
 
 fn entry_input(a: &Attestation) -> AttestationInput {
@@ -985,7 +1051,8 @@ fn expected_matches(target: &Attestation, log_index: u64, expected: &Attestation
         && target.commit_sha.eq_ignore_ascii_case(&expected.commit_sha)
         // F-57: compare canonical principal forms so legacy variant
         // spellings of the same principal still verify.
-        && canonical_principal(&target.reviewer_principal) == expected.reviewer_principal
+        && canonical_principal(&target.reviewer_principal)
+            == canonical_principal(&expected.reviewer_principal)
         && target.score == expected.score
         && target.verdict == expected.verdict
         && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
@@ -1177,7 +1244,10 @@ mod tests {
         // F-77: fail-closed — empty allowlist admits nobody, incl. after
         // delisting the last reviewer; only listed principals attest.
         assert!(!attest_gate_allows(true, false));
-        assert!(attest_gate_allows(true, true));
+        // F-33: empty allowlist admits nobody, even if reported listed.
+        assert!(!attest_gate_allows(true, true));
+        assert!(orphan_adoption_allowed(MAX_ATTESTATIONS_PER_REVIEWER - 1));
+        assert!(!orphan_adoption_allowed(MAX_ATTESTATIONS_PER_REVIEWER));
         assert!(attest_gate_allows(false, true));
         assert!(!attest_gate_allows(false, false));
         // F-78: far entries are outside the certified window (fail closed,
@@ -1265,6 +1335,22 @@ mod tests {
         let mut mismatch = e0.clone();
         mismatch.attested_by = "aaaaa-aa".to_string();
         assert!(!is_valid_stored_entry(0, &mismatch));
+        // F-40: a successor linking to a forged predecessor is invalid
+        // even though the immediate predecessor link matches.
+        let e1 = record_at(1, 200, root_of(&e0));
+        let stored = std::collections::HashMap::from([(0u64, e0.clone())]);
+        assert!(chain_valid_to_genesis(1, &e1, |i| stored.get(&i).cloned()));
+        let mut forged0 = e0.clone();
+        forged0.entry_hash = "f".repeat(64);
+        let f1 = record_at(1, 200, {
+            let mut r = [0u8; 32];
+            r.copy_from_slice(&hex::decode(&forged0.entry_hash).unwrap());
+            r
+        });
+        let stored = std::collections::HashMap::from([(0u64, forged0)]);
+        assert!(!chain_valid_to_genesis(1, &f1, |i| stored.get(&i).cloned()));
+        // F-39: Some passes through; the attest path traps on None.
+        assert_eq!(require_prev_root(1, Some(genesis_root())), genesis_root());
     }
 
     #[test]
