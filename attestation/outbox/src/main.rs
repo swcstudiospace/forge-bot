@@ -159,10 +159,12 @@ fn classify_delivery_error(msg: &str) -> FailureKind {
     // can be fixed (allowlist) so they stay transient but still burn
     // attempts below, quarantining after MAX_DELIVERY_ATTEMPTS.
     let m = msg.to_ascii_lowercase();
+    // F-11: "caller is not the reviewer" is a transient identity
+    // mismatch (wrong/rotated delivery identity), fixable by retrying
+    // with the right identity — never permanent/quarantining.
     if m.contains("quota exceeded")
         || m.contains("global attestation cap")
         || m.contains("invalid input")
-        || m.contains("caller is not the reviewer")
         || m.contains("encoded record exceeds")
     {
         FailureKind::Permanent
@@ -823,18 +825,14 @@ fn read_claim_entries(data_dir: &Path, claim: &Path) -> Result<Vec<OutboxEntry>>
 /// F-87: entries stranded in orphan claims, excluding any already
 /// merged into `entries` (crash after persist, before claim unlink).
 fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<Vec<OutboxEntry>> {
-    // F-105/F-106: multiset dedup on verdict+status+log_index+attempts
-    // (seq differs after merge: claims carry spill seq=0). Each known
+    // F-12: multiset dedup on the verdict alone. seq differs after
+    // merge (claims carry spill seq=0), and status/log_index/attempts
+    // mutate after delivery (acked, attempts burned, log_index set),
+    // so including them re-queues already-merged claims. Each known
     // entry absorbs at most one claim copy, so legitimate duplicate
     // submissions of an identical verdict are not dropped.
     fn key_of(e: &OutboxEntry) -> String {
-        format!(
-            "{}|{}|{:?}|{}",
-            serde_json::to_string(&e.verdict).unwrap_or_default(),
-            e.status,
-            e.log_index,
-            e.attempts
-        )
+        serde_json::to_string(&e.verdict).unwrap_or_default()
     }
     let mut known: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in entries {
@@ -1001,11 +999,12 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
     }
 }
 
-/// F-61: verify `index` by walking bounded `verify_attestation_range`
+/// F-61/F-10: verify `index` by walking bounded `verify_attestation_range`
 /// windows (<=100 entries each, matching the canister cap) to the tip,
 /// instead of one unbounded `verify_attestation[_full]` walk that traps
-/// on long logs. Intermediate window roots come from each window-end
-/// entry; the final window must end at the queried `log_root`.
+/// on long logs. No window root is taken from an uncertified query:
+/// an empty expected root anchors inside consensus (certified ROOT at
+/// the tip, stored end-of-window hash for intermediate windows).
 /// F-91: consistent `(count, log_root)` snapshot: the count is re-read
 /// after the root, so an append between queries retries instead of
 /// pairing a stale count with a newer root (which spuriously fails).
@@ -1041,19 +1040,9 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         let mut ok = true;
         while start < count {
             let end = (start + 100).min(count);
-            let expected_end_root = if end == count {
-                root.clone()
-            } else {
-                let b = agent
-                    .query(canister, "get_attestation")
-                    .with_arg(Encode!(&(end - 1))?)
-                    .call()
-                    .await?;
-                match Decode!(b.as_slice(), Option<Attestation>)? {
-                    Some(r) => r.entry_hash,
-                    None => return Ok(false),
-                }
-            };
+            // F-10: never anchor a window to an uncertified
+            // get_attestation/log_root query; empty = canister-anchored.
+            let expected_end_root = String::new();
             let bytes = agent
                 .update(canister, "verify_attestation_range")
                 .with_arg(Encode!(&start, &end, &expected_end_root)?)
@@ -1309,24 +1298,13 @@ async fn main() -> Result<()> {
                         // incl. attested_by check), then bounded range windows
                         // chained to the tip root (F-61/F-78).
                         // F-91: consistent snapshot for count+root.
-                        let (cnt, snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
+                        let (cnt, _snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
                         let certified_full = if index >= cnt {
                             false
                         } else {
                             let end = (index + 100).min(cnt);
-                            let end_root = if end == cnt {
-                                snap_root.clone()
-                            } else {
-                                let b = agent
-                                    .query(&canister, "get_attestation")
-                                    .with_arg(Encode!(&(end - 1))?)
-                                    .call()
-                                    .await?;
-                                match Decode!(b.as_slice(), Option<Attestation>)? {
-                                    Some(x) => x.entry_hash,
-                                    None => String::new(),
-                                }
-                            };
+                            // F-10: empty = canister-anchored, never query-supplied.
+                            let end_root = String::new();
                             let b = agent
                                 .update(&canister, "verify_attestation_full_bounded")
                                 .with_arg(Encode!(&index, &exp, &end, &end_root)?)
@@ -1340,24 +1318,13 @@ async fn main() -> Result<()> {
                         // the first window (`verify_attestation_bounded`),
                         // not only against the uncertified readback above;
                         // range windows then chain to the tip root.
-                        let (cnt, snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
+                        let (cnt, _snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
                         let certified_bounded = if index >= cnt {
                             false
                         } else {
                             let end = (index + 100).min(cnt);
-                            let end_root = if end == cnt {
-                                snap_root.clone()
-                            } else {
-                                let b = agent
-                                    .query(&canister, "get_attestation")
-                                    .with_arg(Encode!(&(end - 1))?)
-                                    .call()
-                                    .await?;
-                                match Decode!(b.as_slice(), Option<Attestation>)? {
-                                    Some(x) => x.entry_hash,
-                                    None => String::new(),
-                                }
-                            };
+                            // F-10: empty = canister-anchored, never query-supplied.
+                            let end_root = String::new();
                             let b = agent
                                 .update(&canister, "verify_attestation_bounded")
                                 .with_arg(Encode!(&index, &findings_hash, &end, &end_root)?)
@@ -1559,9 +1526,31 @@ mod tests {
     }
 
     #[test]
+    fn orphan_claim_dedup_ignores_mutable_fields() {
+        // F-12: claim copy (pending/seq=0/attempts=0, no log_index) must
+        // match the merged entry even after it was acked (status,
+        // log_index, attempts changed), or it is re-queued as a duplicate.
+        let dir = temp_data_dir("orphandup");
+        let claim = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("outbox-spill.claim.999"), format!("{}\n", serde_json::to_string(&claim).unwrap())).unwrap();
+        let merged = OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 };
+        let fresh = orphan_claim_entries(&dir, &[merged]).unwrap();
+        assert!(fresh.is_empty(), "already-merged claim must not re-queue: {fresh:?}");
+        // Legitimate duplicate: a second identical verdict not in entries stays.
+        let extra = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        std::fs::write(dir.join("outbox-spill.claim.1000"), format!("{}\n", serde_json::to_string(&extra).unwrap())).unwrap();
+        let fresh = orphan_claim_entries(&dir, &[OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 }]).unwrap();
+        assert_eq!(fresh.len(), 1, "one unmatched duplicate copy must be recovered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn transient_failures_never_quarantine() {
         // F-89: only permanent failures quarantine; delivery errors are transient.
         assert_eq!(classify_delivery_error("attest: reviewer is not on the allowlist"), FailureKind::Transient);
+        // F-11: identity mismatch is transient/fixable, never quarantining.
+        assert_eq!(classify_delivery_error("attest: caller is not the reviewer principal"), FailureKind::Transient);
         let mut e = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
         for _ in 0..5 {
             assert!(!record_delivery_failure(&mut e, FailureKind::Transient));

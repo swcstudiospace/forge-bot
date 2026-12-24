@@ -396,8 +396,44 @@ fn publish_root() {
 /// index is never reused over a surviving entry; ROOT re-derives from
 /// the tip `entry_hash` so a short/corrupt ROOT cannot permanently
 /// diverge `log_root` from the chain tip.
+fn stored_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
+    let bytes = hex::decode(&entry.entry_hash).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&bytes);
+    Some(root)
+}
+
 fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
-    entry.log_index == idx
+    // F-9: a matching log_index alone must not adopt a corrupt/forged tip.
+    // Require attested_by == reviewer_principal and a recomputed chain
+    // hash equal to the stored entry_hash; when the predecessor is
+    // stored, also require prev_hash to link to its stored entry_hash.
+    if entry.log_index != idx || !binding_ok(entry) {
+        return false;
+    }
+    let Some(stored) = stored_entry_root(entry) else {
+        return false;
+    };
+    if recomputed_entry_root(entry) != Some(stored) {
+        return false;
+    }
+    if idx == 0 {
+        return entry
+            .prev_hash
+            .eq_ignore_ascii_case(&hex::encode(genesis_root()));
+    }
+    match LOG.with(|l| l.borrow().get(&(idx - 1))) {
+        Some(prev) => {
+            prev.log_index == idx - 1
+                && prev.entry_hash.eq_ignore_ascii_case(&entry.prev_hash)
+        }
+        // Isolated unit contexts have no stored predecessor; the
+        // recompute+binding checks above already passed.
+        None => true,
+    }
 }
 
 /// Last valid entry, scanning down from the tip. A corrupt tip record
@@ -426,15 +462,9 @@ fn reconcile_target(
 ) -> (u64, [u8; 32]) {
     match last_valid {
         Some((idx, entry)) => {
-            let root = hex::decode(&entry.entry_hash)
-                .ok()
-                .filter(|b| b.len() == 32)
-                .map(|b| {
-                    let mut a = [0u8; 32];
-                    a.copy_from_slice(&b);
-                    a
-                })
-                .unwrap_or(current);
+            // F-9: derive ROOT from the recomputed chain hash, never the
+            // stored entry_hash alone (bogus stored hash keeps `current`).
+            let root = recomputed_entry_root(entry).unwrap_or(current);
             (idx.saturating_add(1), root)
         }
         None => (0, genesis_root()),
@@ -653,7 +683,9 @@ pub fn get_attestation(log_index: u64) -> Option<Attestation> {
 }
 
 fn tip_entry_valid(index: u64) -> bool {
-    get_attestation(index).map(|a| a.log_index == index).unwrap_or(false)
+    get_attestation(index)
+        .map(|a| is_valid_stored_entry(index, &a))
+        .unwrap_or(false)
 }
 
 /// F-90/F-96: the submitting identity must be the named reviewer.
@@ -790,17 +822,32 @@ fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
     if prev.log_index != log_index - 1 {
         return None;
     }
-    recomputed_entry_root(&prev)
+    // F-7: anchor to the predecessor's stored entry_hash, requiring the
+    // root recomputed from its prev_hash+fields to equal that stored
+    // hash byte-for-byte, instead of trusting the recomputed value.
+    let stored = stored_entry_root(&prev)?;
+    let recomputed = recomputed_entry_root(&prev)?;
+    (recomputed == stored).then_some(stored)
 }
 
-/// F-95/F-101: a window ending at the tip is anchored to this
-/// canister's own certified root, never to a caller/query-supplied
-/// root; intermediate windows use the caller-supplied root.
+/// F-8/F-95/F-101: a caller-supplied expected root is always respected,
+/// including at the tip (so a caller pinning a root to detect a
+/// fork/reorg is never silently certified against a different root).
+/// Only an empty expectation anchors inside consensus: the certified
+/// ROOT at the tip, or the stored end-of-window entry_hash for
+/// intermediate windows (F-10).
 fn effective_end_root(end: u64, expected_end_root: &str) -> String {
+    if !expected_end_root.is_empty() {
+        return expected_end_root.to_string();
+    }
     if end == count() {
         hex::encode(current_root())
+    } else if end > 0 {
+        get_attestation(end - 1)
+            .map(|a| a.entry_hash)
+            .unwrap_or_default()
     } else {
-        expected_end_root.to_string()
+        String::new()
     }
 }
 
@@ -1176,6 +1223,33 @@ mod tests {
         assert_eq!(root, root_of(&e1));
         let (count0, root0) = reconcile_target(None, root_of(&e1));
         assert_eq!((count0, root0), (0, genesis_root()));
+    }
+
+    #[test]
+    fn forged_stored_entry_is_invalid_and_not_adopted() {
+        // F-9: matching log_index with bogus hash/fields/binding must
+        // not be adopted as the valid tip.
+        let e0 = record_at(0, 100, genesis_root());
+        assert!(is_valid_stored_entry(0, &e0));
+        let mut bogus = e0.clone();
+        bogus.entry_hash = "f".repeat(64);
+        assert!(!is_valid_stored_entry(0, &bogus));
+        let (_, root) = reconcile_target(Some(&(0, bogus)), genesis_root());
+        assert_eq!(root, genesis_root(), "bogus stored hash must not become ROOT");
+        let mut tampered = e0.clone();
+        tampered.score = "5/5".to_string();
+        assert!(!is_valid_stored_entry(0, &tampered));
+        let mut mismatch = e0.clone();
+        mismatch.attested_by = "aaaaa-aa".to_string();
+        assert!(!is_valid_stored_entry(0, &mismatch));
+    }
+
+    #[test]
+    fn effective_end_root_respects_caller_at_tip() {
+        // F-8: a non-empty caller expectation is never replaced by ROOT.
+        let pinned = "f".repeat(64);
+        assert_eq!(effective_end_root(count(), &pinned), pinned);
+        assert_eq!(effective_end_root(count(), ""), hex::encode(current_root()));
     }
 
     #[test]
