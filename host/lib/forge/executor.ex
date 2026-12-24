@@ -7,7 +7,8 @@ defmodule Forge.Executor do
   own, and calls `emit` from that process with each piece of output as it arrives, which the
   session's subscribers get as `{:output, call_id, output}`. A call that may be interrupted
   receives `{:forge_interrupt, id}` and then answers as soon as it can. A call that is cancelled
-  has its process killed.
+  has its process killed. The call of `run/3` also has `:session`, the id of the session that makes
+  it.
   """
   @callback run(
               call :: %{id: String.t(), name: String.t(), args: term()},

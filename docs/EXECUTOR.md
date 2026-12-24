@@ -29,9 +29,9 @@ A frame that is not an object with an id, a frame over the limit, or an id that 
 | `stat` | `path` | `kind` (`file`, `directory`, `link`, `other`), `size`, `mode` |
 | `list` | `path`, and optionally `limit` (1,000; at most 10,000) | `entries`, each with `name`, `kind`, `size`, `mode`; `truncated` |
 | `search` | `pattern`, and optionally `path`, `glob`, `ignore_case`, `max_matches` (100; at most 1,000) | `files`, each with `path`, `hash`, `total_lines` and `matches` (`line`, `text`, `cut`); `truncated`, `skipped` |
-| `job_start` | `argv`, and optionally `cwd`, `env`, `timeout_ms` (an hour; at most a day) | `job` |
-| `job_wait` | `job`, and optionally `stdout_from`, `stderr_from`, `timeout_ms` (0; at most 10 minutes), `max_output_bytes` (64 KiB; at most 1 MiB) for each stream | `state` (`running` or `exited`), for an ended job what `exec` gives, `stdout_next`, `stderr_next`, `stdout_lost`, `stderr_lost`, `more` |
-| `job_kill` | `job` | `ended_it`: whether this request ended it, and what `exec` gives |
+| `job_start` | `argv`, and optionally `cwd`, `env`, `timeout_ms` (an hour; at most a day), `owner` | `job` |
+| `job_wait` | `job`, and optionally `owner`, `stdout_from`, `stderr_from`, `timeout_ms` (0; at most 10 minutes), `max_output_bytes` (64 KiB; at most 1 MiB) for each stream | `state` (`running` or `exited`), for an ended job what `exec` gives, `stdout_next`, `stderr_next`, `stdout_lost`, `stderr_lost`, `more` |
+| `job_kill` | `job`, and optionally `owner` | `ended_it`: whether this request ended it, and what `exec` gives |
 
 Error codes: `bad_request`, `busy`, `conflict`, `exec_failed`, `internal`, `killed`, `not_a_directory`, `not_a_file`, `not_found`, `outside_tree`, `permission`, `too_large`.
 
@@ -43,7 +43,7 @@ A command runs in a session of its own, with `/dev/null` as its input and an env
 
 ## Jobs
 
-A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in Phase 10 the guest machine ends them. The host ends a job whose `job_start` caller is killed or crashes, since such a caller has not handed the id on.
+A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. It belongs to the `owner` that started it: any other is told that there is no such job. The host names the session as the owner. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in Phase 10 the guest machine ends them. The host ends a job whose `job_start` caller is killed or crashes, since such a caller has not handed the id on.
 
 `job_wait` gives the output from the offsets it is asked for, as it comes, until the job has ended, `timeout_ms` has passed (with 0 it does not wait) or a stream has given `max_output_bytes`. An ended job is reported `exited` even while `more` says that output remains. Ending the wait leaves the job running.
 
@@ -57,7 +57,7 @@ A path is relative to the work tree and at most 4,096 bytes. It is cleaned by it
 
 ## The host's tools
 
-`Forge.Executor.Guest` offers the model the tools below. `Forge.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does.
+`Forge.Executor.Guest` offers the model the tools below. `Forge.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does: an approval is of the command's text, not of the files that it runs.
 
 | Tool | Arguments | What it does |
 |---|---|---|
@@ -91,7 +91,7 @@ A call that the session cancels has its command killed, and so has one whose tas
 
 ## What this does not do
 
-- One `Forge.Guest` serves every session that its host is configured with, so a session that knows another's job id can read that job. A guest for each session, without a network unless granted, is Phase 10.
+- One `Forge.Guest` serves every session that its host is configured with. Each session has its own jobs, but they share the work tree, the processes' user and the limits. A guest for each session, without a network unless granted, is Phase 10.
 - `resume`, which replays frames after a dropped connection, comes with a connection that can drop (Phase 10).
 - Nothing wakes a session when a job ends (the inbox of SPEC section 8.3).
 - The planner that decides edits is proved to end without panicking, like the rest of the core; that it accepts only shown lines is tested, not proved. That no path leaves the work tree is the executor's `os.Root`, not a proof.

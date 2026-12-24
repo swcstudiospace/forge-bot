@@ -275,6 +275,24 @@ defmodule Forge.CodingToolsTest do
     assert EditCheck.check(core, 3, [{0, 1}], [{0, 2}]) == {:refused, {"unseen_lines", 0, 1}}
   end
 
+  test "a job is the session's that started it", context do
+    run = fn session, name, args ->
+      Tools.run(
+        %{id: "c", name: name, args: args, session: session},
+        fn _ -> :ok end,
+        context.opts
+      )
+    end
+
+    assert {:ok, %{"job" => job}} = run.("a", "job_start", %{"command" => "sleep 100"})
+
+    for name <- ["job_poll", "job_wait", "job_kill"] do
+      assert {:error, "not_found: " <> _} = run.("b", name, %{"job" => job})
+    end
+
+    assert {:ok, %{"ended_it" => true}} = run.("a", "job_kill", %{"job" => job})
+  end
+
   test "a job that runs out of time says so, and a long output comes in pieces", context do
     assert {:ok, %{"job" => job}, _} =
              tool(context, "job_start", %{"command" => "sleep 100", "timeout_ms" => 200})

@@ -300,7 +300,7 @@ defmodule Forge.Session do
 
     state =
       Enum.reduce(calls, state, fn call, state ->
-        request = with_context(request(call), state)
+        request = call |> request() |> Map.put(:session, state.id) |> with_context(state)
         session = self()
 
         emit = fn output ->

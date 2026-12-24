@@ -13,7 +13,6 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 )
 
@@ -179,7 +178,6 @@ func (s *searcher) file(name string) error {
 		s.result.Skipped++
 		return nil
 	}
-	s.bytes += int64(len(data))
 
 	found := fileMatches{Path: name, Matches: []match{}}
 	// A byte order mark is not part of the first line.
@@ -221,7 +219,9 @@ func (s *searcher) file(name string) error {
 	return nil
 }
 
-// read gives the bytes of a text file that is not too large.
+// read gives the bytes of a text file that is not too large. All that it reads counts towards what
+// one search reads, whether or not the file turns out to be text; one that does not is given up after
+// its first bytes.
 func (s *searcher) read(name string) ([]byte, bool) {
 	file, info, failure := s.s.open(name)
 	if failure != nil {
@@ -231,11 +231,19 @@ func (s *searcher) read(name string) ([]byte, bool) {
 	if info.Size() > maxSearchFile {
 		return nil, false
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxSearchFile+1))
-	if err != nil && !errors.Is(err, syscall.EINTR) {
+	head := make([]byte, sniffBytes)
+	n, err := io.ReadFull(file, head)
+	s.bytes += int64(n)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, false
 	}
-	if len(data) > maxSearchFile || bytes.IndexByte(data[:min(len(data), sniffBytes)], 0) >= 0 {
+	if bytes.IndexByte(head[:n], 0) >= 0 {
+		return nil, false
+	}
+	rest, err := io.ReadAll(io.LimitReader(file, maxSearchFile+1-int64(n)))
+	s.bytes += int64(len(rest))
+	data := append(head[:n], rest...)
+	if err != nil || len(data) > maxSearchFile {
 		return nil, false
 	}
 	return data, true

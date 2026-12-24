@@ -45,6 +45,8 @@ type jobs struct {
 }
 
 type job struct {
+	// Whose job it is, as the host named them. Only they are told of it.
+	owner  string
 	mu     sync.Mutex
 	stdout ring
 	stderr ring
@@ -108,6 +110,7 @@ type jobStartRequest struct {
 	Cwd       string            `json:"cwd"`
 	Env       map[string]string `json:"env"`
 	TimeoutMS int64             `json:"timeout_ms"`
+	Owner     string            `json:"owner"`
 }
 
 func (s *Server) jobStart(ctx context.Context, frame []byte) (any, *opError) {
@@ -117,6 +120,9 @@ func (s *Server) jobStart(ctx context.Context, frame []byte) (any, *opError) {
 	}
 	if failure := checkCommand(request.Argv, request.Env); failure != nil {
 		return nil, failure
+	}
+	if len(request.Owner) > maxID {
+		return nil, fail("bad_request", "owner is too long")
 	}
 	if request.TimeoutMS < 0 || request.TimeoutMS > maxJobTimeout.Milliseconds() {
 		return nil, fail("bad_request", "timeout_ms is out of range")
@@ -142,7 +148,7 @@ func (s *Server) jobStart(ctx context.Context, frame []byte) (any, *opError) {
 		release()
 		return nil, failure
 	}
-	started := &job{changed: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
+	started := &job{owner: request.Owner, changed: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
 	prepared.command.Stdout = jobStream{started, &started.stdout}
 	prepared.command.Stderr = jobStream{started, &started.stderr}
 
@@ -208,10 +214,11 @@ func (js *jobs) end(id string) {
 	}
 }
 
-func (js *jobs) find(id string) (*job, *opError) {
+// find gives the job with the id, if it is the owner's. Another's is answered as none.
+func (js *jobs) find(id, owner string) (*job, *opError) {
 	js.mu.Lock()
 	defer js.mu.Unlock()
-	if found, ok := js.byID[id]; ok {
+	if found, ok := js.byID[id]; ok && found.owner == owner {
 		return found, nil
 	}
 	return nil, fail("not_found", "no such job: it ended and was forgotten, or its executor ended")
@@ -239,6 +246,7 @@ type jobState struct {
 type jobWaitRequest struct {
 	header
 	Job            string `json:"job"`
+	Owner          string `json:"owner"`
 	StdoutFrom     int64  `json:"stdout_from"`
 	StderrFrom     int64  `json:"stderr_from"`
 	TimeoutMS      int64  `json:"timeout_ms"`
@@ -262,7 +270,7 @@ func (s *Server) jobWait(ctx context.Context, id string, frame []byte) (any, *op
 	if limit == 0 {
 		limit = defaultJobOutput
 	}
-	waited, failure := s.jobs.find(request.Job)
+	waited, failure := s.jobs.find(request.Job, request.Owner)
 	if failure != nil {
 		return nil, failure
 	}
@@ -353,12 +361,13 @@ type killResult struct {
 func (s *Server) jobKill(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
-		Job string `json:"job"`
+		Job   string `json:"job"`
+		Owner string `json:"owner"`
 	}
 	if err := decode(frame, &request); err != nil || request.Job == "" {
 		return nil, fail("bad_request", "not a job_kill request")
 	}
-	found, failure := s.jobs.find(request.Job)
+	found, failure := s.jobs.find(request.Job, request.Owner)
 	if failure != nil {
 		return nil, failure
 	}

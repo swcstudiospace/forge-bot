@@ -44,16 +44,23 @@ defmodule Forge.Executor.Guest do
     do: Files.write(args, shown(call), opts)
 
   def run(%{name: "shell", args: args}, emit, opts), do: Commands.shell(args, emit, opts)
-  def run(%{name: "job_start", args: args}, _emit, opts), do: Commands.job_start(args, opts)
+
+  def run(%{name: "job_start", args: args} = call, _emit, opts),
+    do: Commands.job_start(args, owner(call), opts)
 
   def run(%{name: "job_poll", args: args} = call, emit, opts),
-    do: Commands.job_poll(args, offsets(call), emit, opts)
+    do: Commands.job_poll(args, owner(call), offsets(call), emit, opts)
 
   def run(%{name: "job_wait", args: args, id: id} = call, emit, opts),
-    do: Commands.job_wait(args, id, offsets(call), emit, opts)
+    do: Commands.job_wait(args, owner(call), id, offsets(call), emit, opts)
 
-  def run(%{name: "job_kill", args: args}, _emit, opts), do: Commands.job_kill(args, opts)
+  def run(%{name: "job_kill", args: args} = call, _emit, opts),
+    do: Commands.job_kill(args, owner(call), opts)
+
   def run(_call, _emit, _opts), do: {:error, "there is no such tool"}
+
+  # Jobs are the session's that started them: one guest may serve many sessions.
+  defp owner(call), do: Map.get(call, :session, "")
 
   defp shown(%{context: %{} = versions}), do: versions
   defp shown(_call), do: %{}

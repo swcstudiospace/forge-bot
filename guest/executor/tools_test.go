@@ -311,6 +311,22 @@ func TestKillingAWaitLeavesTheJobAndAHostThatGoesTakesIt(t *testing.T) {
 	h.served <- nil
 }
 
+func TestAJobIsItsOwnersAlone(t *testing.T) {
+	h := greeted(t)
+	job := h.startJob(t, "exec sleep 100", map[string]any{"owner": "mine"})
+	for _, op := range []string{"job_wait", "job_kill"} {
+		for _, owner := range []string{"", "another"} {
+			if r, _, _ := h.ask("other", op, map[string]any{"job": job, "owner": owner}); code(r) != "not_found" {
+				t.Fatalf("%s as %q: %+v", op, owner, r)
+			}
+		}
+	}
+	r, _, _ := h.ask("mine", "job_kill", map[string]any{"job": job, "owner": "mine"})
+	if done := result[jobAnswer](t, r); !done.EndedIt {
+		t.Fatalf("%+v", done)
+	}
+}
+
 func TestOnlySoManyWaitAtOnce(t *testing.T) {
 	h := greeted(t)
 	job := h.startJob(t, "exec sleep 100", nil)

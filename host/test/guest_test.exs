@@ -181,7 +181,7 @@ defmodule Forge.GuestTest do
     for {ending, stays} <- [normal: true, kill: false] do
       test = self()
       command = "echo $$ > #{ending}; exec sleep 100"
-      fields = %{"argv" => ["/bin/sh", "-c", command]}
+      fields = %{"argv" => ["/bin/sh", "-c", command], "owner" => "s1"}
 
       {caller, monitor} =
         spawn_monitor(fn ->
@@ -201,10 +201,9 @@ defmodule Forge.GuestTest do
       _state = :sys.get_state(context.guest)
 
       if stays do
-        assert {:ok, %{"state" => "running"}} =
-                 Guest.request(context.guest, "job_wait", %{"job" => job})
-
-        assert {:ok, _} = Guest.request(context.guest, "job_kill", %{"job" => job})
+        mine = %{"job" => job, "owner" => "s1"}
+        assert {:ok, %{"state" => "running"}} = Guest.request(context.guest, "job_wait", mine)
+        assert {:ok, _} = Guest.request(context.guest, "job_kill", mine)
       else
         eventually(fn -> not running?(pid) end)
       end

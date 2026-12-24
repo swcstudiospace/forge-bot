@@ -66,44 +66,51 @@ defmodule Forge.Executor.Guest.Commands do
     end
   end
 
-  def job_start(%{"command" => command} = args, opts)
+  def job_start(%{"command" => command} = args, owner, opts)
       when is_binary(command) and byte_size(command) in 1..@command_bytes do
     timeout = Map.get(args, "timeout_ms", @default_job_ms)
     cwd = Map.get(args, "cwd", ".")
 
     with :ok <- milliseconds(timeout, 1, @max_job_ms),
          :ok <- directory(cwd),
-         fields = %{"argv" => argv(command), "cwd" => cwd, "timeout_ms" => timeout},
+         fields = %{
+           "argv" => argv(command),
+           "cwd" => cwd,
+           "timeout_ms" => timeout,
+           "owner" => owner
+         },
          {:ok, %{"job" => job}} <- request(opts, "job_start", fields) do
       {:ok, %{"job" => job}}
     end
   end
 
-  def job_start(_args, _opts), do: refused("job_start")
+  def job_start(_args, _owner, _opts), do: refused("job_start")
 
   @doc "What the job has written since the model last looked, without waiting."
-  def job_poll(%{"job" => job}, offsets, emit, opts) when is_binary(job),
-    do: output(job, offsets, 0, emit, opts, [])
+  def job_poll(%{"job" => job}, owner, offsets, emit, opts) when is_binary(job),
+    do: output({job, owner}, offsets, 0, emit, opts, [])
 
-  def job_poll(_args, _offsets, _emit, _opts), do: refused("job_poll")
+  def job_poll(_args, _owner, _offsets, _emit, _opts), do: refused("job_poll")
 
   @doc """
-  As `job_poll/4`, but waits for the job to end. A wait that runs out, or that steering interrupts,
+  As `job_poll/5`, but waits for the job to end. A wait that runs out, or that steering interrupts,
   gives what there is and leaves the job running.
   """
-  def job_wait(%{"job" => job} = args, call_id, offsets, emit, opts) when is_binary(job) do
+  def job_wait(%{"job" => job} = args, owner, call_id, offsets, emit, opts)
+      when is_binary(job) do
     timeout = Map.get(args, "timeout_ms", @default_wait_ms)
 
     with :ok <- milliseconds(timeout, 0, @max_timeout_ms) do
-      output(job, offsets, timeout, emit, opts, interrupt: call_id)
+      output({job, owner}, offsets, timeout, emit, opts, interrupt: call_id)
     end
   end
 
-  def job_wait(_args, _call_id, _offsets, _emit, _opts), do: refused("job_wait")
+  def job_wait(_args, _owner, _call_id, _offsets, _emit, _opts), do: refused("job_wait")
 
-  defp output(job, offsets, timeout, emit, opts, extra) do
+  defp output({job, owner}, offsets, timeout, emit, opts, extra) do
     fields = %{
       "job" => job,
+      "owner" => owner,
       "stdout_from" => offsets.stdout,
       "stderr_from" => offsets.stderr,
       "timeout_ms" => timeout,
@@ -149,14 +156,14 @@ defmodule Forge.Executor.Guest.Commands do
     end
   end
 
-  def job_kill(%{"job" => job}, opts) when is_binary(job) do
-    with {:ok, result} <- request(opts, "job_kill", %{"job" => job}) do
+  def job_kill(%{"job" => job}, owner, opts) when is_binary(job) do
+    with {:ok, result} <- request(opts, "job_kill", %{"job" => job, "owner" => owner}) do
       ended = Map.take(result, ["ended_it", "exit_code", "signal", "timed_out", "killed"])
       {:ok, Map.put(ended, "job", job)}
     end
   end
 
-  def job_kill(_args, _opts), do: refused("job_kill")
+  def job_kill(_args, _owner, _opts), do: refused("job_kill")
 
   # Text up to the last whole character, and where the next look starts. A character that the end
   # of a piece cuts is left for that look, while there is one to come.

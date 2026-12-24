@@ -185,7 +185,8 @@ defmodule Forge.Guest do
       {:ok, frame} ->
         command(state, frame)
         monitor = Process.monitor(caller)
-        entry = %{caller: caller, monitor: monitor, seq: 0, op: op}
+        # Whose job a `job_start` makes, which ending it has to say.
+        entry = %{caller: caller, monitor: monitor, seq: 0, op: op, owner: fields["owner"]}
         state = %{state | next: state.next + 1, pending: Map.put(state.pending, id, entry)}
         {:reply, {:ok, id}, state}
 
@@ -221,12 +222,12 @@ defmodule Forge.Guest do
 
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
       when is_map_key(state.started, monitor) do
-    {job, started} = Map.pop(state.started, monitor)
+    {{job, owner}, started} = Map.pop(state.started, monitor)
     state = %{state | started: started}
 
     if reason == :normal,
       do: {:noreply, state},
-      else: {:noreply, orphaned(state, {:ok, %{"job" => job}})}
+      else: {:noreply, end_job(state, job, owner)}
   end
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
@@ -261,8 +262,11 @@ defmodule Forge.Guest do
         state
 
       # A job that was started for a caller that had gone: nobody will learn its id.
-      {%{caller: nil}, pending} ->
-        orphaned(%{state | pending: pending}, outcome(final))
+      {%{caller: nil} = entry, pending} ->
+        case outcome(final) do
+          {:ok, %{"job" => job}} -> end_job(%{state | pending: pending}, job, entry.owner)
+          _not_started -> %{state | pending: pending}
+        end
 
       {entry, pending} ->
         answer = outcome(final)
@@ -273,8 +277,8 @@ defmodule Forge.Guest do
 
   # A caller that has its job's id still has to hand it on. It is watched until it ends: one that
   # is killed or crashes, before or after this answer, has not, and its job is ended.
-  defp answered(state, %{op: "job_start", monitor: monitor}, {:ok, %{"job" => job}}),
-    do: %{state | started: Map.put(state.started, monitor, job)}
+  defp answered(state, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
+    do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner})}
 
   defp answered(state, entry, _answer) do
     Process.demonitor(entry.monitor, [:flush])
@@ -288,13 +292,13 @@ defmodule Forge.Guest do
 
   defp outcome(_final), do: {:error, "internal", "an answer that cannot be read"}
 
-  defp orphaned(state, {:ok, %{"job" => job}}) do
-    {:ok, frame} = frame(%{"id" => "k#{state.next}", "op" => "job_kill", "job" => job})
+  # A job that nobody is left to end.
+  defp end_job(state, job, owner) do
+    fields = %{"id" => "k#{state.next}", "op" => "job_kill", "job" => job}
+    {:ok, frame} = frame(if owner, do: Map.put(fields, "owner", owner), else: fields)
     command(state, frame)
     %{state | next: state.next + 1}
   end
-
-  defp orphaned(state, _outcome), do: state
 
   # Nobody waits for the request any more: what it runs is stopped and its answer is dropped. The
   # answer to a `job_start` is waited for, since a job outlives its request.
