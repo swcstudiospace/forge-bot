@@ -88,7 +88,9 @@ claim() { # claim PATH...: takes a place that is free or this script's already, 
   local path
   for path; do
     if ! grep -qxF "$path" "$owned" 2>/dev/null; then
-      [[ ! -e $path ]] || die "$path exists and this script did not put it there"
+      # A folder that holds nothing is nobody's: taking an earlier install out can leave one.
+      [[ ! -e $path ]] || [[ -d $path && -z $(ls -A "$path") ]] ||
+        die "$path exists and this script did not put it there"
       echo "$path" >>"$owned"
     fi
   done
@@ -105,6 +107,7 @@ uninstall() {
   step "removing the runtimes, Nomad and Kata"
   docker_runtimes remove
   rm -f "$unit" "$config" /usr/local/bin/nomad
+  rmdir /etc/nomad.d 2>/dev/null || true
   for kernel in "${kernels[@]}"; do
     rm -f "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml"
   done
