@@ -619,7 +619,7 @@ defmodule Wanda.Session do
   defp late(_approval_or_hook), do: "no answer came in time"
 
   defp finished(state, ref, result) do
-    {{kind, meta, task, _emit_ref}, _tasks} = Map.fetch!(state.tasks, ref)
+    {kind, meta, task, _emit_ref} = Map.fetch!(state.tasks, ref)
     finished(kind, meta, result, drop_task(state, ref, task))
   end
 

@@ -518,7 +518,7 @@ defmodule Wanda.Host do
     config
   end
 
-  defp valid(session, %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
+  defp valid(session, input = %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
     with :ok <- valid_session(session) do
       cond do
         not name?(id) -> {:error, :invalid_id}
