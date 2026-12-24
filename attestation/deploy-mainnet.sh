@@ -102,6 +102,15 @@ if ! printf '%s' "$OVE_PRINCIPAL" | grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' \
   echo "REFUSED: OVE_PRINCIPAL is not a valid ICP principal (lowercase base32 groups separated by '-', CRC32 checksum over the blob)." >&2
   exit 2
 fi
+# aaaaa-aa is the management canister (0-byte blob) and 2vxsx-fae is
+# the anonymous principal: neither can sign, so neither can be the
+# signing sole controller. Refuse pre-spend instead of discovering
+# the mismatch only after create has spent ~2 ICP.
+case $OVE_PRINCIPAL in
+  aaaaa-aa|2vxsx-fae)
+    echo "REFUSED: OVE_PRINCIPAL=$OVE_PRINCIPAL is a non-signing special principal (management/anonymous) and cannot be a signing sole controller." >&2
+    exit 2 ;;
+esac
 
 # Verify CANISTER_ID's controller set is exactly {OVE_PRINCIPAL} (D3).
 # Returns non-zero on any other/multiple/missing controllers. NOTE:
@@ -116,11 +125,16 @@ verify_sole_controller() {
   status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID")
   echo "canister status for $CANISTER_ID:"
   echo "$status"
+  # Extraction must handle every canonical form the validation
+  # above accepts — full 5-char groups then a final 1..5-char group
+  # (including 5-1..4-char forms such as aaaaa-aa, hence '*' not '+'
+  # on the middle groups) — or a valid sole controller extracts as
+  # empty and the mismatch surfaces only after create has spent.
   controllers=$(printf '%s\n' "$status" | awk '
     /^Controllers?:/ {in_list=1; sub(/^[^:]*:[[:space:]]*/, ""); if (length($0)) print}
     in_list && /^[[:space:]]/ {print}
     in_list && /^[^[:space:]]/ && !/^Controllers?:/ {in_list=0}
-  ' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' || true)
+  ' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})*(-[a-z0-9]{1,5})?' || true)
   if [ "$controllers" != "$OVE_PRINCIPAL" ]; then
     echo "REFUSED: controllers are not exactly OVE_PRINCIPAL (got: ${controllers:-<none>})." >&2
     return 1
@@ -157,6 +171,16 @@ abort_unverified_controller() {
   fi
   exit 4
 }
+
+# Restore forge-mainnet as the ambient default on EVERY exit from
+# here on: under set -e a failed identity-principal call or canister
+# install after switching to OVE_IDENTITY would otherwise exit
+# before the happy-path restore commands, leaving Ove's identity as
+# the ambient default for subsequent icp-cli commands.
+restore_forge_identity() {
+  "$ICP_CLI" identity default forge-mainnet >/dev/null 2>&1 || true
+}
+trap restore_forge_identity EXIT
 
 "$ICP_CLI" identity default forge-mainnet >/dev/null
 ACTUAL="$("$ICP_CLI" identity principal)"
@@ -229,8 +253,14 @@ for need_flag in --controller --with-icp; do
   esac
 done
 ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
-case $ICP_VERSION in
-  *1.11.0*) ;;
+# Anchor to the extracted version token: an unanchored substring
+# match (*1.11.0*) also passes 11.11.0, 1.11.01 and 1.11.0-rc1, none
+# of which is the pinned build whose sole-controller semantics were
+# attested. The token keeps any suffix, so rc/patch variants fail
+# the exact match below.
+ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+case $ICP_VERSION_TOKEN in
+  1.11.0) ;;
   *) echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4 ;;
 esac
 if [ "${ICP_CONTROLLER_SOLE_VERIFIED:-}" != "1" ]; then

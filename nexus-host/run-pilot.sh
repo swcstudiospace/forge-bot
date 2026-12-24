@@ -30,12 +30,23 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # comparator reached through a symlink would otherwise miss a
 # canonical $D that is exactly $HOME/repo/an ancestor of them.
 REPO_ROOT=$(dirname "$SCRIPT_DIR")
-if command -v realpath >/dev/null 2>&1; then
-  if [ -n "$D" ]; then D=$(realpath -m "$D"); fi
-  SCRIPT_DIR=$(realpath -m "$SCRIPT_DIR")
-  REPO_ROOT=$(realpath -m "$REPO_ROOT")
-  if [ -n "${HOME:-}" ]; then HOME=$(realpath -m "$HOME"); fi
+# realpath is mandatory: without canonicalisation the guards below
+# degenerate to textual prefix matches and '..' segments escape
+# them (e.g. $HOME/forge-icp-nexus/db/../../<user> textually matches
+# the allowed $HOME/* prefix yet resolves to $HOME itself, which the
+# wipe would then delete). Refuse rather than fall back to textual
+# checks.
+if ! command -v realpath >/dev/null 2>&1; then
+  echo "ERROR: realpath is required to canonicalise FORGE_NEXUS_DB/FORGE_NEXUS_LOG before the wipe; refusing to run with textual-only path checks" >&2; exit 1
 fi
+if [ -n "$D" ]; then D=$(realpath -m "$D"); fi
+SCRIPT_DIR=$(realpath -m "$SCRIPT_DIR")
+REPO_ROOT=$(realpath -m "$REPO_ROOT")
+if [ -n "${HOME:-}" ]; then HOME=$(realpath -m "$HOME"); fi
+if [ -z "$LOG" ]; then
+  echo "ERROR: FORGE_NEXUS_LOG must be a non-empty path" >&2; exit 1
+fi
+LOG=$(realpath -m "$LOG")
 case $D in
   /*) ;;
   *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
@@ -68,8 +79,17 @@ esac
 if [ -e "$D" ] && [ ! -d "$D" ]; then
   echo "ERROR: FORGE_NEXUS_DB=$D exists and is not a directory" >&2; exit 1
 fi
-mkdir -p "$(dirname "$D")" "$(dirname "$LOG")"
-exec > >(tee "$LOG") 2>&1
+# The log is opened (truncating) only after the writer lock below; a
+# log inside $D would be deleted by the wipe, leaving tee writing to
+# an unlinked inode, so refuse it here during pre-flight.
+case $LOG in
+  "$D"|"$D"/*)
+    echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside FORGE_NEXUS_DB=$D (the wipe would delete it under tee)" >&2; exit 1 ;;
+esac
+if [ -d "$LOG" ]; then
+  echo "ERROR: FORGE_NEXUS_LOG=$LOG is an existing directory, not a log file path" >&2; exit 1
+fi
+mkdir -p "$(dirname "$D")"
 
 # Atomic writer lock held for the whole wipe+bootstrap sequence
 # beside $D (not inside $D, so the wipe cannot delete it and each host
@@ -125,6 +145,10 @@ acquire_writer_lock() {
   echo "ERROR: could not acquire writer lock $WRITER_LOCKDIR" >&2; return 1
 }
 release_writer_lock() {
+  if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
+    rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true
+    SERVER_LOCK_HELD=0
+  fi
   if command -v flock >/dev/null 2>&1; then
     flock -u 9 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
@@ -134,18 +158,41 @@ release_writer_lock() {
 }
 acquire_writer_lock
 trap release_writer_lock EXIT
+# Open (truncate) the log only now, after the writer lock: opening
+# it earlier let a run refused for a lock conflict destroy the
+# active run's log, and a mistyped override truncate an unrelated
+# writable file even though this run then refused to proceed.
+mkdir -p "$(dirname "$LOG")"
+exec > >(tee "$LOG") 2>&1
 
 # The host must run only while the pilot server is stopped: the server
 # holds the single-writer lock (.anda-nexus-writer.lock) in $D, and
 # wiping/writing under a live server risks corruption or divergence.
-# Re-checked under the writer lock immediately before the wipe; each
-# host invocation also re-checks it in connect().
-check_server_stopped() {
-  if [ -e "$D/.anda-nexus-writer.lock" ]; then
+# Acquire that very lockfile atomically (create_new via noclobber)
+# BEFORE the wipe and hold it across it: a mere existence check
+# immediately before rm -rf is a check-then-delete race — a server
+# starting between check and wipe would have its lockfile and DB
+# deleted beneath it, and bootstrap's create_new would then succeed
+# concurrently on the same path. Holding the created lockfile across
+# the wipe excludes server startup for the whole check+wipe; it is
+# released immediately before bootstrap, whose own create_new in
+# connect() then re-acquires it atomically (a server winning that
+# instant makes bootstrap fail closed, never run concurrently).
+SERVER_LOCK_HELD=0
+acquire_server_lock() {
+  mkdir -p "$D"
+  if ! ( set -C; : > "$D/.anda-nexus-writer.lock" ) 2>/dev/null; then
     echo "ERROR: $D/.anda-nexus-writer.lock present — pilot server appears running; stop it before re-running run-pilot.sh" >&2
     return 1
   fi
-  return 0
+  printf '%s\n' "$$" > "$D/.anda-nexus-writer.lock"
+  SERVER_LOCK_HELD=1
+}
+release_server_lock() {
+  if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
+    rm -f "$D/.anda-nexus-writer.lock"
+    SERVER_LOCK_HELD=0
+  fi
 }
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so verify
@@ -177,8 +224,9 @@ check_classes_ordered() {
 }
 
 echo "=== wipe + bootstrap ==="
-check_server_stopped
-rm -rf "$D"; mkdir -p "$D"
+acquire_server_lock
+find "$D" -mindepth 1 -maxdepth 1 ! -name '.anda-nexus-writer.lock' -exec rm -rf -- {} +
+release_server_lock
 $H bootstrap --db "$D"
 
 echo "=== actor concepts ==="
