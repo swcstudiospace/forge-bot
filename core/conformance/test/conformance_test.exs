@@ -233,29 +233,35 @@ defmodule Wanda.ConformanceTest do
   end
 
   # An acknowledgement that is not the one waited for starts nothing, and the step it delayed
-  # still runs after it.
+  # still runs after it. The pending append is the nearest journal.append before the wrong_ack:
+  # the wrong ack itself names a different n, no ack for the pending n intervenes, nothing runs
+  # between that append and the correct ack, and the execution is in the correct ack's own step.
   defp shows?(5, steps) do
     at =
-      Enum.find_index(steps, fn {_event, out} ->
-        Enum.any?(effects([{nil, out}], "error"), &(&1["reason"] == "wrong_ack"))
+      Enum.find_index(steps, fn {event, out} ->
+        event["type"] == "journal.ack" and
+          Enum.any?(effects([{nil, out}], "error"), &(&1["reason"] == "wrong_ack"))
       end)
 
-    pending =
+    pending_at =
       if at do
-        steps
-        |> Enum.take(at)
+        at
+        |> then(&Enum.take(steps, &1))
+        |> Enum.with_index()
         |> Enum.reverse()
-        |> Enum.find_value(fn {_event, out} ->
+        |> Enum.find_value(fn {{_event, out}, index} ->
           case effects([{nil, out}], "journal.append") do
-            [%{"n" => n, "rows" => rows} | _] -> {n, rows}
+            [%{"n" => n, "rows" => rows} | _] -> {index, n, rows}
             _ -> nil
           end
         end)
       end
 
-    case {at, pending} do
-      {at, {n, rows}} when is_integer(at) ->
-        ack_at =
+    case {at, pending_at} do
+      {at, {append_at, n, rows}} when is_integer(at) ->
+        wrong_n = elem(Enum.at(steps, at), 0)["body"]["n"]
+
+        ack_rel =
           Enum.find_index(Enum.drop(steps, at + 1), fn {event, _out} ->
             event["type"] == "journal.ack" and event["body"]["n"] == n
           end)
@@ -263,12 +269,26 @@ defmodule Wanda.ConformanceTest do
         ids =
           for %{"row" => "assistant", "calls" => calls} <- rows, call <- calls, do: call["id"]
 
-        ack_at != nil and ids != [] and
-          effects(Enum.take(steps, at + 1 + ack_at), "tool.execute") == [] and
-          Enum.any?(
-            effects([Enum.at(steps, at + 1 + ack_at)], "tool.execute"),
-            &Enum.all?(ids, fn id -> Enum.any?(&1["calls"] || [], &(&1["id"] == id)) end)
-          )
+        acked_between? =
+          Enum.any?(Enum.slice(steps, (append_at + 1)..(at - 1)//1), fn {event, _out} ->
+            event["type"] == "journal.ack" and event["body"]["n"] == n
+          end)
+
+        ran_between? =
+          effects(Enum.slice(steps, (append_at + 1)..(at + 1 + (ack_rel || 0) - 1)//1), "tool.execute") !=
+            []
+
+        exec_ids =
+          if ack_rel,
+            do:
+              Enum.flat_map(
+                effects([Enum.at(steps, at + 1 + ack_rel)], "tool.execute"),
+                &Enum.map(&1["calls"] || [], fn call -> call["id"] end)
+              ),
+            else: []
+
+        wrong_n != n and not acked_between? and ack_rel != nil and ids != [] and
+          exec_ids != [] and Enum.all?(exec_ids, &(&1 in ids)) and not ran_between?
 
       _ ->
         false
@@ -287,28 +307,83 @@ defmodule Wanda.ConformanceTest do
       not is_nil(result_at) and not is_nil(input_row_at) and input_row_at > result_at
   end
 
-  defp shows?(7, steps), do: Enum.any?(rows(steps), &(&1["row"] == "note"))
+  # Tied to the resume path: an open with resume and on_result, a note before the model
+  # answers, and the turn ending after it (07b/07c), not any note anywhere.
+  defp shows?(7, steps) do
+    open_at =
+      Enum.find_index(steps, fn {event, _out} ->
+        event["type"] == "open" and event["body"]["resume"] == true and
+          event["body"]["on_result"] == true
+      end)
 
+    note_at =
+      if open_at,
+        do:
+          Enum.find_index(Enum.with_index(steps), fn {{_event, out}, index} ->
+            index > open_at and Enum.any?(rows([{nil, out}]), &(&1["row"] == "note"))
+          end)
+
+    not is_nil(open_at) and not is_nil(note_at) and
+      not Enum.any?(Enum.slice(steps, (open_at + 1)..note_at//1), fn {event, _out} ->
+        event["type"] == "model.done"
+      end) and
+      Enum.any?(Enum.drop(steps, note_at + 1), fn {_event, out} ->
+        has?(out, "turn.end")
+      end)
+  end
+
+  # Tied to one hook: the nearest preceding before_tool invoke for this id (accepted, no
+  # same-id answer since), its args are what the nearest preceding model.done asked, the
+  # rewrite differs, and the first later execution of this id runs the rewritten args.
   defp shows?(8, steps) do
     indexed = Enum.with_index(steps)
 
-    Enum.any?(indexed, fn {{event, _out}, hook_at} ->
+    Enum.any?(indexed, fn {{event, out}, hook_at} ->
       body = event["body"]
+      id = body["id"]
 
-      asked_before =
-        for {{asked_event, _}, at} <- indexed, at < hook_at, asked_event["type"] == "model.done",
-            call <- asked_event["body"]["calls"] || [], call["id"] == body["id"],
-            do: call["args"]
+      invoke =
+        indexed
+        |> Enum.filter(fn {{_e, o}, at} ->
+          at < hook_at and
+            Enum.any?(effects([{nil, o}], "hook.invoke"), &(&1["point"] == "before_tool" and &1["id"] == id))
+        end)
+        |> List.last()
 
-      ran_after =
-        for {{_event, _}, at} <- indexed, at > hook_at,
-            exec <- effects([elem(Enum.at(steps, at), 1) |> then(&{nil, &1})], "tool.execute"),
-            call <- exec["calls"] || [],
-            do: {call["id"], call["args"]}
+      with true <- event["type"] == "hook.result" and is_map(body["args"]) and is_binary(id),
+           {{_ie, invoke_out}, invoke_at} <- invoke,
+           invoke_body <- Enum.find(effects([{nil, invoke_out}], "hook.invoke"), &(&1["id"] == id)),
+           true <- invoke_body["args"] != body["args"],
+           false <-
+             Enum.any?(Enum.slice(steps, (invoke_at + 1)..(hook_at - 1)//1), fn {e, _o} ->
+               e["type"] == "hook.result" and e["body"]["id"] == id
+             end),
+           false <- Enum.any?(effects([{nil, out}], "error"), &(&1["reason"] == "unknown_call")),
+           asked <-
+             indexed
+             |> Enum.filter(fn {{e, _o}, at} -> at < invoke_at and e["type"] == "model.done" end)
+             |> List.last()
+             |> then(fn
+               {{e, _o}, _at} ->
+                 e["body"]["calls"] |> List.wrap() |> Enum.find(&(&1["id"] == id)) |> Map.get("args")
 
-      event["type"] == "hook.result" and is_map(body["args"]) and
-        Enum.any?(asked_before, &(&1 != body["args"])) and
-        {body["id"], body["args"]} in ran_after
+               _ ->
+                 nil
+             end),
+           true <- asked == invoke_body["args"],
+           first_exec <-
+             indexed
+             |> Enum.drop_while(fn {_s, at} -> at <= hook_at end)
+             |> Enum.find_value(nil, fn {{_e, o}, _at} ->
+               effects([{nil, o}], "tool.execute")
+               |> Enum.find_value(nil, fn exec ->
+                 Enum.find(exec["calls"] || [], &(&1["id"] == id))
+               end)
+             end) do
+        first_exec["args"] == body["args"]
+      else
+        _ -> false
+      end
     end)
   end
 
@@ -355,7 +430,26 @@ defmodule Wanda.ConformanceTest do
   # An assistant row with no calls list is not a row to skip: it breaks the pairing.
   defp paired?([%{"row" => "assistant"} | _rest]), do: false
 
+  # A result with no preceding assistant in this stream is unpaired (SPEC 5.2 (1));
+  # leading results for an open's unfinished calls are dropped before this check.
+  defp paired?([%{"row" => "result"} | _rest]), do: false
+
   defp paired?([_row | rest]), do: paired?(rest)
+
+  defp after_unfinished(steps, journalled) do
+    Enum.find_value(steps, journalled, fn {event, _out} ->
+      unfinished = event["body"]["unfinished"]
+
+      if event["type"] == "open" and is_list(unfinished) and unfinished != [] do
+        ids = Enum.map(unfinished, & &1["id"])
+        prefix = Enum.take(journalled, length(ids))
+
+        if Enum.map(prefix, & &1["id"]) == ids and
+             Enum.all?(prefix, &(&1["row"] == "result")),
+           do: Enum.drop(journalled, length(ids))
+      end
+    end)
+  end
   defp paired?([]), do: true
 
   # Plays events that are too large or too many to record, and gives what answers the last one.
@@ -461,7 +555,7 @@ defmodule Wanda.ConformanceTest do
       assert Enum.all?(ends, &(&1.body["reason"] in @reasons))
 
       journalled = rows(steps(name))
-      assert paired?(journalled), "a call without its one result"
+      assert paired?(after_unfinished(steps(name), journalled)), "a call without its one result"
 
       # SPEC 5.2 (7): a turn that ended does not end on a result.
       assert List.last(journalled)["row"] != "result"

@@ -284,11 +284,21 @@ defmodule Wanda.Session do
         unknown_call_retry(%{state | core: core}, body, events)
 
       {:ok, effects, core} ->
-        # An unknown_call refusal may arrive with other effects; handle it the same way
-        # rather than dropping the hook answer on the floor (which would deadlock the core).
+        # An unknown_call may arrive with other effects: run those effects first, then
+        # retry the hook answer, so no effect in the batch is dropped.
         if type == "hook.result" and
              Enum.any?(effects, &match?(%{type: "error", body: %{"reason" => "unknown_call"}}, &1)) do
-          unknown_call_retry(%{state | core: core}, body, events)
+          {state, more} =
+            Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
+              if match?(%{type: "error", body: %{"reason" => "unknown_call"}}, effect) do
+                {state, more}
+              else
+                {state, next} = effect(effect.type, effect.body, state)
+                {state, more ++ next}
+              end
+            end)
+
+          unknown_call_retry(state, body, events ++ more)
         else
           {state, more} =
             Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
@@ -306,14 +316,35 @@ defmodule Wanda.Session do
 
   # The pending hook is kept for the retry, so its id survives a second refusal; a retry that
   # is already the canonical stop shape would only be refused again, so it is dropped.
-  defp unknown_call_retry(state, body, events) do
-    retry = refused_stop(state, body)
+  defp unknown_call_retry(state, body, events), do: retry_hook_stop(state, body, events)
 
-    if retry != body do
-      drive(state, [{"hook.result", retry} | events])
-    else
-      Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
-      drive(state, events)
+  # Retry in the pending point's shape; if that is the refused body itself, the pending
+  # point is stale relative to the core, so retry once in the other shape (id toggled),
+  # with pending cleared so a further refusal cannot loop between the two shapes. Only
+  # when neither shape differs is the answer dropped (and pending cleared here, inside
+  # drive, so finished/3 cannot revive a stale id).
+  defp retry_hook_stop(state, body, events) do
+    retry = refused_stop(state, body)
+    alt = alt_stop(body, retry)
+
+    cond do
+      retry != body ->
+        drive(state, [{"hook.result", retry} | events])
+
+      alt != nil ->
+        drive(%{state | pending_hook: nil}, [{"hook.result", alt} | events])
+
+      true ->
+        Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
+        drive(%{state | pending_hook: nil}, events)
+    end
+  end
+
+  defp alt_stop(body, retry) do
+    cond do
+      is_binary(retry["id"]) -> %{"stop" => true}
+      valid_id?(body["id"]) -> %{"id" => body["id"], "stop" => true}
+      true -> nil
     end
   end
 
@@ -326,8 +357,7 @@ defmodule Wanda.Session do
 
   defp refused(state, "hook.result", body, _reason, events) do
     Logger.warning("session #{state.id}: the core refused a hook answer, answering as stopped")
-    retry = refused_stop(state, body)
-    if retry == body, do: drive(state, events), else: drive(state, [{"hook.result", retry} | events])
+    retry_hook_stop(state, body, events)
   end
 
   # A stop answer in the shape the pending point takes. The id is the pending hook's own,
@@ -343,11 +373,11 @@ defmodule Wanda.Session do
         _other -> {nil, nil}
       end
 
-    # The pending id came from the core's own hook.invoke, already within its contract, so
-    # it is carried as-is rather than re-validated here.
+    # Pending and body ids cross the same trust boundary: both are validated the same way,
+    # wherever the pending id was recorded from.
     id =
       cond do
-        point == :before_tool and is_binary(pending_id) and pending_id != "" -> pending_id
+        point == :before_tool and valid_id?(pending_id) -> pending_id
         point == :before_tool and valid_id?(body["id"]) -> body["id"]
         true -> nil
       end
@@ -579,8 +609,8 @@ defmodule Wanda.Session do
           %{"stop" => true}
       end
 
-    # The core takes an answer about a call only under that call's id.
-    body = if point == :before_tool and id, do: Map.put(body, "id", id), else: body
+    # The core takes an answer about a call only under that call's (valid) id.
+    body = if point == :before_tool and valid_id?(id), do: Map.put(body, "id", id), else: body
     sent = {point, id, token}
     state = drive(%{state | pending_hook: sent}, [{"hook.result", body}])
     # The answer is spent once the core has taken it, unless a newer hook has taken its
@@ -604,8 +634,16 @@ defmodule Wanda.Session do
   defp finished(:hook, point, answer, state) when is_atom(point),
     do: finished(:hook, {point, nil}, answer, state)
 
-  defp finished(:hook, _meta, answer, state),
-    do: finished(:hook, {:before_tool, nil}, answer, state)
+  # An unrecognised meta invents no point: answer for the actual pending hook, or fail
+  # visibly in the log and send nothing rather than a before_tool answer with no id.
+  defp finished(:hook, _meta, answer, state) do
+    case state.pending_hook do
+      {_point, _id, _token} = meta -> finished(:hook, meta, answer, state)
+      _other ->
+        Logger.error("session #{state.id}: a hook finished with unrecognised metadata and no pending hook")
+        state
+    end
+  end
 
   # Records what a call came to, and gives the event that tells the core.
   defp answered(state, id, result) do
