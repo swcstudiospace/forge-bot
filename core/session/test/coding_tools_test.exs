@@ -316,4 +316,43 @@ defmodule Forge.CodingToolsTest do
     assert {:error, "not_found: " <> _} = tool(context, "job_poll", %{"job" => "job-none"})
     assert {:error, "the arguments of job_kill" <> _} = tool(context, "job_kill", %{})
   end
+
+  # Waits on a job, and gives the content with what was passed on as it came.
+  defp watched(context, job, timeout, messages) do
+    test = self()
+    args = %{"job" => job, "timeout_ms" => timeout}
+    call = %{id: "w#{System.unique_integer([:positive])}", name: "job_wait", args: args}
+    reply = %{"role" => "assistant", "text" => "", "calls" => []}
+    call = Map.put(call, :context, Tools.context(call, messages ++ [reply], context.opts))
+
+    {:ok, content} =
+      Tools.run(call, fn {name, data} -> send(test, {name, data}) end, context.opts)
+
+    result = %{"role" => "tool", "name" => "job_wait", "status" => "ok", "content" => content}
+    {content, messages ++ [reply, result]}
+  end
+
+  defp passed_on(seen \\ "") do
+    receive do
+      {"stdout", data} -> passed_on(seen <> data)
+    after
+      0 -> seen
+    end
+  end
+
+  test "output that is passed on while a job runs is passed on once", context do
+    command = "printf 'a\\342\\202'; while [ ! -e go ]; do sleep 0.05; done; printf '\\254b\\342'"
+    assert {:ok, %{"job" => job}, _} = tool(context, "job_start", %{"command" => command})
+
+    {first, messages} = watched(context, job, 1_000, [])
+    assert first["state"] == "running"
+    put(context, "go", "")
+    {second, _messages} = watched(context, job, 30_000, messages)
+
+    assert second["state"] == "exited"
+    # The character that the first look cut is passed on whole, once. The half one that the job
+    # ended on is passed on as it is.
+    assert passed_on() == <<"a€b", 0xE2>>
+    assert first["stdout"] <> second["stdout"] == "a€b\uFFFD"
+  end
 end

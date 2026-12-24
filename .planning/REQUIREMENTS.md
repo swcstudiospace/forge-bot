@@ -42,8 +42,8 @@
 - [x] **TOOL-01**: File read, write, list and search work in the guest with limits and clear errors
 - [x] **TOOL-02**: Edits are rejected when the file changed or the lines were never shown
 - [x] **TOOL-03**: Shell commands and background jobs stream output and are killed as a process group on timeout or cancel
-- [ ] **TOOL-04**: Every tool declares its effect class, and batch scheduling and plan mode derive from it
-- [ ] **TOOL-05**: External actions are denied and risky ones ask by default, failing closed
+- [x] **TOOL-04**: Every tool declares its effect class, and batch scheduling and plan mode derive from it
+- [x] **TOOL-05**: External actions are denied and risky ones ask by default, failing closed
 
 ### Session Provider and Space
 
@@ -111,7 +111,7 @@
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Done |
 | EXEC-01, EXEC-02 | 7 | Done |
 | TOOL-01, TOOL-02, TOOL-03 | 8 | Complete |
-| TOOL-04, TOOL-05 | 9 | Pending |
+| TOOL-04, TOOL-05 | 9 | Complete |
 | EXEC-03, EXEC-04 | 10 | Pending |
 | SP-01, SP-02 | 11 | Pending |
 | CTX-01, CTX-02 | 12 | Pending |

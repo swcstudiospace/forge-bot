@@ -4,9 +4,11 @@ defmodule Forge.Host do
   The sessions of one host, and the way in to them.
 
   Options: `name` (an atom), `root` (the directory of the sessions), `core` (from
-  `Forge.Core.command/1`), `tools`, `max_model_calls`, `provider`, `executor`, `approver` and
-  `hooks` (each `{module, opts}`), `hook_points`, and the limits below with their defaults.
-  `max_journal_bytes` bounds what one session keeps.
+  `Forge.Core.command/1`), `tools`, `max_model_calls`, `provider`, `executor`, `approver`,
+  `questioner`, `policy` and `hooks` (each `{module, opts}`), `hook_points`, and the limits below
+  with their defaults. `max_journal_bytes` bounds what one session keeps. Without an approver
+  every call that asks is refused, without a questioner no question is answered, and without a
+  policy each tool keeps the decision that it declares.
   """
 
   use Supervisor
@@ -18,6 +20,8 @@ defmodule Forge.Host do
     max_model_calls: 50,
     max_journal_bytes: 268_435_456,
     approver: {Forge.Host.Refuse, nil},
+    questioner: {Forge.Host.Silent, nil},
+    policy: nil,
     hooks: {nil, nil},
     hook_points: [],
     max_failures: 5,
@@ -40,6 +44,14 @@ defmodule Forge.Host do
 
     @impl true
     def approve?(_call, _opts), do: false
+  end
+
+  defmodule Silent do
+    @moduledoc "The questioner when none is configured: no one is there to answer."
+    @behaviour Forge.Questioner
+
+    @impl true
+    def ask(_question, _opts), do: {:error, "no operator is there to answer"}
   end
 
   @doc false
@@ -92,6 +104,18 @@ defmodule Forge.Host do
 
   @spec resume(atom(), String.t()) :: :ok | {:error, term()}
   def resume(host, session), do: with_session(host, session, :resume)
+
+  @doc """
+  Puts a session in plan mode, where only what reads runs, or takes it out again. It holds at once,
+  for every call that has not started, and after a restart. A question that is open for an approval
+  is refused when plan mode starts. A call or a job that is already running is not ended.
+  """
+  @spec mode(atom(), String.t(), :work | :plan) :: :ok | {:error, term()}
+  def mode(host, session, mode) when mode in [:work, :plan] do
+    with :ok <- valid_session(session), do: call(host, session, {:mode, Atom.to_string(mode)})
+  end
+
+  def mode(_host, _session, _mode), do: {:error, :invalid_mode}
 
   @doc """
   Starts a session again that was given up or that could not be started. A journal that is damaged

@@ -35,12 +35,22 @@ elixir_test(
     tests = ["test/guest_session_test.exs"],
 )
 
+# The policy, plan mode and questions, through the host and the core (Phase 9).
+elixir_test(
+    name = "policy_session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:forge_core"],
+    tests = ["test/policy_session_test.exs"],
+)
+
 elixir_test(
     name = "format_test",
     size = "small",
     data = [
         "test/coding_tools_test.exs",
         "test/guest_session_test.exs",
+        "test/policy_session_test.exs",
         "test/session_test.exs",
     ],
     tests = ["//toolchain:format_check.exs"],

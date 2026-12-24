@@ -57,7 +57,7 @@ A path is relative to the work tree and at most 4,096 bytes. It is cleaned by it
 
 ## The host's tools
 
-`Forge.Executor.Guest` offers the model the tools below. `Forge.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does: an approval is of the command's text, not of the files that it runs.
+`Forge.Executor.Guest` offers the model the tools below. `Forge.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does: an approval is of the command's text, not of the files that it runs. The operator's rules replace any of these decisions, and plan mode runs only the reads ([HOST.md](HOST.md#policy-plan-mode-and-questions)).
 
 | Tool | Arguments | What it does |
 |---|---|---|
@@ -95,4 +95,3 @@ A call that the session cancels has its command killed, and so has one whose tas
 - `resume`, which replays frames after a dropped connection, comes with a connection that can drop (Phase 10).
 - Nothing wakes a session when a job ends (the inbox of SPEC section 8.3).
 - The planner that decides edits is proved to end without panicking, like the rest of the core; that it accepts only shown lines is tested, not proved. That no path leaves the work tree is the executor's `os.Root`, not a proof.
-- Effect classes beyond each tool's own declaration, deny and ask rules and plan mode are Phase 9.

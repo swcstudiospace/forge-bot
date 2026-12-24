@@ -23,7 +23,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
 - [x] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [x] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
-- [ ] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
+- [x] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
 - [ ] **Phase 10: Forge's own machine** - Kata guest per session under Nomad
 - [ ] **Phase 11: Session Provider adapter** - First real task from KanbanOS or the Space
 - [ ] **Phase 12: Context and compaction** - Sessions longer than the window
@@ -140,7 +140,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 **Success Criteria** (what must be TRUE):
   1. An external action is refused without approval, and also when the policy cannot be read
   2. Plan mode cannot write, execute or delegate writes
-**Plans**: TBD
+**Plans**: 1 plan (09-01)
 
 #### Phase 10: Forge's own machine
 **Goal**: A guest per session, scheduled by a single-node Nomad
@@ -319,7 +319,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 | 6. OTP host and journal | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 9. Policy and approvals | v2.0 | 0/TBD | Not started | - |
+| 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 10. Forge's own machine | v2.0 | 0/TBD | Not started | - |
 | 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |

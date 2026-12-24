@@ -10,6 +10,8 @@ defmodule Forge.Executor.Guest.Text do
   @shown_line 2_000
   # The longest text that is looked for forgivingly.
   @forgiven_lines 1_000
+  # The most line comparisons that one forgiving search may cost.
+  @compare_budget 4_000_000
 
   @enforce_keys [:bom, :lines]
   defstruct @enforce_keys
@@ -43,7 +45,7 @@ defmodule Forge.Executor.Guest.Text do
     size = byte_size(part) - 1
 
     case part do
-      <<content::binary-size(size), ?\r>> -> {content, "\r\n"}
+      <<content::binary-size(^size), ?\r>> -> {content, "\r\n"}
       content -> {content, "\n"}
     end
   end
@@ -148,10 +150,13 @@ defmodule Forge.Executor.Guest.Text do
   Where the lines of `old` are in `lines`, if they are there once when white space at the ends of
   lines is not compared, or once with one same indentation more or less than `old` has. Gives the
   first line counted from 0, how many lines and what to do to each new line to fit the indentation.
+
+  `:too_costly` says that even the rarest line of `old` is in so many places that looking at each
+  would take too long.
   """
   @spec find([binary()], binary()) ::
           {:ok, non_neg_integer(), pos_integer(), (binary() -> {:ok, binary()} | :error)}
-          | {:error, :not_found | :ambiguous}
+          | {:error, :not_found | :ambiguous | :too_costly}
   def find(lines, old) do
     wanted = old |> lines() |> Enum.map(&String.trim_trailing/1)
     count = length(wanted)
@@ -160,16 +165,40 @@ defmodule Forge.Executor.Guest.Text do
       {:error, :not_found}
     else
       lines = Enum.map(lines, &String.trim_trailing/1)
-      same = fn tail -> if List.starts_with?(tail, wanted), do: &{:ok, &1} end
 
-      case search(lines, same, 0, []) do
-        {:error, :not_found} -> indented(lines, wanted, count)
-        found -> counted(found, count)
+      with {:ok, starts} <- starts(lines, wanted, count) do
+        same = fn tail -> if List.starts_with?(tail, wanted), do: &{:ok, &1} end
+
+        case search(starts, lines, 0, same, []) do
+          {:error, :not_found} -> indented(starts, lines, wanted, count)
+          found -> counted(found, count)
+        end
       end
     end
   end
 
-  defp indented(lines, wanted, count) do
+  # The places where `old` can start at all. Either way of matching needs every line to be the same
+  # but for the white space before it, so only the places of one line of `old` need to be looked
+  # at: its rarest one.
+  defp starts(lines, wanted, count) do
+    bare = Enum.map(lines, &String.trim_leading/1)
+    seen = Enum.frequencies(bare)
+
+    {anchor, offset} =
+      wanted
+      |> Enum.with_index()
+      |> Enum.reject(fn {line, _index} -> line == "" end)
+      |> Enum.map(fn {line, index} -> {String.trim_leading(line), index} end)
+      |> Enum.min_by(fn {line, _index} -> Map.get(seen, line, 0) end)
+
+    if Map.get(seen, anchor, 0) * count > @compare_budget do
+      {:error, :too_costly}
+    else
+      {:ok, for({^anchor, at} <- Enum.with_index(bare), at >= offset, do: at - offset)}
+    end
+  end
+
+  defp indented(starts, lines, wanted, count) do
     # The first line with text says by how much each window is indented.
     index = Enum.find_index(wanted, &(&1 != ""))
     want = Enum.at(wanted, index)
@@ -184,23 +213,26 @@ defmodule Forge.Executor.Guest.Text do
       end
     end
 
-    lines |> search(shifted, 0, []) |> counted(count)
+    starts |> search(lines, 0, shifted, []) |> counted(count)
   end
 
-  # Looks at each tail of the lines in turn, without copying them, and stops at a second match.
-  defp search(_tail, _match, _at, [_, _ | _]), do: {:error, :ambiguous}
+  # Looks at the tail of the lines at each start in turn, without copying them, and stops at a
+  # second match. The starts are in order.
+  defp search(_starts, _tail, _at, _match, [_, _ | _]), do: {:error, :ambiguous}
 
-  defp search([], _match, _at, found) do
+  defp search([], _tail, _at, _match, found) do
     case found do
       [{at, fit}] -> {:ok, at, fit}
       [] -> {:error, :not_found}
     end
   end
 
-  defp search([_line | rest] = tail, match, at, found) do
+  defp search([start | starts], tail, at, match, found) do
+    tail = Enum.drop(tail, start - at)
+
     case match.(tail) do
-      nil -> search(rest, match, at + 1, found)
-      fit -> search(rest, match, at + 1, [{at, fit} | found])
+      nil -> search(starts, tail, start, match, found)
+      fit -> search(starts, tail, start, match, [{start, fit} | found])
     end
   end
 

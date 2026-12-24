@@ -122,14 +122,18 @@ defmodule Forge.Executor.Guest.Commands do
         guest(opts),
         "job_wait",
         fields,
-        nothing(),
-        collect(emit),
+        Map.put(nothing(), "cut", %{"stdout" => "", "stderr" => ""}),
+        live(emit),
         [timeout: timeout + @answer_margin_ms] ++ extra
       )
 
     case answer do
       {:ok, state} ->
         running = state["state"] == "running" or state["more"]
+        # With no look to come, what was held of a cut character is passed on as it is.
+        unless running,
+          do: for({name, held} <- output["cut"], held != "", do: emit.({name, held}))
+
         {stdout, stdout_next} = chunk(output["stdout"], state["stdout_next"], running)
         {stderr, stderr_next} = chunk(output["stderr"], state["stderr_next"], running)
 
@@ -182,6 +186,21 @@ defmodule Forge.Executor.Guest.Commands do
       tail = binary_part(data, size - count, count)
       match?({:incomplete, "", _rest}, :unicode.characters_to_binary(tail))
     end)
+  end
+
+  # As `collect/1`, for a job. A character that a piece cuts is not passed on until the rest of it
+  # comes: the next look reads it again, so a half that was passed on would be seen twice.
+  defp live(emit) do
+    fn name, data, output ->
+      pending = output["cut"][name] <> data
+      held = cut_bytes(pending)
+      now = binary_part(pending, 0, byte_size(pending) - held)
+      if now != "", do: emit.({name, now})
+
+      output
+      |> Map.update!(name, &[&1, data])
+      |> put_in(["cut", name], binary_part(pending, byte_size(pending) - held, held))
+    end
   end
 
   defp nothing, do: %{"stdout" => [], "stderr" => []}
