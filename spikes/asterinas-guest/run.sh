@@ -34,6 +34,9 @@ docker save -o "$work/guest.tar" forge-spk02-guest:1
 chmod 644 "$work/guest.tar"
 docker build -q -t forge-spk02-host:1 "$here/host"
 
+# Results left by an earlier run must never pass for this one's.
+rm -f "$work/out/results.log"
+# --rm also removes the anonymous volume that holds the guests' containerd state.
 docker run --rm --name forge-spk02 --privileged --network none \
   --memory 16g --shm-size 8g --pids-limit 4096 \
   --tmpfs /run -v /var/lib/forge-kata \

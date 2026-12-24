@@ -58,6 +58,7 @@ fi
 ctr_ images import /spike/guest.tar >/dev/null
 
 qemus() { pgrep -fc 'qemu.*sandbox-forge-' || true; }
+shims() { pgrep -fc 'containerd-shim-kata-v2 .*-id forge-' || true; }
 remove() {
   ctr_ task kill -s SIGKILL "$1" >/dev/null 2>&1 || true
   sleep 1
@@ -68,6 +69,10 @@ check() { # check LABEL GUEST SCRIPT
   local out status=0
   out=$(ctr_ task exec --exec-id "x$RANDOM$RANDOM" "$2" sh -c "$3" 2>&1) || status=$?
   record "$status" "$1: $(printf '%s' "$out" | tail -n 4 | tr '\n' ' ' | cut -c1-300)"
+}
+
+nothing_left() { # nothing_left WHAT COUNT
+  record "$([[ $2 -eq 0 ]] && echo 0 || echo 1)" "$1 left after stop: $2"
 }
 
 executor_tests='cd /tmp && TMPDIR=$1 /executor.test -test.count=1 -test.v -test.skip Formatted -test.timeout=120s >/tmp/exec.log 2>&1
@@ -89,8 +94,11 @@ for kernel in asterinas qemu; do
     record "$status" "start $id: $((($(date +%s%N) - since) / 1000000)) ms"
     if [[ $status -eq 0 ]]; then started+=("$id"); else remove "$id"; fi
   done
+  # The same counts must reach zero after the stop, so they are checked while they cannot be.
   running=$(qemus)
   record "$([[ $running -eq ${#guests[@]} ]] && echo 0 || echo 1)" "guests running at once: $running"
+  running=$(shims)
+  record "$([[ $running -eq ${#guests[@]} ]] && echo 0 || echo 1)" "Kata shims running: $running"
 
   for id in "${started[@]}"; do
     check "kernel in $id" "$id" 'uname -srm'
@@ -113,8 +121,11 @@ $executor_tests"
 
   for id in "${guests[@]}"; do remove "$id"; done
   sleep 2
-  left=$(qemus)
-  record "$([[ $left -eq 0 ]] && echo 0 || echo 1)" "guests left after stop: $left"
+  # A clean stop leaves no VM, no shim and no record in containerd.
+  nothing_left "guest VMs" "$(qemus)"
+  nothing_left "Kata shims" "$(shims)"
+  nothing_left "tasks" "$(ctr_ task list -q | wc -l)"
+  nothing_left "containers" "$(ctr_ container list -q | wc -l)"
 done
 
 exit "$failed"
