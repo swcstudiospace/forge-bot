@@ -4,11 +4,16 @@ package executor
 
 import (
 	"bytes"
+	"encoding/base64"
+	"fmt"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -60,7 +65,9 @@ func TestAReadByLinesGivesWholeLines(t *testing.T) {
 		{map[string]any{"from_line": 6}, "", 0, 5, true, false},
 		// Only whole lines fit in the limit.
 		{map[string]any{"from_line": 1, "limit": 10}, "one\ntwo\r\n", 2, 5, false, false},
-		{map[string]any{"from_line": 1, "limit": 3}, "one", 1, 5, false, true},
+		{map[string]any{"from_line": 1, "limit": 2}, "on", 1, 5, false, true},
+		// Only the line's end does not fit, so the line is not cut.
+		{map[string]any{"from_line": 1, "limit": 3}, "one", 1, 5, false, false},
 	} {
 		got := read("a", c.fields)
 		if string(got.Data) != c.data || got.Lines != c.lines || got.Total != c.total || got.EOF != c.eof ||
@@ -188,6 +195,165 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	} {
 		if r, _, _ := h.ask("bad", "search", *request); code(r) != want {
 			t.Errorf("%v: %+v", *request, r)
+		}
+	}
+}
+
+func TestAWriteThatHappenedIsAnsweredThoughItsDirectoryIsNotSynced(t *testing.T) {
+	sync := syncDir
+	// Restored after the server has ended, as cleanups run last first.
+	t.Cleanup(func() { syncDir = sync })
+	syncDir = func(*os.File) error { return syscall.EINVAL }
+	h := greeted(t)
+
+	r, _, _ := h.ask("w", "write", map[string]any{
+		"path": "a", "expect_hash": absent, "data_b64": base64.StdEncoding.EncodeToString([]byte("new")),
+	})
+	if written := result[writeResult](t, r); written.Hash != hashOf("new") {
+		t.Fatalf("%+v", written)
+	}
+	if data, err := os.ReadFile(filepath.Join(h.dir, "a")); err != nil || string(data) != "new" {
+		t.Fatalf("%q %v", data, err)
+	}
+}
+
+func TestAReplacedFileKeepsItsModeButNoSetIDBit(t *testing.T) {
+	h := greeted(t)
+	file(t, h.dir, "a", "old")
+	path := filepath.Join(h.dir, "a")
+	kept := 0o750 | fs.ModeSticky
+	if err := os.Chmod(path, kept|fs.ModeSetuid|fs.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	r, _, _ := h.ask("w", "write", map[string]any{
+		"path": "a", "expect_hash": hashOf("old"), "data_b64": base64.StdEncoding.EncodeToString([]byte("new")),
+	})
+	result[writeResult](t, r)
+	if info, err := os.Stat(path); err != nil || info.Mode() != kept {
+		t.Fatalf("%v %v", info.Mode(), err)
+	}
+}
+
+func TestAPathThatNamesADirectoryIsNotWrittenAsAFile(t *testing.T) {
+	h := greeted(t)
+	for _, path := range []string{"dir/", "dir/."} {
+		r, _, _ := h.ask("w", "write", map[string]any{"path": path, "expect_hash": absent, "data_b64": ""})
+		if code(r) != "not_a_file" {
+			t.Fatalf("%s: %+v", path, r)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(h.dir, "dir")); !os.IsNotExist(err) {
+		t.Fatalf("something was made: %v", err)
+	}
+	// A stat takes no limit, not even an empty one.
+	if r, _, _ := h.ask("s", "stat", map[string]any{"path": ".", "limit": 0}); code(r) != "bad_request" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAPathIsNotTakenForTheReasonItFailed(t *testing.T) {
+	var logged bytes.Buffer
+	output := log.Writer()
+	t.Cleanup(func() { log.SetOutput(output) })
+	log.SetOutput(&logged)
+	h := greeted(t)
+
+	// A link to itself, named as the refusal of a path that leaves the tree is worded.
+	if err := os.Symlink("path escapes", filepath.Join(h.dir, "path escapes")); err != nil {
+		t.Fatal(err)
+	}
+	if r, _, _ := h.ask("r", "read", map[string]any{"path": "path escapes"}); code(r) != "internal" {
+		t.Fatalf("%+v", r)
+	}
+	if !strings.Contains(logged.String(), "path escapes") {
+		t.Fatalf("the error was not logged: %q", logged.String())
+	}
+}
+
+func TestAListThatIsCutGivesTheFirstNames(t *testing.T) {
+	h := greeted(t)
+	for i := range 200 {
+		file(t, h.dir, fmt.Sprintf("f%03d", i), "")
+	}
+	r, _, _ := h.ask("l", "list", map[string]any{"path": ".", "limit": 3})
+	listed := result[listResult](t, r)
+	names := []string{}
+	for _, one := range listed.Entries {
+		names = append(names, one.Name)
+	}
+	if !slices.Equal(names, []string{"f000", "f001", "f002"}) || !listed.Truncated {
+		t.Fatalf("%v %+v", names, listed)
+	}
+}
+
+func TestANameThatIsNotUTF8IsLeftOutAndCounted(t *testing.T) {
+	h := greeted(t)
+	file(t, h.dir, "good", "wanda\n")
+	file(t, h.dir, "bad\xff", "wanda\n")
+	file(t, h.dir, "dir\xff/inside", "wanda\n")
+
+	r, _, _ := h.ask("l", "list", map[string]any{"path": "."})
+	if listed := result[listResult](t, r); len(listed.Entries) != 1 || listed.Entries[0].Name != "good" ||
+		listed.Skipped != 2 || listed.Truncated {
+		t.Fatalf("%+v", listed)
+	}
+	r, _, _ = h.ask("s", "search", map[string]any{"pattern": "wanda"})
+	if found := result[searchResult](t, r); len(found.Files) != 1 || found.Files[0].Path != "good" || found.Skipped != 2 {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestASearchOfAGitDirectoryLooksInIt(t *testing.T) {
+	h := greeted(t)
+	file(t, h.dir, ".git/config", "wanda\n")
+	file(t, h.dir, ".git/modules/sub/.git/config", "wanda\n")
+
+	r, _, _ := h.ask("s", "search", map[string]any{"pattern": "wanda", "path": ".git"})
+	if found := result[searchResult](t, r); len(found.Files) != 1 || found.Files[0].Path != ".git/config" {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestASearchPassesOnlySoManyEntries(t *testing.T) {
+	entries := maxSearchEntries
+	t.Cleanup(func() { maxSearchEntries = entries })
+	// The tree's root, "a" and "b".
+	maxSearchEntries = 3
+	h := greeted(t)
+	file(t, h.dir, "a", "wanda\n")
+	file(t, h.dir, "b", "wanda\n")
+
+	search := func(glob string) searchResult {
+		t.Helper()
+		r, _, _ := h.ask("s", "search", map[string]any{"pattern": "wanda", "glob": glob})
+		return result[searchResult](t, r)
+	}
+	if found := search(""); len(found.Files) != 2 || found.Truncated {
+		t.Fatalf("%+v", found)
+	}
+	// Files that the glob does not take count too.
+	file(t, h.dir, "c", "wanda\n")
+	if found := search("*.none"); len(found.Files) != 0 || !found.Truncated {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestStagingFilesThatWereLeftAreSwept(t *testing.T) {
+	dir := t.TempDir()
+	left := ".wanda-" + strings.Repeat("0a", 12) + ".tmp"
+	file(t, dir, left, "half")
+	file(t, dir, "sub/"+left, "half")
+	file(t, dir, ".wanda-notes.tmp", "the user's own")
+	server, err := New(dir, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	server.sweep()
+	for name, stays := range map[string]bool{left: false, "sub/" + left: false, ".wanda-notes.tmp": true} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); (err == nil) != stays {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
