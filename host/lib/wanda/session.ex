@@ -359,12 +359,21 @@ defmodule Wanda.Session do
 
   defp effect("model.request", %{"nudge" => nudge}, state) do
     %{provider: {provider, opts}} = state.config
-    context = Projection.context(state.projection)
+    projection = state.projection
     session = self()
 
-    emit = fn delta -> GenServer.call(session, {:delta, delta}, :infinity) end
+    # Context is built in the task, not the session process, so scanning it cannot block input.
+    emit = fn delta -> emit_call(session, {:delta, delta}) end
 
-    {start_task(state, :model, nil, fn -> provider.reply(context, nudge, emit, opts) end), []}
+    work = fn -> provider.reply(Projection.context(projection), nudge, emit, opts) end
+    {start_task(state, :model, nil, work), []}
+  end
+
+  # Bounded, and a dead or busy session drops the piece instead of crashing the task.
+  defp emit_call(session, message) do
+    GenServer.call(session, message, 35_000)
+  catch
+    :exit, _reason -> :ok
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
@@ -420,17 +429,15 @@ defmodule Wanda.Session do
   defp execute(call, %{config: %{executor: {executor, opts}}} = state) do
     request = call |> request() |> Map.put(:session, state.id)
     session = self()
-    emit = fn output -> GenServer.call(session, {:output, output}, :infinity) end
+    projection = state.projection
+    emit = fn output -> emit_call(session, {:output, output}) end
 
-    # What an executor makes of the context runs in the task, where it can be slow or fail.
-    messages =
-      if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3),
-        do: Projection.context(state.projection)
-
+    # Context building and executor.context/3 run in the task (under the tool timeout), never
+    # in the session process, so a slow scan cannot block input/cancel/etc.
     start_task(state, :tool, call["id"], fn ->
       request =
-        if messages,
-          do: Map.put(request, :context, executor.context(request, messages, opts)),
+        if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3),
+          do: Map.put(request, :context, executor.context(request, Projection.context(projection), opts)),
           else: request
 
       executor.run(request, emit, opts)
@@ -613,10 +620,13 @@ defmodule Wanda.Session do
   end
 
   # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
+  # Framing overhead per journal entry (length+CRC, seq/parent/at, kind/id and wrapper keys).
+  @frame_overhead 512
+
   defp kept?(state, content) do
     case json_size(content) do
       nil -> false
-      size -> size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes
+      size -> size <= @max_kept and state.journal.size + size + @frame_overhead <= state.config.max_journal_bytes
     end
   end
 

@@ -57,8 +57,10 @@ defmodule Wanda.Host do
   @id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @max_content 1_048_576
   @wait_ms 5_000
-  # Longer than the 30 s that a session may wait for one step of its core.
-  @call_ms 40_000
+  # Well longer than a 30 s core step plus a slow journal commit/load, so legitimate slow
+  # loads do not surface as spurious :interrupted/:restarting.
+  @call_ms 180_000
+  @frame_overhead 512
 
   defmodule Refuse do
     @moduledoc "The approver when none is configured: it refuses."
@@ -86,7 +88,15 @@ defmodule Wanda.Host do
   end
 
   @impl true
-  def init(config) do
+  def init(opts_or_config) do
+    # Validation lives here so a direct init/1 or child-spec start cannot bypass it.
+    config =
+      case opts_or_config do
+        opts when is_list(opts) -> config(opts)
+        %{} = given -> config(Map.to_list(Map.drop(given, [:registry, :events, :sessions, :ends_turn])))
+        _other -> refuse("options are a keyword list")
+      end
+
     File.mkdir_p!(config.root)
 
     children = [
@@ -290,11 +300,25 @@ defmodule Wanda.Host do
          do: refuse("tools named twice: #{inspect(twice)}")
   end
 
+  @tool_keys ~w(name class decision interruptible ends_turn required description parameters)
+
   defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do
-    name?(name) and Map.get(tool, "decision", "ask") in @decisions and
+    # Only keys the core/provider know, all JSON-encodable; description/parameters, when
+    # present, must be of the shape declarations use, else first turn would fail per-call.
+    Map.keys(tool) -- @tool_keys == [] and json?(tool) and
+      (not Map.has_key?(tool, "description") or is_binary(tool["description"])) and
+      (not Map.has_key?(tool, "parameters") or is_map(tool["parameters"])) and
+      name?(name) and Map.get(tool, "decision", "ask") in @decisions and
       is_boolean(Map.get(tool, "interruptible", false)) and
       is_boolean(Map.get(tool, "ends_turn", false)) and
       names?(Map.get(tool, "required", []))
+  end
+
+  defp json?(value) do
+    JSON.encode!(value)
+    true
+  rescue
+    _error -> false
   end
 
   defp tool?(_other), do: false
@@ -322,8 +346,20 @@ defmodule Wanda.Host do
   defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
     case Map.fetch(config, :work_tree) do
       {:ok, tree} ->
-        if inside?(Path.expand(path), Path.expand(tree)) or inside?(resolve(path), resolve(tree)),
-          do: refuse("the policy file #{path} is inside the work tree #{tree}")
+        resolved_path = resolve(path)
+        resolved_tree = resolve(tree)
+
+        cond do
+          # Fail closed: an unresolved (looped/over-long) link cannot be shown outside.
+          resolved_path == :unresolved or resolved_tree == :unresolved ->
+            refuse("cannot resolve the policy file #{path} or work tree #{tree} for symlink loops")
+
+          inside?(Path.expand(path), Path.expand(tree)) or inside?(resolved_path, resolved_tree) ->
+            refuse("the policy file #{path} is inside the work tree #{tree}")
+
+          true ->
+            :ok
+        end
 
       :error ->
         with {Wanda.Executor.Guest, opts} <- config.executor,
@@ -337,18 +373,30 @@ defmodule Wanda.Host do
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
 
-  # The path with its symbolic links followed, as far as it exists.
+  # The path with its symbolic links followed, as far as it exists; :unresolved on a loop.
+  # Remaining components are kept after a link (its target may be relative, with ..).
   defp resolve(path, links \\ 40) do
     [top | parts] = path |> Path.expand() |> Path.split()
+    resolve_parts(top, parts, links)
+  end
 
-    Enum.reduce(parts, top, fn part, dir ->
-      next = Path.join(dir, part)
+  defp resolve_parts(dir, [], _links), do: dir
 
-      case File.read_link(next) do
-        {:ok, target} when links > 0 -> resolve(Path.expand(target, dir), links - 1)
-        _no_link -> next
-      end
-    end)
+  defp resolve_parts(dir, [part | rest], links) do
+    next = Path.join(dir, part)
+
+    case File.read_link(next) do
+      {:ok, target} when links > 0 ->
+        expanded = Path.expand(target, dir)
+        [top | parts] = Path.split(expanded)
+        resolve_parts(top, parts ++ rest, links - 1)
+
+      {:ok, _target} ->
+        :unresolved
+
+      _no_link ->
+        resolve_parts(next, rest, links)
+    end
   end
 
   defp config!(host) do
@@ -381,7 +429,8 @@ defmodule Wanda.Host do
   # The size is worked out once: the session needs it to see whether its journal has room.
   defp sized(content) do
     case byte_size(JSON.encode!(content)) do
-      size when size <= @max_content -> {:ok, size}
+      # Include estimated framed-entry overhead so the journal_full boundary is not optimistic.
+      size when size <= @max_content -> {:ok, size + @frame_overhead}
       _larger -> {:error, :invalid_content}
     end
   rescue

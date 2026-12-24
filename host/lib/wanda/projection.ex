@@ -73,7 +73,17 @@ defmodule Wanda.Projection do
   rescue
     # Only the kind of the error is logged: its message can hold what the session holds.
     error ->
-      Logger.error("a journal does not add up to a session: #{inspect(error.__struct__)}")
+      kind =
+        case error do
+          %_{__struct__: struct} -> inspect(struct)
+          _other -> "non-exception"
+        end
+
+      Logger.error("a journal does not add up to a session: #{kind}")
+      {:error, :corrupt}
+  catch
+    kind, _reason ->
+      Logger.error("a journal does not add up to a session: #{kind}")
       {:error, :corrupt}
   end
 
