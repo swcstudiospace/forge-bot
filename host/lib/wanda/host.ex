@@ -323,10 +323,23 @@ defmodule Wanda.Host do
 
   # The tools write anywhere in the work tree, so rules kept there are the model's to change.
   defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
+    if not is_binary(path), do: refuse("the policy file's path must be a string")
+
     case Map.fetch(config, :work_tree) do
-      {:ok, tree} ->
-        if inside?(Path.expand(path), Path.expand(tree)) or inside?(resolve(path), resolve(tree)),
-          do: refuse("the policy file #{path} is inside the work tree #{tree}")
+      {:ok, tree} when is_binary(tree) ->
+        # A link inside the tree on the way to the file would let the tools point it elsewhere.
+        {resolved, passed} = resolve(path)
+        {real_tree, _passed} = resolve(tree)
+
+        if inside?(Path.expand(path), Path.expand(tree)) or
+             Enum.any?([resolved | passed], &inside?(&1, real_tree)),
+           do:
+             refuse(
+               "the policy file #{path} is inside the work tree #{tree}, or reached through it"
+             )
+
+      {:ok, _other} ->
+        refuse("work_tree must be a path")
 
       :error ->
         with {Wanda.Executor.Guest, opts} <- config.executor,
@@ -340,30 +353,33 @@ defmodule Wanda.Host do
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
 
-  # The path with its symbolic links followed, as far as it exists. `..` is taken after the links
-  # before it, as the kernel takes it, so `Path.expand/1` is not used here.
+  # The path with its symbolic links followed, as far as it exists, and every link passed on the
+  # way. `..` is taken after the links before it, as the kernel takes it, so `Path.expand/1` is not
+  # used here.
   defp resolve(path) do
     [top | parts] = path |> Path.absname() |> Path.split()
-    follow(top, parts, 40)
+    follow(top, parts, 40, [])
   end
 
   # `dir` has had its links followed, so its parent is the real one.
-  defp follow(dir, [], _links), do: dir
-  defp follow(dir, ["." | rest], links), do: follow(dir, rest, links)
-  defp follow(dir, [".." | rest], links), do: follow(Path.dirname(dir), rest, links)
+  defp follow(dir, [], _links, passed), do: {dir, passed}
+  defp follow(dir, ["." | rest], links, passed), do: follow(dir, rest, links, passed)
 
-  defp follow(dir, [part | rest], links) do
+  defp follow(dir, [".." | rest], links, passed),
+    do: follow(Path.dirname(dir), rest, links, passed)
+
+  defp follow(dir, [part | rest], links, passed) do
     next = Path.join(dir, part)
 
     case File.read_link(next) do
       {:ok, target} when links > 0 ->
         case Path.split(target) do
-          ["/" | parts] -> follow("/", parts ++ rest, links - 1)
-          parts -> follow(dir, parts ++ rest, links - 1)
+          ["/" | parts] -> follow("/", parts ++ rest, links - 1, [next | passed])
+          parts -> follow(dir, parts ++ rest, links - 1, [next | passed])
         end
 
       _no_link ->
-        follow(next, rest, links)
+        follow(next, rest, links, passed)
     end
   end
 

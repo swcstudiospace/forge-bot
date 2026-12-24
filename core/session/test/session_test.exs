@@ -802,6 +802,11 @@ defmodule Wanda.SessionTest do
     # Same, through a relative symlink target containing "..".
     File.ln_s!("../tree/sub", Path.join(context.root, "x/link_rel"))
     via_rel_dotdot = {Wanda.Policy.JsonFile, Path.join(context.root, "x/link_rel/../policy.json")}
+    # A link inside the tree leads out again, so the tools could point it elsewhere.
+    File.mkdir_p!(Path.join(context.root, "safe"))
+    File.ln_s!(Path.join(context.root, "safe"), Path.join(tree, "out"))
+    File.ln_s!(Path.join(tree, "out"), Path.join(context.root, "via"))
+    through_tree = {Wanda.Policy.JsonFile, Path.join(context.root, "via/policy.json")}
 
     assert %{restart: :temporary} = Wanda.Session.child_spec([])
 
@@ -818,6 +823,8 @@ defmodule Wanda.SessionTest do
           {[policy: inside, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_rel_dotdot, work_tree: tree], ~r/inside the work tree/},
+          {[policy: through_tree, work_tree: tree], ~r/inside the work tree/},
+          {[policy: inside, work_tree: nil], ~r/work_tree must be a path/},
           {[policy: inside, executor: guest], ~r/give work_tree/},
           {[tools: tools() ++ [hd(tools())]], ~r/tools named twice: \["write"\]/}
         ] do

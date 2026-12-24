@@ -172,7 +172,11 @@ defmodule Wanda.Session do
         {:ok, result} ->
           result
 
-        _unanswered ->
+        # It had crashed by then, which is said as a crash, not as running out of time.
+        {:exit, _reason} ->
+          :crashed
+
+        nil ->
           Logger.warning("session #{state.id}: a #{kind} task ran out of time")
           {:error, late(state, kind, meta)}
       end
