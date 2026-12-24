@@ -1,0 +1,16 @@
+canisters:
+  - name: forge-attestation
+    build:
+      steps:
+        - type: script
+          command: ./build-canister.sh
+
+networks:
+  - name: local
+    mode: managed
+
+environments:
+  - name: local
+    network: local
+    canisters:
+      - forge-attestation
