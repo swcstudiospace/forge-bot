@@ -140,17 +140,19 @@ pub enum AttestError {
     Transient(String),
 }
 
-/// F-45: map a structured canister rejection to a delivery outcome.
-/// Transient canister states (delisted, quota/global cap reached,
-/// inconclusive reconcile) leave the entry pending — they may clear
-/// without any local change, so they must never burn attempts toward
-/// quarantine. Only submission-intrinsic rejections are Permanent.
+/// F-45/F-68: map a structured canister rejection to a delivery outcome.
+/// Transient canister states (delisted, inconclusive reconcile) leave
+/// the entry pending — they may clear without any local change, so they
+/// must never burn attempts toward quarantine. Quota/global-cap
+/// rejections never clear on their own (reviewer counts and the global
+/// total are monotonic, with no decrement path), so they are `Counted`
+/// like delivery errors: each burns one attempt and quarantines at the
+/// cap, recoverable via `reset`, instead of wedging the queue head at
+/// attempts=0 forever. Only submission-intrinsic rejections are Permanent.
 fn classify_attest_error(e: &AttestError) -> FailureKind {
     match e {
-        AttestError::NotAllowlisted
-        | AttestError::QuotaExceeded
-        | AttestError::GlobalCapExceeded
-        | AttestError::Transient(_) => FailureKind::Transient,
+        AttestError::NotAllowlisted | AttestError::Transient(_) => FailureKind::Transient,
+        AttestError::QuotaExceeded | AttestError::GlobalCapExceeded => FailureKind::Counted,
         AttestError::InvalidInput(_) | AttestError::CallerMismatch => FailureKind::Permanent,
     }
 }
@@ -2488,11 +2490,14 @@ mod tests {
         ] {
             assert_eq!(classify_delivery_error(msg), FailureKind::Counted, "{msg}");
         }
-        // F-45: structured canister rejections — transient states never
-        // burn attempts; only submission-intrinsic ones are Permanent.
+        // F-45/F-68: structured canister rejections — transient states
+        // (delisted, inconclusive reconcile) never burn attempts;
+        // quota/global-cap are terminal/monotonic, so Counted (burn
+        // attempts, quarantine at cap, resettable); only
+        // submission-intrinsic ones are Permanent.
         assert_eq!(classify_attest_error(&AttestError::NotAllowlisted), FailureKind::Transient);
-        assert_eq!(classify_attest_error(&AttestError::QuotaExceeded), FailureKind::Transient);
-        assert_eq!(classify_attest_error(&AttestError::GlobalCapExceeded), FailureKind::Transient);
+        assert_eq!(classify_attest_error(&AttestError::QuotaExceeded), FailureKind::Counted);
+        assert_eq!(classify_attest_error(&AttestError::GlobalCapExceeded), FailureKind::Counted);
         assert_eq!(classify_attest_error(&AttestError::Transient("x".into())), FailureKind::Transient);
         assert_eq!(classify_attest_error(&AttestError::InvalidInput("x".into())), FailureKind::Permanent);
         assert_eq!(classify_attest_error(&AttestError::CallerMismatch), FailureKind::Permanent);

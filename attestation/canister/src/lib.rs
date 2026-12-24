@@ -150,8 +150,11 @@ fn anchor_walk_ties(
 /// F-45: structured `attest` rejection reasons returned in-band as a
 /// candid `result`, instead of trapping the update call. `Transient`
 /// covers canister-side states that clear on their own or on retry
-/// (delisting is `NotAllowlisted`, quota/global cap exhaustion, an
-/// inconclusive reconcile); `InvalidInput`/`CallerMismatch` describe
+/// (delisting is `NotAllowlisted`, an inconclusive reconcile);
+/// `QuotaExceeded`/`GlobalCapExceeded` are terminal (counts are
+/// monotonic, no decrement path) and the outbox counts them toward
+/// quarantine like delivery errors (F-68);
+/// `InvalidInput`/`CallerMismatch` describe
 /// the submission itself. Clients must treat `Transient` rejections as
 /// retryable (entry stays pending), never as poison.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
@@ -1181,9 +1184,9 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
     // take_while stops at the first key below it), never collect the
     // whole map — a 1M-entry log with a corrupt tip must not O(n)-collect
     // in memory on every reconcile. Cost is proportional to the pruned
-    // suffix, not the log. DEDUP is keyed by hash string, so its value
-    // filter cannot range by index; collect only matching keys (bounded
-    // by the pruned count, not the whole map) instead of every key.
+    // suffix, not the log. DEDUP (below) is likewise bounded by the
+    // pruned suffix: its keys are recomputed from the removed entries.
+    let mut removed: Vec<Attestation> = Vec::new();
     LOG.with(|l| {
         let keys: Vec<u64> = l
             .borrow()
@@ -1193,11 +1196,9 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
             .map(|(k, _)| *k)
             .collect();
         for k in keys {
-            if l
-                .borrow()
-                .get(&k)
-                .is_some_and(|e| is_corrupt_record(k, &e))
-            {
+            let entry = l.borrow().get(&k);
+            if entry.as_ref().is_some_and(|e| is_corrupt_record(k, e)) {
+                removed.push(entry.unwrap());
                 let _ = l.borrow_mut().remove(&k);
             }
         }
@@ -1214,15 +1215,22 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
             let _ = c.borrow_mut().remove(&k);
         }
     });
+    // F-70: DEDUP is keyed by hash string, so filtering the whole map
+    // by packed index made reconcile cost O(total distinct entries) on
+    // every call. Recompute each removed entry's dedup key instead —
+    // cost O(pruned suffix) — and remove only a promise still naming a
+    // pruned index (a torn sentinel record recomputes to a key that
+    // simply misses, an O(1) no-op).
     DEDUP.with(|d| {
-        let keys: Vec<String> = d
-            .borrow()
-            .iter()
-            .filter(|(_, v)| dedup_log_index(*v) >= keep)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in keys {
-            let _ = d.borrow_mut().remove(&k);
+        for e in &removed {
+            let k = dedup_key(&entry_input(e), &e.attested_by);
+            if d
+                .borrow()
+                .get(&k)
+                .is_some_and(|v| dedup_log_index(v) >= keep)
+            {
+                let _ = d.borrow_mut().remove(&k);
+            }
         }
     });
     if checkpoint_anchor().0 > keep {
@@ -1600,6 +1608,17 @@ fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str
         // later retries do not heal again.
         let current = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
         let healed = healed_reviewer_count(current, packed);
+        // F-69: guard the COUNTED rewrite (and the heal insert before
+        // it) against a corrupt/legacy reviewer total at/near 2^31 —
+        // `dedup_packed_value` asserts packability and would trap on
+        // every retry after the healed count persisted. Return the
+        // structured Transient rejection (F-33) before any write.
+        let will_rewrite = !dedup_is_counted(packed) && dedup_counted_total(packed) > 0;
+        if will_rewrite && !dedup_packable(dedup_idx, healed) {
+            return Err(AttestError::Transient(format!(
+                "attest: healed reviewer total {healed} overflows dedup packing; refusing heal"
+            )));
+        }
         if healed != current {
             REVIEWER_COUNTS.with(|m| {
                 m.borrow_mut()
@@ -3134,6 +3153,40 @@ mod tests {
         assert_eq!(healed_reviewer_count(5, counted), 5);
         assert_eq!(healed_reviewer_count(3, counted), 5);
         assert_eq!(healed_reviewer_count(5, 2), 5);
+    }
+
+    #[test]
+    fn prune_corrupt_tail_dedup_bounded_by_removed_entries() {
+        // F-70: DEDUP pruning must follow the removed corrupt LOG
+        // entries (recomputed keys), not filter the whole DEDUP map;
+        // kept entries' promises survive.
+        reset_test_state();
+        let e0 = record_at(0, 100, genesis_root());
+        let mut e1 = record_at(1, 101, root_of(&e0));
+        let e2 = record_at(2, 102, root_of(&e0));
+        let key0 = dedup_key(&entry_input(&e0), &e0.attested_by);
+        let key1 = dedup_key(&entry_input(&e1), &e1.attested_by);
+        let key2 = dedup_key(&entry_input(&e2), &e2.attested_by);
+        e1.log_index = 99; // corrupt (index mismatch), fields intact
+        let root0 = root_of(&e0);
+        LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            let _ = l.insert(0, e0);
+            let _ = l.insert(1, e1);
+            let _ = l.insert(2, e2);
+        });
+        DEDUP.with(|d| {
+            let mut d = d.borrow_mut();
+            let _ = d.insert(key0.clone(), dedup_packed_value(0, 1));
+            let _ = d.insert(key1.clone(), dedup_packed_value(1, 1));
+            let _ = d.insert(key2.clone(), dedup_packed_value(2, 1));
+        });
+        prune_corrupt_tail_beyond(Some(0), root0);
+        assert!(LOG.with(|l| l.borrow().get(&1)).is_none(), "corrupt tail pruned");
+        assert!(LOG.with(|l| l.borrow().get(&2)).is_some(), "non-corrupt entry kept");
+        assert!(DEDUP.with(|d| d.borrow().get(&key1)).is_none(), "pruned entry's promise removed");
+        assert!(DEDUP.with(|d| d.borrow().get(&key0)).is_some(), "kept entry's promise survives");
+        assert!(DEDUP.with(|d| d.borrow().get(&key2)).is_some(), "non-corrupt entry's promise survives");
     }
 
     #[test]

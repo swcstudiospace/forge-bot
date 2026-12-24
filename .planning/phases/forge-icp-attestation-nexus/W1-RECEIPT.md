@@ -65,6 +65,14 @@
 > this PR introduces. W1 exit remains NOT receipted and merge remains
 > blocked as Phase-0/W1 proof until that drill is executed and
 > receipted here. See `attestation/drill/findings-fresh-install.md`.
+>
+> **Round-13 (F-64):** still NOT executed or receipted at reviewed HEAD
+> `a6161ad975340f5aa52d849f6dc4278c2e655b9e`. Explicit `(vec principal)`
+> init/candid decode, empty/anonymous/management controller rejection,
+> fail-closed allowlist, `set_reviewer_allowed`, submit/flush/verify on
+> a real replica remain unproven; host tests plus the historical
+> pre-fix transcript do not prove that path. Do not merge as
+> W1/Phase-0 proof until that drill is run and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

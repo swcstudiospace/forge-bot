@@ -42,9 +42,11 @@ it also refuses compiler/toolchain-redirection env such as `RUSTFLAGS`/`RUSTC_WR
 redirection, walks only repo-local path components so symlinked system prefixes
 (macOS `/tmp`, `/home`, Nix/Homebrew) still build, uses an
 unpredictable tmp name, and honors an optional `FORGE_ATTESTATION_WASM_SHA256` pin, F-1/F-42/F-43).
-`attest` returns `result nat64 : AttestError` (F-45): `NotAllowlisted`/`QuotaExceeded`/
-`GlobalCapExceeded`/`Transient` are retryable (the outbox leaves the entry pending
-without burning delivery attempts); only `InvalidInput`/`CallerMismatch` are permanent.
+`attest` returns `result nat64 : AttestError` (F-45/F-68): `NotAllowlisted`/
+`Transient` are retryable (the outbox leaves the entry pending without burning
+delivery attempts); `QuotaExceeded`/`GlobalCapExceeded` are terminal/monotonic,
+so they are Counted (burn one attempt per flush, quarantine at the cap,
+resettable); only `InvalidInput`/`CallerMismatch` are permanent.
 Build the outbox likewise with `cargo build --locked --release -p forge-attestation-outbox` (F-12).
 
 ## Deployment & bootstrap (F-24)
@@ -129,6 +131,16 @@ principal explicitly, per the install command above.
 > this session (no replica/network run); merge remains blocked as
 > Phase-0/W1 proof until that fresh-install re-drill is executed and
 > receipted — do not cite host unit tests as that proof.
+>
+> Round-13 (F-64): still NOT executed or receipted at reviewed HEAD
+> `a6161ad975340f5aa52d849f6dc4278c2e655b9e` in this review-fix session
+> (no replica run). Explicit `(vec principal)` init/candid decode,
+> empty/anonymous/management controller rejection, fail-closed
+> allowlist, `set_reviewer_allowed`, and submit/flush/verify on a real
+> replica remain unproven; host tests and the historical pre-fix
+> transcript do not prove that path. Do not merge as W1/Phase-0 proof
+> until that drill is run and receipted here.
+>
 > Round-12 (F-26): still NOT executed or receipted at reviewed HEAD
 > `b4317ea83a04ba81c7eb4d713e772a0569b92f10` in this session (no
 > replica/network run available; shell execution disabled); merge

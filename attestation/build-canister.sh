@@ -21,7 +21,7 @@ export CARGO_TARGET_DIR
 # pinning alone does not cover a swapped toolchain/wrapper. PATH itself
 # cannot be refused (it finds the tools), so the resolved tools are
 # additionally refused when they live inside this tree or /tmp.
-for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS LINKER CC CXX AR; do
+for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS LINKER CC CXX AR PYTHONPATH PYTHONHOME; do
   if [ -n "${!_v:-}" ]; then
     echo "build-canister.sh: ${_v} from the environment is refused (compiler/toolchain-redirection supply-chain risk); unset it and rebuild" >&2
     exit 1
@@ -40,12 +40,55 @@ if [ -n "${RUSTUP_HOME:-}" ] && [ "$RUSTUP_HOME" != "${HOME}/.rustup" ]; then
   echo "build-canister.sh: RUSTUP_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
   exit 1
 fi
-# F-42/F-58/F-59: refuse .cargo/config redirection
+# F-42/F-58/F-59/F-66: refuse .cargo/config redirection
 # (linker/rustc/rustflags/target) everywhere Cargo reads it: every
 # ancestor of this tree up to /, plus $CARGO_HOME (default
-# $HOME/.cargo) — checking only ./ and ../ missed both.
+# $HOME/.cargo) — checking only ./ and ../ missed both. Parse real
+# TOML (tomllib) so quoted keys ("rustc-wrapper" = ...), dotted keys,
+# and inline tables (build = { rustflags = [...] }) — all valid and
+# deserialized identically by Cargo — cannot evade the check the way
+# they evaded a line-anchored grep.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "build-canister.sh: python3 is required (no unsafe fallback); refusing to build" >&2
+  exit 1
+fi
 _refuse_cargo_config() {
-  if [ -f "$1" ] && grep -Eq '^[[:space:]]*((linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target)[[:space:]]*=|(build|target)[.][A-Za-z0-9_.-]*[[:space:]]*=)' "$1"; then
+  [ -f "$1" ] || return 0
+  if ! python3 -I - "$1" <<'PYEOF'
+import re, sys
+path = sys.argv[1]
+raw = open(path, "rb").read()
+text = raw.decode("utf-8", "replace")
+banned = {"linker", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustflags"}
+def walk(node, in_build=False):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            lk = k.lower()
+            if lk in banned:
+                return True
+            if lk == "target" and (in_build or isinstance(v, str)):
+                return True
+            if walk(v, in_build or lk == "build"):
+                return True
+    elif isinstance(node, list):
+        return any(walk(v, in_build) for v in node)
+    return False
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+if tomllib is not None:
+    try:
+        data = tomllib.loads(text)
+    except Exception:
+        sys.exit(1)
+    if walk(data):
+        sys.exit(1)
+elif re.search(r'(?m)(?:^|[{,])\s*(?:[A-Za-z0-9_-]+\s*\.\s*)?["\']?(?:linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target)["\']?\s*(?:\.|=)', text):
+    sys.exit(1)
+sys.exit(0)
+PYEOF
+  then
     echo "build-canister.sh: $1 sets a linker/rustc/rustflags/target redirection; refusing to build (supply-chain risk)" >&2
     exit 1
   fi
@@ -95,7 +138,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 _VALIDATED_INODES="$(mktemp "${TMPDIR:-/tmp}/forge-build-inodes.XXXXXX")"
 trap 'rm -f "$_VALIDATED_INODES"' EXIT
-python3 - "$_VALIDATED_INODES" <<'PYEOF'
+python3 -I - "$_VALIDATED_INODES" <<'PYEOF'
 import os, sys
 out = sys.argv[1]
 fd = os.open(".", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
@@ -119,7 +162,7 @@ with open(out, "w") as f:
     f.write("\n".join(records) + "\n")
 PYEOF
 cargo build --locked --target wasm32-unknown-unknown --release -p forge-attestation-canister
-python3 - "$_VALIDATED_INODES" <<'PYEOF'
+python3 -I - "$_VALIDATED_INODES" <<'PYEOF'
 import os, sys
 expected_path = sys.argv[1]
 want = []
@@ -159,7 +202,7 @@ if [ -L "$CARGO_TARGET_DIR" ] || [ -L "$WASM_SRC" ]; then
   exit 1
 fi
 if command -v python3 >/dev/null 2>&1; then
-  python3 - ./forge-attestation.wasm <<'PYEOF'
+  python3 -I - ./forge-attestation.wasm <<'PYEOF'
 import hashlib, os, secrets, stat, sys
 dest = sys.argv[1]
 def open_no_follow(parts, flags):
