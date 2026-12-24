@@ -73,21 +73,9 @@ jobs:
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
-      # Rattle publishes no compiler binary. This repository keeps one for the pinned commit as a release
-      # asset, downloaded on every run and checked against the digest below. Without it the job fails, so
-      # it never passes with core/ left out.
+      # The compiler this repository publishes for the pinned commit, checked against its digest. Without
+      # it the job fails, so it never passes with core/ left out.
       - name: Use the Rattle compiler
-        env:
-          # Change this with toolchain/RATTLE_COMMIT, after publishing that compiler.
-          RATTLE_SHA256: "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
-        run: |
-          set -euo pipefail
-          commit="$(git -C .rattle rev-parse --verify HEAD)"
-          asset="https://github.com/${GITHUB_REPOSITORY}/releases/download/rattle-${commit}/rattle-x86_64-linux"
-          compiler="$RUNNER_TEMP/rattle"
-          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$compiler" "$asset"
-          echo "${RATTLE_SHA256}  $compiler" | sha256sum -c -
-          chmod +x "$compiler"
-          toolchain/use-rattle.sh "$compiler"
+        run: toolchain/use-release-rattle.sh "$GITHUB_REPOSITORY"
       # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
       - run: toolchain/test.sh
