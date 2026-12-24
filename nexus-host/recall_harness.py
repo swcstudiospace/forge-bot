@@ -55,14 +55,21 @@ DEFAULT_OFF_CORPUS_PATH = Path.home() / ".forge" / "local-memory.json"
 
 
 def validate_url(url: str) -> None:
-    """Refuse to send the bearer key over cleartext to a non-local host."""
+    """Refuse to send the bearer key anywhere but loopback.
+
+    The pilot server is documented at 127.0.0.1:8094, so an https URL
+    to any other host is a typo (or a redirect target) that would leak
+    the key; loopback-only for both schemes, no URL credentials.
+    """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"invalid --url {url!r}: expected an http(s) URL with a host")
-    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+    if parsed.username or parsed.password:
+        raise ValueError(f"invalid --url {url!r}: credentials in URL are refused")
+    if parsed.hostname not in LOOPBACK_HOSTS:
         raise ValueError(
-            f"refusing to send bearer API key over cleartext http to non-local host "
-            f"{parsed.hostname!r}; use https or a loopback --url")
+            f"refusing to send bearer API key to non-loopback host "
+            f"{parsed.hostname!r}; the pilot server is loopback (http://127.0.0.1:8094)")
 
 
 def check_key_file_permissions(path: str) -> None:
@@ -83,17 +90,27 @@ def load_off_corpus(path=None) -> list:
     yields an empty corpus (today's behaviour); seeded memory planted
     in the store surfaces in OFF hits and fails the verdict.
     """
-    corpus_path = (Path(path) if path else
-                   Path(os.environ.get("FORGE_LOCAL_MEMORY_FILE",
-                                       DEFAULT_OFF_CORPUS_PATH)))
+    # An explicitly supplied path (--off-corpus-file or
+    # $FORGE_LOCAL_MEMORY_FILE) that is absent is a mis-pointed store,
+    # never an honestly-empty one: fail instead of PASSing OFF on zero
+    # queries against real data. Only the unconfigured default may be
+    # absent-as-empty (fresh machine, no local memory store yet).
+    if path:
+        corpus_path, explicit = Path(path), True
+    elif "FORGE_LOCAL_MEMORY_FILE" in os.environ:
+        corpus_path = Path(os.environ["FORGE_LOCAL_MEMORY_FILE"])
+        explicit = True
+    else:
+        corpus_path, explicit = DEFAULT_OFF_CORPUS_PATH, False
     if not corpus_path.is_file():
-        # Absence is an empty corpus; an existing non-file (e.g. a
-        # directory) is a misconfigured store and must FAIL, never be
-        # indistinguishable from absent (which would let OFF pass on
-        # an unexamined path).
         if corpus_path.exists() or corpus_path.is_symlink():
             raise RuntimeError(
                 f"off corpus {corpus_path} exists but is not a file")
+        if explicit:
+            raise RuntimeError(
+                f"off corpus {corpus_path} was explicitly supplied "
+                f"(--off-corpus-file/$FORGE_LOCAL_MEMORY_FILE) but does not exist; "
+                f"refusing to treat a missing store as empty")
         return []
     try:
         text = corpus_path.read_text()
@@ -102,7 +119,43 @@ def load_off_corpus(path=None) -> list:
     data = json.loads(text)
     if not isinstance(data, list):
         raise RuntimeError(f"off corpus {corpus_path} must contain a JSON list")
+    return validate_off_corpus(data, corpus_path)
+
+
+# Explicit off-corpus schema: each entry is an object with a non-empty
+# string `id` and string-valued text/structured fields when present.
+OFF_TEXT_FIELDS = ("text", "subject", "predicate", "object", "name")
+
+
+def validate_off_corpus(data: list, path=None) -> list:
+    for i, p in enumerate(data):
+        where = f"off corpus {path} entry {i}" if path else f"off corpus entry {i}"
+        if not isinstance(p, dict):
+            raise RuntimeError(f"{where} must be an object, got {type(p).__name__}")
+        if not isinstance(p.get("id"), str) or not p.get("id"):
+            raise RuntimeError(f"{where} must have a non-empty string id")
+        for f in OFF_TEXT_FIELDS:
+            if f in p and not isinstance(p[f], str):
+                raise RuntimeError(f"{where} field {f!r} must be a string")
     return data
+
+
+def _off_entry_id(p) -> str:
+    if not isinstance(p, dict) or not isinstance(p.get("id"), str) or not p.get("id"):
+        raise RuntimeError(f"malformed off-corpus entry (missing string id): {p!r}")
+    return p["id"]
+
+
+def _off_haystacks(p) -> list:
+    return [p[f] for f in OFF_TEXT_FIELDS if isinstance(p.get(f), str)]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a 3xx must not re-POST (with the
+    Authorization header) to a different host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def kip(url: str, key: str, command: str) -> dict:
@@ -116,7 +169,8 @@ def kip(url: str, key: str, command: str) -> dict:
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=15) as resp:
             return json.loads(resp.read())
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
             OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -152,7 +206,10 @@ def run_off_query(query: str, corpus: list) -> list:
     m = re.search(r'SEARCH PROPOSITION "([^"]+)"', query)
     if m:
         term = m.group(1)
-        return [p["id"] for p in corpus if term in p.get("text", "")]
+        # Match free text and structured fields (subject/predicate/
+        # object/name): a leaked structured proposition must surface.
+        return [_off_entry_id(p) for p in corpus
+                if any(term in h for h in _off_haystacks(p))]
     if "COUNT" in query and "ASSERTION" in query:
         # Sanity count only: it counts unrelated local entries too, so
         # it must never count as recall surfacing (returning the count
@@ -162,8 +219,11 @@ def run_off_query(query: str, corpus: list) -> list:
     m = re.search(r'name: "([^"]+)"', query)
     if m:
         name = m.group(1)
-        return [p["id"] for p in corpus
-                if name in p.get("text", "") and "must_satisfy" in p.get("text", "")]
+        pred_m = re.search(r'"([^"]+)"\s*,\s*\?', query)
+        pred = pred_m.group(1) if pred_m else "must_satisfy"
+        return [_off_entry_id(p) for p in corpus
+                if any(name in h for h in _off_haystacks(p))
+                and any(pred in h or h == pred for h in _off_haystacks(p))]
     return []
 
 

@@ -41,7 +41,7 @@ cd "$(dirname "$0")"
 # decoded bytes are the big-endian CRC32 (IEEE) of the rest. Shape
 # alone (regex below) accepts checksum-invalid typos; verify the CRC.
 principal_crc_ok() {
-  local joined=${1//-/} acc=0 accbits=0 i c v byte crc=4294967295 n k c2 idx expected
+  local joined=${1//-/} acc=0 accbits=0 i c v byte crc=4294967295 n k c2 idx expected canon="" chunk pos
   local -a bytes=() table=()
   for ((i = 0; i < ${#joined}; i++)); do
     c=${joined:i:1}
@@ -65,6 +65,16 @@ principal_crc_ok() {
   # bits leaves bytes/CRC/acc unchanged but pushes accbits to >=5;
   # such non-canonical text can never match the printed principal.
   [ "$accbits" -lt 5 ] || return 1
+  # Re-encode byte-for-byte: strip hyphens and regroup into canonical
+  # 5-char groups with the canonical final group. Any mis-grouped or
+  # over-padded spelling (e.g. a trailing 'a' shifting the final
+  # group) fails here instead of passing CRC yet mismatching the
+  # canonical principal icp-cli prints.
+  for ((pos = 0; pos < ${#joined}; pos += 5)); do
+    chunk=${joined:pos:5}
+    if [ -n "$canon" ]; then canon="$canon-$chunk"; else canon="$chunk"; fi
+  done
+  [ "$canon" = "$1" ] || return 1
   # Blob (decoded minus the 4-byte CRC) is 0..=29 bytes, so the
   # decoded total is 4..=33 bytes (53 chars max). The 0-byte blob
   # is the management canister (aaaaa-aa); >29 bytes is over-long.
@@ -120,6 +130,18 @@ esac
 # guard at the create site below is stronger than a --help check: it
 # pins the icp-cli build and requires an explicit attestation that
 # that build's --controller is sole-controller, before any spend.
+# Canonical spelling (5-char groups, canonical final group) of a
+# principal in any grouping, or '' for empty input.
+canonical_principal() {
+  local joined=${1//-/} out="" pos chunk
+  joined=${joined,,}
+  for ((pos = 0; pos < ${#joined}; pos += 5)); do
+    chunk=${joined:pos:5}
+    if [ -n "$out" ]; then out="$out-$chunk"; else out="$chunk"; fi
+  done
+  printf '%s' "$out"
+}
+
 verify_sole_controller() {
   local status controllers
   status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID")
@@ -130,12 +152,18 @@ verify_sole_controller() {
   # (including 5-1..4-char forms such as aaaaa-aa, hence '*' not '+'
   # on the middle groups) — or a valid sole controller extracts as
   # empty and the mismatch surfaces only after create has spent.
+  # icp-cli 1.11.0 prints a single-line `Controller: <principal>`
+  # header (singular, possibly indented), other builds a
+  # `Controllers:` block with indented continuations: match both
+  # headers, inline and block forms.
   controllers=$(printf '%s\n' "$status" | awk '
-    /^Controllers?:/ {in_list=1; sub(/^[^:]*:[[:space:]]*/, ""); if (length($0)) print}
-    in_list && /^[[:space:]]/ {print}
-    in_list && /^[^[:space:]]/ && !/^Controllers?:/ {in_list=0}
-  ' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})*(-[a-z0-9]{1,5})?' || true)
-  if [ "$controllers" != "$OVE_PRINCIPAL" ]; then
+    /^[[:space:]]*Controllers?:/ {in_list=1; sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) print; next}
+    in_list && /^[[:space:]]/ {print; next}
+    in_list && /^[^[:space:]]/ {in_list=0}
+  ' | grep -oE '([a-z2-7]{5}(-[a-z2-7]{5})*(-[a-z2-7]{1,5})?|[a-z2-7]{7,53})' || true)
+  # Compare canonical re-encodings, never raw text equality: a
+  # non-canonically grouped/printed spelling must not false-mismatch.
+  if [ "$(canonical_principal "$controllers")" != "$(canonical_principal "$OVE_PRINCIPAL")" ]; then
     echo "REFUSED: controllers are not exactly OVE_PRINCIPAL (got: ${controllers:-<none>})." >&2
     return 1
   fi
@@ -226,9 +254,11 @@ E8S=$(printf '%s\n' "$BALANCE_RAW" | grep -oE 'e8s = [0-9_]+' | sed -E 's/^e8s =
 case $E8S in
   ''|*[!0-9]*) echo "REFUSED: could not parse a numeric e8s balance from ledger reply." >&2; exit 3 ;;
 esac
-# Require at least 2.1 ICP (210_000_000 e8s) before attempting creation.
-if [ "$E8S" -lt 210000000 ]; then
-  echo "REFUSED: Forge account holds $E8S e8s (< 2.1 ICP). Funding (D1) has not landed." >&2
+# Require at least 3 ICP (300_000_000 e8s): `--with-icp 2` converts
+# ~2 ICP via CMC, and the creation fee plus any fees leave the rest
+# as operating float; a bare 2.1 ICP threshold could fail mid-spend.
+if [ "$E8S" -lt 300000000 ]; then
+  echo "REFUSED: Forge account holds $E8S e8s (< 3 ICP; ~2 ICP is converted on create plus the CMC creation fee). Funding (D1) has not landed." >&2
   exit 3
 fi
 

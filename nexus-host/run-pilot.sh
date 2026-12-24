@@ -127,6 +127,27 @@ esac
 if [ -d "$LOG" ]; then
   echo "ERROR: FORGE_NEXUS_LOG=$LOG is an existing directory, not a log file path" >&2; exit 1
 fi
+# $HOME subtrees need more than "under $HOME": a mistyped
+# FORGE_NEXUS_DB=$HOME/.ssh (or $HOME/.cargo, $HOME/.config/...) would
+# pass every guard above and be rm -rf'd. Under $HOME require at
+# least two components below $HOME and refuse any dotfile/sensitive
+# component (e.g. .ssh, .cargo, .gnupg) anywhere in the relative path.
+check_home_path() {
+  case $2 in "$HOME"/*) ;; *) return 0 ;; esac
+  local rel=${2#"$HOME"/} comp
+  local -a _parts=()
+  IFS='/' read -ra _parts <<< "$rel"
+  if [ "${#_parts[@]}" -lt "$3" ]; then
+    echo "ERROR: refusing: $1=$2 is under \$HOME but fewer than $3 levels deep; use a dedicated path such as \$HOME/forge-icp-nexus/db" >&2; exit 1
+  fi
+  for comp in "${_parts[@]}"; do
+    case $comp in
+      .*) echo "ERROR: refusing: $1=$2 contains dotfile/sensitive component '$comp' under \$HOME" >&2; exit 1 ;;
+    esac
+  done
+}
+check_home_path FORGE_NEXUS_DB "$D" 2
+check_home_path FORGE_NEXUS_LOG "$LOG" 2
 mkdir -p "$(dirname "$D")"
 
 # Atomic writer lock held for the whole wipe+bootstrap sequence
@@ -187,6 +208,14 @@ acquire_writer_lock() {
   echo "ERROR: could not acquire writer lock $WRITER_LOCKDIR" >&2; return 1
 }
 release_writer_lock() {
+  # The body below runs in a pipeline subshell (piped to tee), where
+  # SERVER_LOCK_HELD is its own copy; also reclaim a server lockfile
+  # carrying this script's own pid (written by acquire_server_lock).
+  local _spid=""
+  if [ -f "$D/.anda-nexus-writer.lock" ]; then
+    _spid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
+    if [ "$_spid" = "$$" ]; then rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true; fi
+  fi
   if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
     rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true
     SERVER_LOCK_HELD=0
@@ -205,7 +234,10 @@ trap release_writer_lock EXIT
 # active run's log, and a mistyped override truncate an unrelated
 # writable file even though this run then refused to proceed.
 mkdir -p "$(dirname "$LOG")"
-exec > >(tee "$LOG") 2>&1
+# No `exec > >(tee ...)`: process-substitution tee is async and can
+# lose the tail (and race lock release) at exit. The body runs as
+# run_pilot_body piped to tee below; bash waits for tee to flush
+# before the EXIT trap releases any lock.
 
 # The host must run only while the pilot server is stopped: the server
 # holds the single-writer lock (.anda-nexus-writer.lock) in $D, and
@@ -223,12 +255,35 @@ exec > >(tee "$LOG") 2>&1
 SERVER_LOCK_HELD=0
 acquire_server_lock() {
   mkdir -p "$D"
-  if ! ( set -C; : > "$D/.anda-nexus-writer.lock" ) 2>/dev/null; then
-    echo "ERROR: $D/.anda-nexus-writer.lock present — pilot server appears running; stop it before re-running run-pilot.sh" >&2
-    return 1
-  fi
-  printf '%s\n' "$$" > "$D/.anda-nexus-writer.lock"
-  SERVER_LOCK_HELD=1
+  local attempt pid
+  for attempt in 1 2; do
+    if ( set -C; : > "$D/.anda-nexus-writer.lock" ) 2>/dev/null; then
+      printf '%s\n' "$$" > "$D/.anda-nexus-writer.lock"
+      SERVER_LOCK_HELD=1
+      return 0
+    fi
+    # Stale-lock recovery: a crashed holder (SIGKILL skips cleanup)
+    # leaves the pidfile behind. Reclaim only when the recorded pid
+    # is numeric and provably not running; a live pid (possibly a
+    # recycled unrelated process) or unrecognised content refuses.
+    pid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
+    case $pid in
+      ''|*[!0-9]*)
+        echo "ERROR: $D/.anda-nexus-writer.lock present with no recognisable pid (server lock or foreign content) — refusing to remove it; stop the pilot server, then remove the file manually only if no server is running" >&2
+        return 1 ;;
+    esac
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "ERROR: $D/.anda-nexus-writer.lock held by live pid $pid — pilot server appears running; stop it before re-running run-pilot.sh" >&2
+      return 1
+    fi
+    if [ "$attempt" = "2" ]; then
+      echo "ERROR: stale lock $D/.anda-nexus-writer.lock (dead pid $pid) reappeared after reclaim; refusing to proceed" >&2
+      return 1
+    fi
+    echo "WARNING: removing stale server lock $D/.anda-nexus-writer.lock — recorded pid $pid is not running (crashed holder)" >&2
+    rm -f "$D/.anda-nexus-writer.lock"
+  done
+  return 1
 }
 release_server_lock() {
   if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
@@ -242,11 +297,17 @@ release_server_lock() {
 # use. Exact-token match only: C-1 must not match C-10. $3 (optional)
 # is the expected concept name, verifying the name-to-id mapping.
 check_id() {
-  if ! printf '%s\n' "$2" | grep -Eq "(^|[^A-Za-z0-9-])$1([^A-Za-z0-9-]|$)"; then
-    echo "ERROR: expected concept id $1 (exact token) in probe output, got: $2" >&2; exit 1
+  # Anchor to structured probe JSON (everything after the status
+  # line): the id and name must occur as complete JSON strings —
+  # keys or values — never as bare substrings that could match
+  # inside evidence payloads or another concept's fields. Fixed-
+  # string match also avoids regex interpretation of $1.
+  local json=${2#*$'\n'}
+  if ! printf '%s\n' "$json" | grep -Fq -- "\"$1\""; then
+    echo "ERROR: expected concept id \"$1\" (complete JSON string) in probe output, got: $2" >&2; exit 1
   fi
-  if [ -n "${3:-}" ] && ! printf '%s\n' "$2" | grep -Fq -- "$3"; then
-    echo "ERROR: expected concept name '$3' for $1 in probe output, got: $2" >&2; exit 1
+  if [ -n "${3:-}" ] && ! printf '%s\n' "$json" | grep -Fq -- "\"$3\""; then
+    echo "ERROR: expected concept name \"$3\" (complete JSON string) for $1 in probe output, got: $2" >&2; exit 1
   fi
 }
 
@@ -256,15 +317,16 @@ check_id() {
 check_classes_ordered() {
   local ids names
   ids=$(printf '%s\n' "$1" | grep -oE 'C-[0-9]+' | awk '!seen[$0]++' || true)
-  names=$(printf '%s\n' "$1" | grep -oE 'class: [^"]+' | awk '!seen[$0]++' || true)
+  names=$(printf '%s\n' "$1" | grep -oE '"class: [^"]+"' | awk '!seen[$0]++' || true)
   if [ "$ids" != "$(printf 'C-%s\n' 4 5 6 7 8)" ]; then
     echo "ERROR: class concept ids out of order (expected C-4 C-5 C-6 C-7 C-8), got: $ids" >&2; exit 1
   fi
-  if [ "$names" != "$(printf '%s\n' 'class: codebase invariant' 'class: recurring defect pattern' 'class: repo convention' 'class: tooling fact' 'class: gate state')" ]; then
+  if [ "$names" != "$(printf '%s\n' '"class: codebase invariant"' '"class: recurring defect pattern"' '"class: repo convention"' '"class: tooling fact"' '"class: gate state"')" ]; then
     echo "ERROR: class concept names out of order, got: $names" >&2; exit 1
   fi
 }
 
+run_pilot_body() {
 echo "=== wipe + bootstrap ==="
 acquire_server_lock
 find "$D" -mindepth 1 -maxdepth 1 ! -name '.anda-nexus-writer.lock' -exec rm -rf -- {} +
@@ -306,3 +368,5 @@ for i in 1 2 3 4; do
   "$H" probe --db "$D" --as forge --file "$K/$f.kip" --params "$K/seed-$i.params.json"
 done
 echo "=== PILOT RUN DONE ==="
+}
+run_pilot_body 2>&1 | tee "$LOG"

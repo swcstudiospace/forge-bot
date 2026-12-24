@@ -68,7 +68,10 @@ class StructuralHitTests(unittest.TestCase):
         try:
             argv = ["recall_harness.py", "--key-file", path]
             for bad in ([], "x", 42, None):
+                # Mock the off store empty: a real developer store must
+                # not mask the first_result regression with another FAIL.
                 with mock.patch.object(rh, "kip", return_value=bad), \
+                     mock.patch.object(rh, "load_off_corpus", return_value=[]), \
                      mock.patch("sys.argv", argv), \
                      redirect_stdout(io.StringIO()):
                     self.assertEqual(rh.main(), 1, repr(bad))
@@ -77,12 +80,23 @@ class StructuralHitTests(unittest.TestCase):
 
 
 class KipErrorTests(unittest.TestCase):
+    def _opener(self, **kw):
+        op = mock.MagicMock(**kw)
+        return mock.patch.object(urllib.request, "build_opener", return_value=op), op
+
     def test_http_and_url_errors_become_runtime_error(self):
         for exc in (urllib.error.URLError("refused"),
-                    urllib.error.HTTPError("http://x", 500, "err", {}, None)):
-            with mock.patch.object(urllib.request, "urlopen", side_effect=exc):
+                    urllib.error.HTTPError("http://x", 500, "err", {}, None),
+                    urllib.error.HTTPError("http://127.0.0.1:8094/kip", 302, "Redirect", {}, None)):
+            patcher, op = self._opener()
+            op.open.side_effect = exc
+            with patcher:
                 with self.assertRaises(RuntimeError):
                     rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
+
+    def test_redirect_handler_never_follows(self):
+        h = rh._NoRedirectHandler()
+        self.assertIsNone(h.redirect_request(None, None, 307, "", {}, "https://evil.example/"))
 
     def test_non_utf8_response_body_becomes_runtime_error(self):
         # F-84: json.loads on a non-UTF-8 body raises UnicodeDecodeError
@@ -92,7 +106,9 @@ class KipErrorTests(unittest.TestCase):
         resp.read.return_value = b"\xff\xff\xff"
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
-        with mock.patch.object(urllib.request, "urlopen", return_value=resp):
+        patcher, op = self._opener()
+        op.open.return_value = resp
+        with patcher:
             with self.assertRaises(RuntimeError):
                 rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
 
@@ -100,11 +116,14 @@ class KipErrorTests(unittest.TestCase):
 class UrlAndKeyGuardTests(unittest.TestCase):
     def test_validate_url_refuses_cleartext_nonlocal_and_bad_schemes(self):
         for bad in ["http://203.0.113.9:8094", "http://forge.example:8094",
+                    "https://forge.example:8094",
+                    "https://203.0.113.9:8094",
+                    "http://user:pass@127.0.0.1:8094",
                     "ftp://127.0.0.1:8094", "127.0.0.1:8094"]:
             with self.assertRaises(ValueError, msg=bad):
                 rh.validate_url(bad)
         for ok in ["http://127.0.0.1:8094", "http://localhost:8094",
-                   "https://forge.example:8094"]:
+                   "https://127.0.0.1:8094", "https://[::1]:8094"]:
             rh.validate_url(ok)
         with self.assertRaises(ValueError):
             rh.kip("http://203.0.113.9:8094", "k", "FIND(?p.id) WHERE {}")
@@ -126,11 +145,43 @@ class OffCorpusLoadTests(unittest.TestCase):
     def test_missing_store_is_empty_present_store_loads(self):
         import json, os, tempfile
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(rh.load_off_corpus(os.path.join(d, "absent.json")), [])
+            # Explicitly supplied but absent: mis-pointed store, FAIL.
+            with self.assertRaises(RuntimeError):
+                rh.load_off_corpus(os.path.join(d, "absent.json"))
+            # Unconfigured default absent (no env override): empty.
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(rh.load_off_corpus(), [])
             present = os.path.join(d, "corpus.json")
             with open(present, "w") as fh:
                 json.dump(SEEDED, fh)
             self.assertEqual(rh.load_off_corpus(present), SEEDED)
+
+    def test_explicit_env_missing_store_fails(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ,
+                                 {"FORGE_LOCAL_MEMORY_FILE": os.path.join(d, "gone.json")}):
+                with self.assertRaises(RuntimeError):
+                    rh.load_off_corpus()
+
+    def test_malformed_entry_fails_cleanly_not_keyerror(self):
+        import json, os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "corpus.json")
+            with open(p, "w") as fh:
+                json.dump([{"text": "canonical_order must_satisfy x"}], fh)
+            with self.assertRaises(RuntimeError):
+                rh.load_off_corpus(p)
+        with self.assertRaises(RuntimeError):
+            rh.run_off_query(rh.QUERIES[0], [{"text": "canonical_order"}])
+
+    def test_structured_entry_surfaces_in_off_queries(self):
+        entry = [{"id": "P-1",
+                  "subject": "canonical_order (Cosmo trading data layer)",
+                  "predicate": "must_satisfy", "object": "total order"}]
+        surfaced = [rh.run_off_query(q, entry) for q in rh.QUERIES]
+        self.assertIn(["P-1"], surfaced)
+        self.assertTrue(any(surfaced))
 
     def _main_with_off_corpus(self, entries):
         import io, json, os, tempfile
