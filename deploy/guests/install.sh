@@ -321,15 +321,17 @@ mv "$token_file.new" "$token_file"
 
 step "a guest of each kernel, through Nomad"
 NOMAD_TOKEN=$token
+# The token reaches curl through a pipe: every account can read a process's arguments.
+asked() { api -H @<(printf 'X-Nomad-Token: %s\n' "$NOMAD_TOKEN") "$@"; }
 for kernel in "${kernels[@]}"; do
   key=install-$kernel-$RANDOM$RANDOM
-  job=$(api -X POST -H "X-Nomad-Token: $NOMAD_TOKEN" \
+  job=$(asked -X POST \
     "$NOMAD_ADDR/v1/job/wanda-guest/dispatch?namespace=wanda" \
     -d "{\"Meta\":{\"session\":\"$key\",\"kernel\":\"$kernel\"},\"IdPrefixTemplate\":\"$key\"}" |
     python3 -I -c 'import json,sys;print(json.load(sys.stdin)["DispatchedJobID"])')
   allocation=
   for _ in $(seq 300); do
-    allocation=$(api -H "X-Nomad-Token: $NOMAD_TOKEN" \
+    allocation=$(asked \
       "$NOMAD_ADDR/v1/job/${job//\//%2F}/allocations?namespace=wanda" |
       python3 -I -c 'import json,sys;print(next((a["ID"] for a in json.load(sys.stdin) if a["ClientStatus"]=="running"),""))')
     [[ -z $allocation ]] || break

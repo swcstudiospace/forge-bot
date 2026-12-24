@@ -157,6 +157,7 @@ func TestWipeEmptiesTheTreeAndFollowsNoLink(t *testing.T) {
 		os.Symlink(kept, filepath.Join(tree, "a", "kept")),
 		os.Chmod(locked, 0o500),
 		os.Chmod(filepath.Join(tree, "a"), 0o500),
+		os.Chmod(tree, 0o500),
 	} {
 		if err != nil {
 			t.Fatal(err)

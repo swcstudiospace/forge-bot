@@ -189,8 +189,11 @@ func Wipe(dir string) error {
 
 	// A directory that its owner may not write to would keep what is in it.
 	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
-		if path != "." && entry != nil && entry.IsDir() {
-			_ = root.Chmod(path, 0o700)
+		// The tree's own root too: nothing leaves one that its owner may not write to.
+		if entry != nil && entry.IsDir() {
+			if info, err := entry.Info(); err == nil {
+				_ = root.Chmod(path, info.Mode().Perm()|0o700)
+			}
 		}
 		// One that cannot be read says so again when it is removed.
 		return nil
