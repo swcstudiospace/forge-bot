@@ -79,6 +79,71 @@ fn within_verify_window(log_index: u64, tip: u64) -> bool {
     tip >= log_index && tip - log_index <= MAX_SCAN_PER_CALL
 }
 
+/// F-15/F-18/F-23: total recompute budget for one deep verify/dedup
+/// walk to a trusted anchor (or tip). Bounded so a single call cannot
+/// trap on a huge log, but far larger than one scan window so
+/// historical entries on a long log with a lagging anchor verify
+/// instead of inconclusively failing.
+const MAX_CHAIN_WALK_PER_CALL: u64 = 10_000;
+
+/// F-15: true iff recomputing successors `[end, target)` from `root`
+/// (the recomputed root at the end of a window) lands exactly on
+/// `target_root`, within the walk budget.
+fn forward_walk_ties(
+    end: u64,
+    target: u64,
+    target_root: [u8; 32],
+    mut root: [u8; 32],
+) -> bool {
+    if target <= end || target - end > MAX_CHAIN_WALK_PER_CALL {
+        return false;
+    }
+    for i in end..target {
+        let Some(e) = get_attestation(i) else {
+            return false;
+        };
+        if e.log_index != i {
+            return false;
+        }
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    root == target_root
+}
+
+/// F-15: true iff recomputing `[anchor_next, log_index)` from the
+/// anchor root lands exactly on `start_root` (the root a window
+/// starting at `log_index` recomputes from), within the walk budget.
+fn anchor_walk_ties(
+    anchor_next: u64,
+    anchor_root: [u8; 32],
+    log_index: u64,
+    start_root: [u8; 32],
+) -> bool {
+    if anchor_next == 0 || log_index < anchor_next {
+        return false;
+    }
+    if log_index - anchor_next > MAX_CHAIN_WALK_PER_CALL {
+        return false;
+    }
+    let mut root = anchor_root;
+    for i in anchor_next..log_index {
+        let Some(e) = get_attestation(i) else {
+            return false;
+        };
+        if e.log_index != i {
+            return false;
+        }
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    root == start_root
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct AttestationInput {
     pub repo: String,
@@ -437,13 +502,17 @@ fn find_orphan_index(
 /// orphan instead of appending the same verdict again. Scanning only
 /// the tip (F-16) missed orphans buried under later entries.
 fn orphan_index(key: &str) -> Option<u64> {
+    // F-19: advance the checkpoint at most once here (write path only,
+    // before scanning), never inside the validation closure: mutating
+    // state per candidate during the scan could move the anchor over
+    // forked entries before they are checked, and one window per
+    // candidate still missed a buried orphan behind a lagging anchor.
+    if let Some(tip) = log_tip() {
+        advance_checkpoint_toward(tip);
+    }
     LOG.with(|l| {
         let log = l.borrow();
         find_orphan_index(log.iter().rev(), key, |k, v| {
-            // One bounded checkpoint window toward a matching candidate
-            // (never an unbounded `advance_checkpoint_toward` loop over
-            // the whole log, F-1); validation stays anchor-based.
-            advance_checkpoint(k);
             dedup_entry_trusted(k, v)
         })
     })
@@ -1086,17 +1155,34 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
     // successor (a single-entry tamper breaks that link).
     let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
     if anchor_next > 0 && idx < anchor_next && stored_entry_self_valid(idx, entry) {
-        if idx + 1 == anchor_next {
-            if recomputed_entry_root(entry) == Some(anchor_root) {
-                return true;
+        // F-18: walk every successor to the anchor root (within the
+        // walk budget). A one-step successor-link check acked a
+        // self-consistent entry+successor pair tamper whose recomputed
+        // roots never land on the anchor; the full walk rejects it at
+        // the first canonical successor after the pair.
+        if anchor_next - idx <= MAX_CHAIN_WALK_PER_CALL {
+            let Some(mut root) = recomputed_entry_root(entry) else {
+                return false;
+            };
+            let mut ok = true;
+            for i in (idx + 1)..anchor_next {
+                let Some(succ) = get_attestation(i) else {
+                    ok = false;
+                    break;
+                };
+                if succ.log_index != i {
+                    ok = false;
+                    break;
+                }
+                match recompute_entry(&succ, &root) {
+                    Some(r) => root = r,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
-        } else if let Some(succ) = get_attestation(idx + 1) {
-            if succ.log_index == idx + 1
-                && succ.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
-                && stored_entry_self_valid(idx + 1, &succ)
-            {
-                return true;
-            }
+            return ok && root == anchor_root;
         }
     }
     // Tip entry ties directly to ROOT regardless of anchor distance.
@@ -1397,10 +1483,11 @@ fn derive_init_controllers(deployer: &Principal) -> Vec<String> {
 #[ic_cdk::init]
 fn init() {
     let controllers = derive_init_controllers(&ic_cdk::caller());
-    assert!(
-        !controllers.is_empty(),
-        "init: deployer (install caller) principal required to seed controllers"
-    );
+    // F-17: an anonymous deployer seeds nobody and must NOT trap the
+    // install — a trapped init bricks that fresh-install path with no
+    // recovery. Control is instead bootstrapped by the first
+    // authenticated update caller claiming it via `set_controller`
+    // (`can_claim_first_controller`, empty-list only).
     for c in controllers {
         CONTROLLERS.with(|m| {
             let _ = m.borrow_mut().insert(c, true);
@@ -1454,6 +1541,65 @@ fn set_reviewer_allowed_as(caller: &str, reviewer_principal: &str, allowed: bool
         }
     });
     Ok(true)
+}
+
+/// F-17: the last controller can never be removed, so rotation can
+/// never brick allowlist management.
+fn can_remove_controller(listed_count: u64) -> bool {
+    listed_count > 1
+}
+
+/// F-17: controller rotation. A controller may add/remove other
+/// controllers; removing the last listed controller is refused, so a
+/// compromised or lost deployer key is rotatable and the canister can
+/// never be left with nobody able to manage the allowlist.
+#[ic_cdk::update]
+pub fn set_controller(controller_principal: String, allowed: bool) -> bool {
+    set_controller_as(&ic_cdk::caller().to_text(), &controller_principal, allowed)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn controller_listed_count() -> u64 {
+    CONTROLLERS.with(|m| m.borrow().iter().filter(|(_, v)| *v).count() as u64)
+}
+
+/// F-17: with no controllers seeded (anonymous-deployer install), the
+/// first authenticated caller — an update call, so consensus-verified,
+/// never a query answer — may claim control for itself only.
+fn can_claim_first_controller(listed_count: u64, caller: &str, target: &str) -> bool {
+    listed_count == 0
+        && canonical_principal(caller) == canonical_principal(target)
+        && matches!(Principal::from_text(caller), Ok(p) if p != Principal::anonymous())
+}
+
+fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
+    let principal = canonical_principal(controller_principal);
+    match Principal::from_text(&principal) {
+        Ok(p) if p != Principal::anonymous() => {}
+        _ => return Err("set_controller: invalid controller principal".to_string()),
+    }
+    if !is_controller_caller(caller) {
+        if allowed && can_claim_first_controller(controller_listed_count(), caller, &principal) {
+            CONTROLLERS.with(|m| {
+                m.borrow_mut().insert(principal, true).expect("persist controller");
+            });
+            return Ok(true);
+        }
+        return Err("set_controller: caller is not a canister controller".to_string());
+    }
+    CONTROLLERS.with(|m| {
+        let mut m = m.borrow_mut();
+        if allowed {
+            m.insert(principal, true).expect("persist controller");
+        } else if m.get(&principal).unwrap_or(false) {
+            let listed = m.iter().filter(|(_, v)| *v).count() as u64;
+            if !can_remove_controller(listed) {
+                return Err("set_controller: cannot remove the last controller".to_string());
+            }
+            m.remove(&principal);
+        }
+        Ok(true)
+    })
 }
 
 /// F-71/F-77: effective gate decision for `reviewer_principal` (fail-
@@ -1697,17 +1843,41 @@ fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 
             // extends ROOT by one (prev_hash == ROOT, orphan tip).
             let pred = log_index - 1;
             let (a_next, a_root) = trusted_checkpoint_anchor();
-            let covered = a_next > 0
-                && pred < a_next
-                && (if pred + 1 == a_next {
-                    recomputed_entry_root(&prev) == Some(a_root)
-                } else {
-                    get_attestation(pred + 1).is_some_and(|s| {
-                        s.log_index == pred + 1
-                            && s.prev_hash.eq_ignore_ascii_case(&prev.entry_hash)
-                            && stored_entry_self_valid(pred + 1, &s)
-                    })
-                });
+            // F-18: walk successors to the anchor root instead of a
+            // one-step link check, so a tampered predecessor+successor
+            // pair cannot pass as checkpoint-covered.
+            let covered = if !(a_next > 0 && pred < a_next) {
+                false
+            } else if pred + 1 == a_next {
+                recomputed_entry_root(&prev) == Some(a_root)
+            } else if a_next - (pred + 1) > MAX_CHAIN_WALK_PER_CALL {
+                false
+            } else {
+                match recomputed_entry_root(&prev) {
+                    Some(mut r) => {
+                        let mut ok = true;
+                        for i in (pred + 1)..a_next {
+                            let Some(s) = get_attestation(i) else {
+                                ok = false;
+                                break;
+                            };
+                            if s.log_index != i {
+                                ok = false;
+                                break;
+                            }
+                            match recompute_entry(&s, &r) {
+                                Some(nr) => r = nr,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok && r == a_root
+                    }
+                    None => false,
+                }
+            };
             let tip_tied = root_cell_ok()
                 && (recomputed_entry_root(&prev) == Some(current_root())
                     || prev.prev_hash.eq_ignore_ascii_case(&hex::encode(current_root())));
@@ -1812,6 +1982,7 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         Some(r) => r,
         None => return false,
     };
+    let start_root = prev_root;
     let mut passes_anchor_root = false;
     for i in log_index..end {
         let entry = match get_attestation(i) {
@@ -1826,7 +1997,15 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
             passes_anchor_root = true;
         }
     }
-    if !hex::encode(prev_root).eq_ignore_ascii_case(&effective_end_root(end, expected_end_root)) {
+    // F-15: an empty expected root needs no caller-supplied end root
+    // at all (previously fetched via an uncertified query): the tie
+    // checks below anchor the recomputed end root to consensus
+    // tip/anchor state themselves, and an untied empty-root window
+    // fails there. A non-empty expectation is still enforced exactly.
+    if !expected_end_root.is_empty()
+        && !hex::encode(prev_root)
+            .eq_ignore_ascii_case(&effective_end_root(end, expected_end_root))
+    {
         return false;
     }
     // F-31/F-41: caller-supplied end root alone proves only window
@@ -1846,6 +2025,14 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         current_root(),
         end_links_to_anchor,
     ) || (anchor_next > 0 && log_index < anchor_next && anchor_next < end && passes_anchor_root)
+        // F-15: a lagging anchor must not make historical windows
+        // inconclusive forever — tie by walking successors from this
+        // window's recomputed end root to the anchor or clean tip, or
+        // by walking from the anchor root to this window's start.
+        || forward_walk_ties(end, anchor_next, anchor_root, prev_root)
+        || (tip_end_is_clean(effective_count())
+            && forward_walk_ties(end, effective_count(), current_root(), prev_root))
+        || anchor_walk_ties(anchor_next, anchor_root, log_index, start_root)
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -1862,7 +2049,7 @@ fn chain_certified(log_index: u64) -> bool {
     // F-32: bound by the effective tip so scan-visible orphans are judged
     // by the same tip (suffix must still reach the ROOT cell).
     let n = effective_count();
-    if log_index >= n || !within_verify_window(log_index, n) {
+    if log_index >= n {
         return false;
     }
     // F-30 (canister): a corrupt/missing raw tip skipped by `log_tip`
@@ -1871,17 +2058,61 @@ fn chain_certified(log_index: u64) -> bool {
     if !tip_end_is_clean(n) {
         return false;
     }
-    let mut entries = Vec::with_capacity((n - log_index) as usize);
-    for i in log_index..n {
-        match get_attestation(i) {
-            Some(a) if a.log_index == i => entries.push(a),
-            _ => return false,
+    if within_verify_window(log_index, n) {
+        let mut entries = Vec::with_capacity((n - log_index) as usize);
+        for i in log_index..n {
+            match get_attestation(i) {
+                Some(a) if a.log_index == i => entries.push(a),
+                _ => return false,
+            }
         }
+        return match prev_root_for(log_index, false) {
+            Some(prev) => suffix_reaches_root(&entries, prev, &log_root()),
+            None => false,
+        };
     }
-    match prev_root_for(log_index, false) {
-        Some(prev) => suffix_reaches_root(&entries, prev, &log_root()),
-        None => false,
+    // F-23: deep entries verify against the trusted checkpoint anchor
+    // (ROOT-tied) by walking successors to the anchor root within the
+    // walk budget, instead of silently failing beyond one window from
+    // the tip; beyond the budget they still fail closed.
+    let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
+    if anchor_next > log_index && anchor_next - log_index <= MAX_CHAIN_WALK_PER_CALL {
+        let Some(mut root) = prev_root_for(log_index, false) else {
+            return false;
+        };
+        for i in log_index..anchor_next {
+            let Some(e) = get_attestation(i) else {
+                return false;
+            };
+            if e.log_index != i {
+                return false;
+            }
+            match recompute_entry(&e, &root) {
+                Some(r) => root = r,
+                None => return false,
+            }
+        }
+        return root == anchor_root;
     }
+    if n - log_index <= MAX_CHAIN_WALK_PER_CALL {
+        let Some(mut root) = prev_root_for(log_index, false) else {
+            return false;
+        };
+        for i in log_index..n {
+            let Some(e) = get_attestation(i) else {
+                return false;
+            };
+            if e.log_index != i {
+                return false;
+            }
+            match recompute_entry(&e, &root) {
+                Some(r) => root = r,
+                None => return false,
+            }
+        }
+        return root == current_root();
+    }
+    false
 }
 
 #[ic_cdk::update]
@@ -2944,5 +3175,70 @@ mod tests {
         bad.entry_hash = hex::encode(h);
         LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
         assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
+    }
+
+    #[test]
+    fn deep_dedup_pair_tamper_and_lagging_anchor_verify() {
+        // F-18/F-15/F-23: 151 entries, anchor at tip. A self-consistent
+        // tamper of entries 0+1 must fail dedup trust and verify,
+        // while the legit deep entry passes both; with the anchor
+        // lagging at 10, historical windows and verify still pass.
+        reset_test_state();
+        let mut entries: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=150u64 {
+            let e = record_ci(i, 100 + i, prev, &format!("long-{i}"));
+            prev = root_of(&e);
+            entries.push((i, e));
+        }
+        let tip_root = prev;
+        plant(&entries, tip_root, 151);
+        store_checkpoint(151, tip_root);
+        assert!(dedup_entry_trusted(0, &entries[0].1));
+        assert!(verify_attestation(0, entries[0].1.findings_hash.clone()));
+        let bad0 = record_ci(0, 999, genesis_root(), "long-0");
+        let bad1 = record_ci(1, 1001, root_of(&bad0), "long-1");
+        assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));
+        LOG.with(|l| {
+            l.borrow_mut().insert(0, bad0.clone()).expect("tamper0");
+            l.borrow_mut().insert(1, bad1).expect("tamper1");
+        });
+        assert!(!dedup_entry_trusted(0, &bad0), "pair tamper must not ack on dedup");
+        assert!(!verify_attestation(0, bad0.findings_hash.clone()));
+        plant(&entries, tip_root, 151);
+        store_checkpoint(10, root_of(&entries[9].1));
+        assert!(chain_window(50, 150, &entries[149].1.entry_hash), "window ahead of lagging anchor ties");
+        assert!(chain_window(50, 150, ""), "F-15: empty root ties via anchor walk, no caller-fetched end root needed");
+        assert!(verify_attestation(0, entries[0].1.findings_hash.clone()), "deep verify via lagging anchor");
+    }
+
+    #[test]
+    fn controller_rotation_guards_last_controller() {
+        // F-17: rotation works, removal of the last controller and
+        // non-controller rotation are refused.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert!(!can_remove_controller(1));
+        assert!(can_remove_controller(2));
+        assert!(set_controller_as(DEPLOYER, DEPLOYER, false).is_err(), "sole controller removal refused");
+        assert!(set_controller_as(DEPLOYER, &reviewer, true).is_ok());
+        assert!(set_controller_as(&reviewer, DEPLOYER, false).is_ok());
+        assert!(set_reviewer_allowed_as(DEPLOYER, &reviewer, true).is_err(), "removed controller loses allowlist power");
+        assert!(set_controller_as(DEPLOYER, &reviewer, true).is_err(), "removed controller cannot rotate back");
+        assert!(set_controller_as("2vxsx-fae", &reviewer, true).is_err(), "anonymous caller never rotates");
+        assert!(set_controller_as(&reviewer, DEPLOYER, false).is_err(), "last controller removal refused");
+        // F-17: anonymous-deployer install seeds nobody (init no longer
+        // traps); the first authenticated caller claims control for
+        // itself, after which the claim path is closed.
+        reset_test_state();
+        assert!(derive_init_controllers(&Principal::anonymous()).is_empty());
+        assert!(!can_claim_first_controller(0, "2vxsx-fae", "2vxsx-fae"), "anonymous cannot claim");
+        assert!(!can_claim_first_controller(0, DEPLOYER, &reviewer), "claim is self-only");
+        assert!(!can_claim_first_controller(1, DEPLOYER, DEPLOYER), "claim closes once seeded");
+        assert!(can_claim_first_controller(0, DEPLOYER, DEPLOYER));
+        assert!(set_controller_as(&reviewer, DEPLOYER, true).is_err(), "cannot claim control for another");
+        assert!(set_controller_as(DEPLOYER, DEPLOYER, true).is_ok(), "first controller claims on empty list");
+        assert!(set_controller_as(&reviewer, reviewer.clone(), true).is_err(), "claim path closed after seeding");
+        assert!(set_controller_as(DEPLOYER, &reviewer, true).is_ok(), "seeded controller can add controllers");
     }
 }

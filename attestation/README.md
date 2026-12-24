@@ -56,6 +56,17 @@ no-`--argument` install either trapped on decode or left the app-level
 controller list empty, after which nobody could ever call
 `set_reviewer_allowed`.)
 
+App-level controllers rotate via `set_controller(principal, allowed)`
+(controller-only; removing the last listed controller is refused), so a
+lost/compromised deployer key does not permanently control the allowlist.
+An anonymous-deployer install seeds no controller and does not trap; the
+first authenticated `set_controller` caller then claims control for itself.
+
+> **W1 exit is NOT receipted at HEAD (F-14):** the historical drill in
+> `W1-RECEIPT.md` ran against pre-fix code. A fresh-install re-drill at
+> reviewed HEAD must be executed and receipted before this is cited as
+> W1 proof or merged as such.
+
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow
 (witness) mode (D4).

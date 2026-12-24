@@ -45,10 +45,12 @@ def open_no_follow(parts, flags):
     except BaseException:
         os.close(fd)
         raise
-# F-6 (round-2): realpath resolves symlinked prefix components
-# (e.g. /home -> ...) so the O_NOFOLLOW walk does not fail on common
-# layouts; each resolved component is still opened O_NOFOLLOW below.
-parts = os.path.realpath(target).split(os.sep) + ["wasm32-unknown-unknown", "release"]
+# F-20: never realpath — resolving symlinked prefix components (e.g.
+# a planted /home symlink) before the walk follows the redirect the
+# O_NOFOLLOW walk exists to refuse. abspath normalizes "." / ".."
+# without resolving symlinks, so any symlinked component (prefix
+# included) fails the O_NOFOLLOW open below and is refused.
+parts = os.path.abspath(target).split(os.sep) + ["wasm32-unknown-unknown", "release"]
 dir_fd = open_no_follow(parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 try:
     src_fd = os.open("forge_attestation_canister.wasm", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -60,7 +62,7 @@ try:
     # F-19: pin the destination directory with a per-component
     # O_NOFOLLOW walk (like the source side) so a swapped/symlinked
     # dest directory cannot redirect the tmp file or the rename.
-    dest_abs = os.path.realpath(dest)
+    dest_abs = os.path.abspath(dest)
     dest_dir_parts = dest_abs.split(os.sep)[:-1]
     dest_base = dest_abs.split(os.sep)[-1]
     ddir_fd = open_no_follow(dest_dir_parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))

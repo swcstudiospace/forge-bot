@@ -33,6 +33,7 @@ service : () -> {
   is_corrupt_attestation : (nat64) -> (bool) query;
   log_root : () -> (text) query;
   is_reviewer_allowed : (text) -> (bool) query;
+  set_controller : (text, bool) -> (bool);
   set_reviewer_allowed : (text, bool) -> (bool);
   verify_attestation : (nat64, text) -> (bool);
   verify_attestation_bounded : (nat64, text, nat64, text) -> (bool);

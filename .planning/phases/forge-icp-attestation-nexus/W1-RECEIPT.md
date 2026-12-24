@@ -6,6 +6,13 @@
 > was **not executed**, and W1 exit proof is **NOT receipted** below.
 > Do not merge or cite this PR as proving W1 exit; re-receipt at HEAD
 > is required first. See "W1 exit proof" at the end of this file.
+>
+> **MERGE GATE (F-14):** merging before a fresh-install re-drill at
+> reviewed HEAD (install -> `set_reviewer_allowed` -> submit -> flush
+> -> verify, on a fresh local replica) leaves the bootstrap /
+> allowlist / init path unproven at HEAD. The drill transcript below
+> is historical pre-fix evidence only and must not be cited as proof
+> for this PR.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

@@ -265,7 +265,7 @@ fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) -> Result<()> {
         return Ok(());
     }
     let p = data_dir.join(format!("{name}.corrupt.{}", lock_token()));
-    std::fs::write(&p, lines.join("\n"))
+    write_private_new(&p, lines.join("\n").as_bytes())
         .with_context(|| format!("quarantine {} corrupt line(s) to {}", lines.len(), p.display()))?;
     eprintln!("outbox: quarantined {} corrupt line(s) to {}", lines.len(), p.display());
     Ok(())
@@ -434,11 +434,44 @@ fn lock_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    // F-21: suffix from /dev/urandom so tokens (lock ownership, tmp and
+    // claim filenames) are not predictable from pid+nanos+counter.
+    let mut rnd = [0u8; 8];
+    let rand_hex = match std::fs::File::open("/dev/urandom") {
+        Ok(mut f) => {
+            use std::io::Read;
+            if f.read_exact(&mut rnd).is_ok() {
+                rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            } else {
+                String::new()
+            }
+        }
+        Err(_) => String::new(),
+    };
     format!(
-        "{}-{nanos}-{}",
+        "{}-{nanos}-{}-{rand_hex}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     )
+}
+
+/// F-21: restrict a just-opened file to owner-only access.
+fn make_private(f: &std::fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+}
+
+/// F-21: create-new private write (0600) for quarantine copies.
+fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Refresh the lock file's mtime every 10s until `stop` is set, but only
@@ -511,7 +544,7 @@ fn acquire_lock_deadline(
     data_dir: &Path,
     deadline: Option<std::time::Instant>,
 ) -> Result<Option<OutboxLock>> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("outbox.lock");
     loop {
@@ -520,8 +553,9 @@ fn acquire_lock_deadline(
                 return Ok(None);
             }
         }
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
             Ok(f) => {
+                make_private(&f);
                 let token = lock_token();
                 let file = Arc::new(std::sync::Mutex::new(f));
                 file.lock().unwrap().write_all(token.as_bytes())?;
@@ -635,6 +669,7 @@ impl Drop for WriteFence {
 }
 
 fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(data_dir)?;
     // F-17/F-19/F-88: take the persistent-inode flock BEFORE any
     // assert_held and hold it across assert+tmp-write+rename, so no
@@ -655,7 +690,9 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) ->
                 .write(true)
                 .create(true)
                 .truncate(true)
+                .mode(0o600)
                 .open(&tmp)?;
+            make_private(&f);
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
         }
@@ -786,6 +823,7 @@ fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
     loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => {
+                make_private(&f);
                 let token = lock_token();
                 let file = Arc::new(std::sync::Mutex::new(f));
                 file.lock().unwrap().write_all(token.as_bytes())?;
@@ -876,6 +914,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
                 .create(true)
                 .append(true)
                 .open(spill_path(data_dir))?;
+            make_private(&f);
             terminate_partial_final_line(&mut f)?;
             f.write_all(line.as_bytes())?;
             f.sync_all()?;
@@ -905,6 +944,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
                     .write(true)
                     .create_new(true)
                     .open(&staging)?;
+                make_private(&f);
                 f.write_all(line.as_bytes())?;
                 f.sync_all()?;
                 drop(f);
@@ -1225,7 +1265,10 @@ async fn build_agent(url: &str, identity_pem: &Path, allow_local_replica: bool) 
 fn url_host(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?;
-    Some(host.trim_end_matches('.').to_ascii_lowercase())
+    // F-16: never trim a trailing dot — "localhost." (incl. the
+    // percent-decoded form "localhost%2e") can resolve via search
+    // domains outside loopback, so it must not compare equal here.
+    Some(host.to_ascii_lowercase())
 }
 
 /// Trust a host with a plain-HTTP `fetch_root_key` only if it is
@@ -1277,26 +1320,11 @@ async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u6
     Ok(Decode!(bytes.as_slice(), (u64, String))?)
 }
 
-/// F-17: explicit end root for an intermediate window (entry_hash of
-/// its last entry). The final window instead passes "" and anchors to
-/// the canister's certified ROOT inside consensus; chaining windows
-/// this way proves canonical membership, unlike a bare empty root.
-async fn fetch_entry_hash(
-    agent: &Agent,
-    canister: &Principal,
-    index: u64,
-) -> Result<String> {
-    let bytes = agent
-        .query(canister, "get_attestation")
-        .with_arg(Encode!(&index)?)
-        .call()
-        .await?;
-    let record = Decode!(bytes.as_slice(), Option<Attestation>)?;
-    match record {
-        Some(r) if r.log_index == index => Ok(r.entry_hash),
-        _ => anyhow::bail!("no attestation at index {index} for window end root"),
-    }
-}
+// F-15: the uncertified-query `fetch_entry_hash` end-root fetch is
+// gone. Intermediate windows now pass an empty expected root and the
+// canister ties the recomputed end root to consensus tip/anchor
+// state inside the update call, so no single-replica query answer is
+// in the trust path for window verification.
 
 /// F-36: outcome of one walk against the snapshot it started from.
 /// A walk that fails, or passes, against a snapshot that has since
@@ -1354,8 +1382,9 @@ where
             continue;
         }
         let end = window_end(index, cnt);
-        let end_root = fetch_entry_hash(agent, canister, end - 1).await?;
-        let arg = make_arg(end, end_root)?;
+        // F-15: empty end root — canister ties the window to
+        // consensus tip/anchor state; no uncertified fetch.
+        let arg = make_arg(end, String::new())?;
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
         let ok = Decode!(b.as_slice(), bool)?;
         let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
@@ -1395,11 +1424,10 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         let mut inconclusive = false;
         while start < count {
             let end = window_end(start, count);
-            let expected_end_root = if end == count {
-                String::new()
-            } else {
-                fetch_entry_hash(agent, canister, end - 1).await?
-            };
+            // F-15: empty end root for every window — the canister
+            // ties each recomputed window end to consensus tip/anchor
+            // state inside the update call.
+            let expected_end_root = String::new();
             let bytes = agent
                 .update(canister, "verify_attestation_range")
                 .with_arg(Encode!(&start, &end, &expected_end_root)?)
@@ -1410,10 +1438,14 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
                 // replica or untied/lagging-checkpoint window), only a
                 // tip-window failure rejects.
                 if end < count {
+                    // F-15: keep walking to the tip window in this
+                    // attempt instead of aborting the whole walk at
+                    // the first intermediate (anchor-tie) failure.
                     inconclusive = true;
-                } else {
-                    ok = false;
+                    start = end;
+                    continue;
                 }
+                ok = false;
                 break;
             }
             start = end;
@@ -1651,6 +1683,14 @@ async fn main() -> Result<()> {
                         failed += 1;
                         let quarantined = record_delivery_failure(&mut entries[idx], classify_delivery_error(&e.to_string()));
                         eprintln!("flush: seq={seq} delivery failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined (F-41/F-52)", entries[idx].attempts);
+                        // F-22: persist the burned attempt immediately,
+                        // before break/continue, so a kill here cannot
+                        // resurrect it unburned.
+                        if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                            eprintln!("flush: seq={seq} attempt persist failed ({pe:#}); aborting (lock lost)");
+                            lock_lost = true;
+                            break;
+                        }
                         if quarantined {
                             continue;
                         }
@@ -1851,6 +1891,8 @@ mod tests {
             // DNS impersonation); they need --allow-local-replica.
             "http://replica:8000/",
             "http://localhost.evil.example/",
+            "http://localhost.:8000/",
+            "http://localhost%2e:8000/",
             "http://attacker%2eexample/",
             "http://attacker%2Eexample:8000/",
             "https://ic0.app/",
@@ -2172,6 +2214,33 @@ mod tests {
         merge_spill(&dir, &mut entries, &lock).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(orphan_claim_files(&dir).is_empty());
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_files_and_unpredictable_tokens() {
+        // F-21: lock/outbox/spill/quarantine files are 0600 and lock
+        // tokens carry an unpredictable random suffix.
+        use std::os::unix::fs::PermissionsExt;
+        let t1 = lock_token();
+        let t2 = lock_token();
+        assert_ne!(t1, t2);
+        assert_eq!(t1.rsplit('-').next().unwrap().len(), 16, "random suffix: {t1}");
+        let dir = temp_data_dir("priv");
+        let lock = acquire_lock(&dir).unwrap();
+        let entries = vec![OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 }];
+        write_entries(&dir, &entries, &lock).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join("outbox.jsonl")), 0o600);
+        assert_eq!(mode(&dir.join("outbox.lock")), 0o600);
+        append_spill_entry(&dir, &entries[0]).unwrap();
+        assert_eq!(mode(&spill_path(&dir)), 0o600);
+        quarantine(&dir, "outbox.jsonl", &["bad"]).unwrap();
+        let q: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".corrupt.")).collect();
+        assert_eq!(q.len(), 1);
+        assert_eq!(mode(&q[0]), 0o600);
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
