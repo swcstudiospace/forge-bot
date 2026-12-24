@@ -72,7 +72,14 @@ fn validate_input(input: &AttestationInput) -> Result<(), String> {
         }
     }
     check_field("score", &input.score, 16)?;
+    let sb = input.score.as_bytes();
+    if sb.len() != 3 || !(b'0'..=b'5').contains(&sb[0]) || sb[1] != b'/' || sb[2] != b'5' {
+        return Err("score must be \"0/5\"..=\"5/5\"".to_string());
+    }
     check_field("verdict", &input.verdict, 32)?;
+    if input.verdict != "pass" && input.verdict != "changes-requested" {
+        return Err("verdict must be \"pass\" or \"changes-requested\"".to_string());
+    }
     check_field("ci_run_id", &input.ci_run_id, 128)?;
     if !is_hex_of_len(&input.commit_sha, &[40, 64]) {
         return Err("commit_sha must be 40 or 64 hex chars".to_string());
@@ -121,6 +128,16 @@ fn outbox_path(data_dir: &Path) -> PathBuf {
     data_dir.join("outbox.jsonl")
 }
 
+/// F-46: quarantine corrupt lines instead of bricking the whole outbox.
+fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) {
+    if lines.is_empty() {
+        return;
+    }
+    let p = data_dir.join(format!("{name}.corrupt.{}", lock_token()));
+    let _ = std::fs::write(&p, lines.join("\n"));
+    eprintln!("outbox: quarantined {} corrupt line(s) to {}", lines.len(), p.display());
+}
+
 fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
     let path = outbox_path(data_dir);
     if !path.exists() {
@@ -128,12 +145,17 @@ fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
     }
     let text = std::fs::read_to_string(&path)?;
     let mut out = Vec::new();
+    let mut bad: Vec<&str> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        out.push(serde_json::from_str(line)?);
+        match serde_json::from_str(line) {
+            Ok(e) => out.push(e),
+            Err(_) => bad.push(line),
+        }
     }
+    quarantine(data_dir, "outbox.jsonl", &bad);
     Ok(out)
 }
 
@@ -198,9 +220,17 @@ impl Drop for OutboxLock {
                     })
                     .unwrap_or(false);
             if !ours {
-                let _ = std::fs::hard_link(&trash, &self.path);
+                // F-44/F-45: only unlink trash when the restore hard-link
+                // succeeded (path absent). If hard_link failed because a
+                // successor now owns &lt;path&gt;, trash is that successor's sole
+                // link — leave it (its assert_held will fence it out) rather
+                // than deleting the successor's lock file.
+                if std::fs::hard_link(&trash, &self.path).is_ok() {
+                    let _ = std::fs::remove_file(&trash);
+                }
+            } else {
+                let _ = std::fs::remove_file(&trash);
             }
-            let _ = std::fs::remove_file(&trash);
         }
     }
 }
@@ -255,6 +285,7 @@ fn spawn_heartbeat(
             if let Ok(mut f) = file.lock() {
                 let _ = f.seek(std::io::SeekFrom::Start(0));
                 let _ = f.write_all(token.as_bytes());
+                let _ = f.set_len(token.len() as u64); // F-43: no trailing bytes
             }
         }
     })
@@ -344,10 +375,9 @@ fn acquire_lock_deadline(
                                     .unwrap_or(false);
                             if same {
                                 let _ = std::fs::remove_file(&stale_path);
-                            } else {
-                                let _ = std::fs::hard_link(&stale_path, &path);
+                            } else if std::fs::hard_link(&stale_path, &path).is_ok() {
                                 let _ = std::fs::remove_file(&stale_path);
-                            }
+                            } // else F-44: leave successor inode linked via stale_path; never delete it.
                             continue;
                         }
                     }
@@ -397,11 +427,17 @@ fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut bad: Vec<&str> = Vec::new();
     for line in std::fs::read_to_string(&path)?.lines() {
-        if !line.trim().is_empty() {
-            out.push(serde_json::from_str(line)?);
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(e) => out.push(e),
+            Err(_) => bad.push(line),
         }
     }
+    quarantine(data_dir, "outbox-spill.jsonl", &bad);
     Ok(out)
 }
 
@@ -431,31 +467,30 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     let mut spilled = Vec::new();
-    let mut parsed = Ok(());
+    let mut bad: Vec<String> = Vec::new();
     for line in std::fs::read_to_string(&claim)?.lines() {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<OutboxEntry>(line) {
             Ok(e) => spilled.push(e),
-            Err(e) => {
-                parsed = Err(e);
-                break;
-            }
+            Err(_) => bad.push(line.to_string()),
         }
     }
-    if let Err(e) = parsed {
-        let _ = std::fs::hard_link(&claim, &spill);
-        let _ = std::fs::remove_file(&claim);
-        return Err(e.into());
+    // F-46: valid spill entries merge; corrupt lines are quarantined, not
+    // restored to poison every future flush.
+    if !bad.is_empty() {
+        let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
+        quarantine(data_dir, "outbox-spill.jsonl", &refs);
     }
     for mut e in spilled {
         e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
         entries.push(e);
     }
     if let Err(e) = write_entries(data_dir, entries) {
-        let _ = std::fs::hard_link(&claim, &spill);
-        let _ = std::fs::remove_file(&claim);
+        if std::fs::hard_link(&claim, &spill).is_ok() {
+            let _ = std::fs::remove_file(&claim);
+        } // else leave claim file for recovery; never unlink sole link.
         return Err(e);
     }
     let _ = std::fs::remove_file(&claim);
@@ -517,11 +552,13 @@ fn is_local_url(url: &str) -> bool {
 }
 
 fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
-    if is_local_url(url) {
-        return true;
-    }
+    // F-40: loopback root-key fetch also requires the explicit opt-in, so
+    // an accidentally forwarded http://127.0.0.1 in prod cannot fake acks.
     if !allow_local_replica {
         return false;
+    }
+    if is_local_url(url) {
+        return true;
     }
     match url_host(url) {
         Some(h) => !h.is_empty() && !h.contains('.') && !h.contains(':'),
@@ -628,8 +665,8 @@ async fn main() -> Result<()> {
                     Ok(b) => b,
                     Err(e) => {
                         failed += 1;
-                        eprintln!("flush: seq={seq} encode failed ({e}); stays pending");
-                        continue;
+                        eprintln!("flush: seq={seq} encode failed ({e}); stays pending, stopping to preserve order (F-41)");
+                        break;
                     }
                 };
                 match agent.update(&canister, "attest").with_arg(encoded).call_and_wait().await {
@@ -647,12 +684,14 @@ async fn main() -> Result<()> {
                         }
                         Err(e) => {
                             failed += 1;
-                            eprintln!("flush: seq={seq} decode failed ({e}); stays pending");
+                            eprintln!("flush: seq={seq} decode failed ({e}); stays pending, stopping to preserve order (F-41)");
+                            break;
                         }
                     },
                     Err(e) => {
                         failed += 1;
-                        eprintln!("flush: seq={seq} delivery failed ({e}); stays pending");
+                        eprintln!("flush: seq={seq} delivery failed ({e}); stays pending, stopping to preserve order (F-41)");
+                        break;
                     }
                 }
             }
@@ -689,12 +728,42 @@ async fn main() -> Result<()> {
                         "readback: index={} repo={} pr={} commit={} score={} verdict={} entry_hash={}",
                         r.log_index, r.repo, r.pr, r.commit_sha, r.score, r.verdict, r.entry_hash
                     );
-                    let bytes = agent
-                        .update(&canister, "verify_attestation")
-                        .with_arg(Encode!(&index, &findings_hash)?)
-                        .call_and_wait()
-                        .await?;
-                    let ok = Decode!(bytes.as_slice(), bool)?;
+                    // F-42: uncertified query must at least match the
+                    // caller-supplied values before the certified bool is trusted.
+                    if r.log_index != index
+                        || !r.findings_hash.eq_ignore_ascii_case(&findings_hash)
+                    {
+                        eprintln!("verify: FAIL readback index/findings_hash mismatch vs expected");
+                        std::process::exit(1);
+                    }
+                    // Optional --file <verdict.json>: binds every expected
+                    // field via the certified full check (F-34).
+                    let expected_file = args.windows(2).find(|w| w[0] == "--file").map(|w| w[1].clone());
+                    let ok = if let Some(file) = expected_file {
+                        let mut exp: AttestationInput = serde_json::from_str(&std::fs::read_to_string(&file)?)
+                            .with_context(|| format!("parse verdict file {file}"))?;
+                        normalize_input(&mut exp);
+                        if exp.findings_hash != findings_hash.to_ascii_lowercase()
+                            || r.repo != exp.repo || r.pr != exp.pr
+                            || !r.commit_sha.eq_ignore_ascii_case(&exp.commit_sha)
+                            || r.reviewer_principal != exp.reviewer_principal
+                            || r.score != exp.score || r.verdict != exp.verdict
+                            || r.ci_run_id != exp.ci_run_id
+                        {
+                            eprintln!("verify: FAIL readback fields mismatch vs {file}");
+                            std::process::exit(1);
+                        }
+                        let bytes = agent.update(&canister, "verify_attestation_full")
+                            .with_arg(Encode!(&index, &exp)?).call_and_wait().await?;
+                        Decode!(bytes.as_slice(), bool)?
+                    } else {
+                        let bytes = agent
+                            .update(&canister, "verify_attestation")
+                            .with_arg(Encode!(&index, &findings_hash)?)
+                            .call_and_wait()
+                            .await?;
+                        Decode!(bytes.as_slice(), bool)?
+                    };
                     println!("verify_attestation (certified update call): {ok}");
                     if !ok {
                         std::process::exit(1);
@@ -754,6 +823,8 @@ mod tests {
             Box::new(|i| i.commit_sha = "a".repeat(41)),
             Box::new(|i| i.findings_hash = "a".repeat(63)),
             Box::new(|i| i.findings_hash = "z".repeat(64)),
+            Box::new(|i| i.score = "9/9".to_string()),
+            Box::new(|i| i.verdict = "approved".to_string()),
         ];
         for mutate in cases {
             let mut bad = sample();
@@ -787,6 +858,7 @@ mod tests {
             assert!(!is_local_url(u), "must not be local: {u}");
             assert!(!trusts_root_key_fetch(u, false), "no trust by default: {u}");
         }
+        assert!(!trusts_root_key_fetch("http://127.0.0.1:8000/", false), "F-40 loopback needs opt-in");
         assert!(trusts_root_key_fetch("http://replica:8000/", true));
         assert!(trusts_root_key_fetch("http://127.0.0.1:8000/", true));
         assert!(!trusts_root_key_fetch("http://localhost.evil.example/", true));

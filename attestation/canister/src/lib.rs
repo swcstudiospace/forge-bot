@@ -22,7 +22,7 @@ const MAX_RECORD_BYTES: u32 = 8_192;
 /// Upper bound on entries scanned by one `find_by_pr*` query call, so a
 /// growing log cannot trap the call. Older entries remain reachable through
 /// `find_by_pr_page` windows / `get_attestation`.
-const MAX_SCAN_PER_CALL: u64 = 1_000;
+const MAX_SCAN_PER_CALL: u64 = 100;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct AttestationInput {
@@ -92,7 +92,24 @@ impl ic_stable_structures::Storable for Attestation {
         Encode!(&self).expect("attestation candid encode")
     }
     fn from_bytes(bytes: Cow<'_, [u8]>) -> Self {
-        Decode!(bytes.as_ref(), Attestation).expect("attestation candid decode")
+        // F-38: corrupt stable storage must not trap every query forever.
+        // `Storable::from_bytes` cannot return Err, so decode failure yields
+        // a sentinel (log_index=u64::MAX) that verify rejects instead of panic.
+        Decode!(bytes.as_ref(), Attestation).unwrap_or_else(|_| Attestation {
+            log_index: u64::MAX,
+            repo: "<corrupt-record>".to_string(),
+            pr: 0,
+            commit_sha: String::new(),
+            reviewer_principal: String::new(),
+            score: String::new(),
+            verdict: String::new(),
+            findings_hash: String::new(),
+            ci_run_id: String::new(),
+            timestamp: 0,
+            attested_by: String::new(),
+            prev_hash: String::new(),
+            entry_hash: String::new(),
+        })
     }
     const BOUND: Bound = Bound::Bounded {
         max_size: MAX_RECORD_BYTES,
@@ -141,7 +158,18 @@ pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
         }
     }
     check_field("score", &input.score, 16)?;
+    // F-37: score/verdict are Forge's closed vocabulary, not free text:
+    // score is "0/5".."5/5", verdict is "pass" or "changes-requested".
+    // (The canister still cannot know the review was honest; it only
+    // rejects self-asserted strings outside Forge's vocabulary.)
+    let sb = input.score.as_bytes();
+    if sb.len() != 3 || !(b'0'..=b'5').contains(&sb[0]) || sb[1] != b'/' || sb[2] != b'5' {
+        return Err("score must be \"0/5\"..=\"5/5\"".to_string());
+    }
     check_field("verdict", &input.verdict, 32)?;
+    if input.verdict != "pass" && input.verdict != "changes-requested" {
+        return Err("verdict must be \"pass\" or \"changes-requested\"".to_string());
+    }
     check_field("ci_run_id", &input.ci_run_id, 128)?;
     if !is_hex_of_len(&input.commit_sha, &[40, 64]) {
         return Err("commit_sha must be 40 or 64 hex chars".to_string());
@@ -205,7 +233,7 @@ pub fn genesis_root() -> [u8; 32] {
 /// Idempotency key over every input field: an identical resubmission (e.g.
 /// an outbox flush retried after a crash between on-chain ack and local
 /// persist) returns the original log index instead of a duplicate entry.
-fn dedup_key(input: &AttestationInput) -> String {
+fn dedup_key(input: &AttestationInput, attested_by: &str) -> String {
     // Hex fields are case-insensitive digests: the same digest in upper
     // case must hit the same dedup entry, not create a duplicate.
     let commit_sha = input.commit_sha.to_ascii_lowercase();
@@ -220,6 +248,7 @@ fn dedup_key(input: &AttestationInput) -> String {
         input.verdict.as_str(),
         findings_hash.as_str(),
         input.ci_run_id.as_str(),
+        attested_by,
     ] {
         update_field(&mut h, field);
     }
@@ -260,10 +289,13 @@ thread_local! {
 }
 
 fn current_root() -> [u8; 32] {
+    // F-36: short/corrupt ROOT (migration, partial write) pads with zeros
+    // instead of panicking on `v[..32]` and trapping every call.
     ROOT.with(|r| {
         let v = r.borrow().get().clone();
         let mut out = [0u8; 32];
-        out.copy_from_slice(&v[..32]);
+        let n = v.len().min(32);
+        out[..n].copy_from_slice(&v[..n]);
         out
     })
 }
@@ -289,16 +321,18 @@ fn post_upgrade() {
 #[ic_cdk::update]
 pub fn attest(mut input: AttestationInput) -> u64 {
     let attested_by = ic_cdk::caller().to_text();
-    if !is_authorized_caller(&attested_by, &input.reviewer_principal)
-        && !ic_cdk::api::caller_is_controller()
-    {
+    // F-35: no controller bypass. A controller compromise must not be able
+    // to forge `reviewer_principal=victim`; only the reviewer itself attests.
+    if !is_authorized_caller(&attested_by, &input.reviewer_principal) {
         panic!("attest: caller is not the reviewer principal");
     }
     if let Err(e) = validate_input(&input) {
         panic!("attest: invalid input: {e}");
     }
     normalize_input(&mut input);
-    let key = dedup_key(&input);
+    // F-39: attested_by is part of the key, so a dedup hit can never mask
+    // a different submitter for the same verdict.
+    let key = dedup_key(&input, &attested_by);
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
         publish_root();
         return existing;
@@ -399,7 +433,10 @@ fn entry_input(a: &Attestation) -> AttestationInput {
 /// hashed verbatim, so legacy (pre-normalization) uppercase entries still
 /// recompute to the hash that was stored for them.
 fn recompute_entry(entry: &Attestation, prev_root: &[u8; 32]) -> Option<[u8; 32]> {
-    if entry.prev_hash != hex::encode(prev_root) {
+    // F-53: legacy uppercase stored hashes compare case-insensitively
+    // (hex digests are case-insensitive); the hash itself is recomputed
+    // over the stored `prev_hash` verbatim above via chain_hash input.
+    if !entry.prev_hash.eq_ignore_ascii_case(&hex::encode(prev_root)) {
         return None;
     }
     let root = chain_hash(
@@ -410,7 +447,7 @@ fn recompute_entry(entry: &Attestation, prev_root: &[u8; 32]) -> Option<[u8; 32]
         entry.timestamp,
         &entry.attested_by,
     );
-    (hex::encode(root) == entry.entry_hash).then_some(root)
+    hex::encode(root).eq_ignore_ascii_case(&entry.entry_hash).then_some(root)
 }
 
 /// True iff `entries` is a consecutive suffix that links step-by-step
@@ -431,9 +468,12 @@ fn suffix_reaches_root(entries: &[Attestation], mut prev_root: [u8; 32], root_he
             Some(root) => prev_root = root,
             None => return false,
         }
-        expected_index = expected_index.saturating_add(1);
+        expected_index = match expected_index.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        };
     }
-    hex::encode(prev_root) == root_hex
+    hex::encode(prev_root).eq_ignore_ascii_case(root_hex)
 }
 
 /// Verification as an update call: the answer is consensus-certified.
@@ -442,6 +482,47 @@ fn suffix_reaches_root(entries: &[Attestation], mut prev_root: [u8; 32], root_he
 /// successor to the tip recomputing each link, requiring the tip to
 /// match the certified chain root — so non-tip entries prove they are
 /// on the canonical chain, not merely internally consistent.
+fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
+    if log_index == 0 {
+        return Some(genesis_root());
+    }
+    let prev = get_attestation(log_index - 1)?;
+    let bytes = hex::decode(&prev.entry_hash).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut root = [0u8; R32_LEN];
+    root.copy_from_slice(&bytes);
+    Some(root)
+}
+const R32_LEN: usize = 32;
+
+/// F-33: stream successors one at a time (no Vec of the whole suffix);
+/// the tip itself is the O(1) case. For early entries in a long log,
+/// clients walk bounded windows with `verify_attestation_range` so no
+/// single call exceeds instruction limits.
+fn chain_to_tip(log_index: u64) -> bool {
+    let n = count();
+    if log_index >= n {
+        return false;
+    }
+    let mut prev_root = match prev_root_for(log_index) {
+        Some(r) => r,
+        None => return false,
+    };
+    for i in log_index..n {
+        let entry = match get_attestation(i) {
+            Some(a) if a.log_index == i => a,
+            _ => return false,
+        };
+        prev_root = match recompute_entry(&entry, &prev_root) {
+            Some(r) => r,
+            None => return false,
+        };
+    }
+    hex::encode(prev_root).eq_ignore_ascii_case(&log_root())
+}
+
 #[ic_cdk::update]
 pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> bool {
     let target = match get_attestation(log_index) {
@@ -455,34 +536,60 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
     {
         return false;
     }
-    let n = count();
-    if log_index >= n {
+    chain_to_tip(log_index)
+}
+
+/// F-34+F-35: certified check of *all* caller-supplied expected fields
+/// (not just findings_hash), including `attested_by == reviewer_principal`
+/// so a legacy/forged controller entry cannot verify. Clients must pass
+/// locally-known expected fields, never fields copied from an
+/// uncertified query readback.
+#[ic_cdk::update]
+pub fn verify_attestation_full(log_index: u64, expected: AttestationInput) -> bool {
+    let mut expected = expected;
+    if validate_input(&expected).is_err() {
         return false;
     }
-    let prev_root = if log_index == 0 {
-        genesis_root()
-    } else {
-        match get_attestation(log_index - 1) {
-            Some(prev) => {
-                let bytes = match hex::decode(&prev.entry_hash) {
-                    Ok(b) if b.len() == 32 => b,
-                    _ => return false,
-                };
-                let mut root = [0u8; 32];
-                root.copy_from_slice(&bytes);
-                root
-            }
-            None => return false,
-        }
+    normalize_input(&mut expected);
+    let target = match get_attestation(log_index) {
+        Some(a) => a,
+        None => return false,
     };
-    let mut suffix = Vec::new();
-    for i in log_index..n {
-        match get_attestation(i) {
-            Some(a) => suffix.push(a),
-            None => return false,
-        }
+    let matches = target.log_index == log_index
+        && target.repo == expected.repo
+        && target.pr == expected.pr
+        && target.commit_sha.eq_ignore_ascii_case(&expected.commit_sha)
+        && target.reviewer_principal == expected.reviewer_principal
+        && target.score == expected.score
+        && target.verdict == expected.verdict
+        && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
+        && target.ci_run_id == expected.ci_run_id
+        && target.attested_by == target.reviewer_principal;
+    matches && chain_to_tip(log_index)
+}
+
+/// Bounded window: `[start,end)` must link consecutively and end at
+/// `expected_end_root`. Chain windows per call (<=MAX_SCAN_PER_CALL, F-51).
+#[ic_cdk::update]
+pub fn verify_attestation_range(start: u64, end: u64, expected_end_root: String) -> bool {
+    if end <= start || end - start > MAX_SCAN_PER_CALL || end > count() {
+        return false;
     }
-    suffix_reaches_root(&suffix, prev_root, &log_root())
+    let mut prev_root = match prev_root_for(start) {
+        Some(r) => r,
+        None => return false,
+    };
+    for i in start..end {
+        let entry = match get_attestation(i) {
+            Some(a) if a.log_index == i => a,
+            _ => return false,
+        };
+        prev_root = match recompute_entry(&entry, &prev_root) {
+            Some(r) => r,
+            None => return false,
+        };
+    }
+    hex::encode(prev_root).eq_ignore_ascii_case(&expected_end_root)
 }
 
 ic_cdk::export_candid!();
@@ -568,6 +675,9 @@ mod tests {
             Box::new(|i| i.commit_sha = "g".repeat(40)),
             Box::new(|i| i.findings_hash = "a".repeat(63)),
             Box::new(|i| i.findings_hash = "z".repeat(64)),
+            Box::new(|i| i.score = "9/9".to_string()),
+            Box::new(|i| i.score = "6/5".to_string()),
+            Box::new(|i| i.verdict = "approved".to_string()),
         ];
         for mutate in cases {
             let mut bad = sample();
@@ -582,7 +692,8 @@ mod tests {
         upper.commit_sha = upper.commit_sha.to_uppercase();
         upper.findings_hash = "A".repeat(64);
         assert!(validate_input(&upper).is_ok());
-        assert_eq!(dedup_key(&upper), dedup_key(&sample()));
+        assert_eq!(dedup_key(&upper, "caller-x"), dedup_key(&sample(), "caller-x"));
+        assert_ne!(dedup_key(&sample(), "caller-x"), dedup_key(&sample(), "other"), "attested_by must be in dedup key (F-39)");
         normalize_input(&mut upper);
         assert_eq!(upper, sample());
     }

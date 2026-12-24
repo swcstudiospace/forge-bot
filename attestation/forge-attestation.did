@@ -31,4 +31,6 @@ service : {
   get_attestation : (nat64) -> (opt Attestation) query;
   log_root : () -> (text) query;
   verify_attestation : (nat64, text) -> (bool);
+  verify_attestation_full : (nat64, AttestationInput) -> (bool);
+  verify_attestation_range : (nat64, nat64, text) -> (bool);
 }

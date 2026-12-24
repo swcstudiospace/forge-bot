@@ -14,6 +14,16 @@ D1–D5 (2026-12-24) are recorded in that note.
   performs the read-back + certified verification drill.
 - `forge-attestation.did` — the canister's candid interface.
 
+Only the reviewer principal itself may attest (no controller bypass, F-35);
+`verify_attestation_full(index, expected)` certifies all expected fields and
+`attested_by == reviewer_principal`, while `verify_attestation_range` walks
+bounded (<=100-entry) windows for long logs (F-33/F-51). Score is `0/5`..`5/5`
+and verdict is `pass`/`changes-requested` only (F-37). Loopback root-key
+fetch requires `--allow-local-replica` (F-40); flush stops at the first
+failure to preserve seq order (F-41); corrupt outbox lines are quarantined
+to `*.corrupt.*`, never bricking the queue (F-46).
+Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
+
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow
 (witness) mode (D4).
