@@ -16,7 +16,7 @@ defmodule Wanda.Session do
   A session that dies is restarted by its `Wanda.Warden`.
   """
 
-  use GenServer
+  use GenServer, restart: :temporary
 
   alias Wanda.{Clarify, Core, Journal, Lease, Policy, Projection}
 
@@ -369,11 +369,13 @@ defmodule Wanda.Session do
     {start_task(state, :model, nil, work), []}
   end
 
-  # Bounded, and a dead or busy session drops the piece instead of crashing the task.
+  # No timeout: an emitting provider/executor waits until the session has taken the piece
+  # (docs/HOST.md), however long the session is busy. Only a session that is already gone
+  # drops the piece, since there is no session left to take it.
   defp emit_call(session, message) do
-    GenServer.call(session, message, 35_000)
+    GenServer.call(session, message, :infinity)
   catch
-    :exit, _reason -> :ok
+    :exit, {:noproc, _call} -> :ok
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do

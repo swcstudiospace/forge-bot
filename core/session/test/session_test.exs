@@ -746,6 +746,8 @@ defmodule Wanda.SessionTest do
     File.mkdir_p!(context.root)
     core = Path.join(context.root, "not-a-program")
     File.write!(core, "")
+    # Executable, so accepted at start; starting it still fails (empty file).
+    File.chmod!(core, 0o755)
     {host, _pid} = host(context, core: {core, []})
 
     :ok = input(host, "u1")
@@ -764,15 +766,28 @@ defmodule Wanda.SessionTest do
     File.ln_s!(tree, Path.join(context.root, "link"))
     guest = {Wanda.Executor.Guest, guest: :none}
     inside = {Wanda.Policy.JsonFile, Path.join(context.root, "link/policy.json")}
+    non_exec = Path.join(context.root, "not-exec-core")
+    File.write!(non_exec, "")
+
+    # Kernel path is tree/policy.json (link -> tree/sub, then ".."), though the
+    # lexical path x/policy.json looks outside the tree.
+    File.mkdir_p!([Path.join(tree, "sub"), Path.join(context.root, "x")])
+    File.ln_s!(Path.join(tree, "sub"), Path.join(context.root, "x/link"))
+    via_dotdot = {Wanda.Policy.JsonFile, Path.join(context.root, "x/link/../policy.json")}
+
+    assert %{restart: :temporary} = Wanda.Session.child_spec([])
 
     for {opts, message} <- [
           {[max_failure: 1], ~r/unknown options/},
           {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
+          {[core: {non_exec, []}], ~r/not executable/},
+          {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
           {[core: {nil, []}], ~r/qemu/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
           {[tools: [%{"name" => "x"}]], ~r/not a tool/},
           {[timeouts: %{models: 1}], ~r/not a timeout/},
           {[policy: inside, work_tree: tree], ~r/inside the work tree/},
+          {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: inside, executor: guest], ~r/give work_tree/}
         ] do
       assert_raise ArgumentError, message, fn -> host(context, opts) end

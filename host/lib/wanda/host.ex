@@ -283,7 +283,20 @@ defmodule Wanda.Host do
   defp check_core({nil, _args}), do: refuse("the core needs qemu-x86_64, which is not found")
 
   defp check_core({executable, args}) when is_binary(executable) and is_list(args) do
+    unless Enum.all?(args, &is_binary/1),
+      do: refuse("core arguments must be strings: #{inspect(args)}")
+
     unless File.regular?(executable), do: refuse("no core at #{executable}")
+
+    unless executable?(executable),
+      do: refuse("no core at #{executable} (not executable)")
+  end
+
+  defp executable?(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{mode: mode}} -> Bitwise.band(mode, 0o111) != 0
+      _error -> false
+    end
   end
 
   defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
@@ -354,7 +367,7 @@ defmodule Wanda.Host do
           resolved_path == :unresolved or resolved_tree == :unresolved ->
             refuse("cannot resolve the policy file #{path} or work tree #{tree} for symlink loops")
 
-          inside?(Path.expand(path), Path.expand(tree)) or inside?(resolved_path, resolved_tree) ->
+          inside?(resolved_path, resolved_tree) ->
             refuse("the policy file #{path} is inside the work tree #{tree}")
 
           true ->
@@ -376,20 +389,30 @@ defmodule Wanda.Host do
   # The path with its symbolic links followed, as far as it exists; :unresolved on a loop.
   # Remaining components are kept after a link (its target may be relative, with ..).
   defp resolve(path, links \\ 40) do
-    [top | parts] = path |> Path.expand() |> Path.split()
+    # Made absolute without collapsing "." or "..": those are walked below, after any
+    # preceding symlink has been followed, as the kernel would walk them.
+    absolute =
+      if Path.type(path) == :absolute, do: path, else: Path.join(File.cwd!(), path)
+
+    [top | parts] = Path.split(absolute)
     resolve_parts(top, parts, links)
   end
 
   defp resolve_parts(dir, [], _links), do: dir
+  defp resolve_parts(dir, ["." | rest], links), do: resolve_parts(dir, rest, links)
+  defp resolve_parts(dir, [".." | rest], links), do: resolve_parts(Path.dirname(dir), rest, links)
 
   defp resolve_parts(dir, [part | rest], links) do
     next = Path.join(dir, part)
 
     case File.read_link(next) do
       {:ok, target} when links > 0 ->
-        expanded = Path.expand(target, dir)
-        [top | parts] = Path.split(expanded)
-        resolve_parts(top, parts ++ rest, links - 1)
+        if Path.type(target) == :absolute do
+          [top | parts] = Path.split(target)
+          resolve_parts(top, parts ++ rest, links - 1)
+        else
+          resolve_parts(dir, Path.split(target) ++ rest, links - 1)
+        end
 
       {:ok, _target} ->
         :unresolved
