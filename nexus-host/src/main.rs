@@ -1,0 +1,205 @@
+//! forge-nexus-host — pilot host tooling for the self-hosted Cognitive Nexus
+//! (Forge × ICP programme, W2). Governance (principals, grants, actor
+//! bindings) is a control plane reachable only from a host program, never
+//! from a KML clause — this binary is that host program.
+//!
+//! Commands:
+//!   bootstrap --db <path>
+//!       Install + activate the bundled schema packages, create the estate
+//!       principals (D5: forge, cosmo, ove) and grant each assert + recall
+//!       actions in the default space. Idempotent (ensure_* where offered).
+//!   bind --db <path> --principal <forge|cosmo|ove> --actor <concept-id>
+//!       Bind a principal to its semantic actor Concept.
+//!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip>
+//!       Execute one KIP statement under the chosen session; print the
+//!       response status + first result as JSON.
+//!   principals --db <path>
+//!       List the principals the bootstrap created (read-back).
+
+use anyhow::{Context, Result};
+use anda_cognitive_nexus::governance::store::{ActorBindingDraft, GrantDraft, PrincipalDraft};
+use anda_cognitive_nexus::governance::{AuthContext, SYSTEM_PRINCIPAL};
+use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
+use anda_cognitive_nexus::profiles::{COGNITIVE_MEMORY, GENERAL_DOMAIN};
+use anda_cognitive_nexus::CognitiveNexus;
+use anda_db::database::{AndaDB, DBConfig};
+use anda_db::storage::StorageConfig;
+use anda_kip::Executor as _;
+use anda_object_store::MetaStoreBuilder;
+use object_store::local::LocalFileSystem;
+use std::sync::Arc;
+
+const PILOT_ACTIONS: &[&str] = &[
+    "discover",
+    "read",
+    "search",
+    "project",
+    "read_history",
+    "create",
+    "assert",
+    "retract_own",
+    "supersede_own",
+];
+
+fn principal_id(short: &str) -> String {
+    format!("kip:principal:{short}")
+}
+
+async fn connect(db_path: &str) -> Result<CognitiveNexus> {
+    // Mirror anda_cognitive_nexus_server's storage stack exactly (its
+    // main.rs build_object_store + DBConfig): a plain LocalFileSystem
+    // rejects PutMode::Update writes; the server wraps it in a MetaStore
+    // (capacity 100_000) with fsync, and configures the DB storage as
+    // below. The host must open the DB the same way or bootstrap fails
+    // and, worse, could diverge from the server's view of the data.
+    // NOTE: the server also holds a single-writer lock file
+    // (.anda-nexus-writer.lock) in the db dir — run this host only while
+    // the pilot server is stopped.
+    let local = LocalFileSystem::new_with_prefix(db_path)?.with_fsync(true);
+    let store = MetaStoreBuilder::new(local, 100_000).build();
+    let db = AndaDB::connect(
+        Arc::new(store),
+        DBConfig {
+            name: "anda_db".to_string(),
+            description: "Anda DB".to_string(),
+            storage: StorageConfig {
+                cache_max_bytes: Some(67_108_864),
+                compress_level: 3,
+                object_chunk_size: 256 * 1024,
+                bucket_overload_size: 1024 * 1024,
+                max_small_object_size: 1024 * 1024 * 10,
+                ..Default::default()
+            },
+            lock: None,
+        },
+    )
+    .await?;
+    Ok(CognitiveNexus::connect(Arc::new(db)).await?)
+}
+
+fn arg(args: &[String], name: &str) -> Result<String> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .with_context(|| format!("missing required argument {name}"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+    match cmd {
+        "bootstrap" => {
+            let db = arg(&args, "--db")?;
+            let nexus = connect(&db).await?;
+            nexus
+                .install_and_activate(
+                    &[("bundled", COGNITIVE_MEMORY), ("bundled", GENERAL_DOMAIN)],
+                    DEFAULT_SPACE,
+                )
+                .await?;
+            println!("schema packages installed+activated in space {DEFAULT_SPACE}");
+            for (short, class, label) in [
+                ("forge", "agent", "Forge (Duet review leg)"),
+                ("cosmo", "agent", "Cosmo (Super Intelligence)"),
+                ("ove", "human", "Ove (owner)"),
+            ] {
+                let pid = principal_id(short);
+                nexus
+                    .governance()
+                    .ensure_principal(PrincipalDraft {
+                        principal_id: pid.clone(),
+                        principal_class: class.to_string(),
+                        display_name: label.to_string(),
+                        ..Default::default()
+                    })
+                    .await?;
+                println!("principal ensured: {pid} ({class})");
+                nexus
+                    .governance()
+                    .create_grant(
+                        GrantDraft {
+                            space_id: DEFAULT_SPACE.to_string(),
+                            grantee_principal: pid.clone(),
+                            actions: PILOT_ACTIONS.iter().map(|s| s.to_string()).collect(),
+                            ..Default::default()
+                        },
+                        SYSTEM_PRINCIPAL,
+                    )
+                    .await?;
+                println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len());
+            }
+            Ok(())
+        }
+        "bind" => {
+            let db = arg(&args, "--db")?;
+            let short = arg(&args, "--principal")?;
+            let actor = arg(&args, "--actor")?;
+            let nexus = connect(&db).await?;
+            let binding = nexus
+                .governance()
+                .create_binding(
+                    ActorBindingDraft {
+                        principal_id: principal_id(&short),
+                        actor_key: actor.clone(),
+                        // "self" + "verified": the principal IS this actor.
+                        // An empty/default class makes the gate treat the
+                        // principal's own assertions as attributed speech
+                        // about a stranger (record_attributed_assertion).
+                        binding_class: "self".to_string(),
+                        assurance: "verified".to_string(),
+                        scope: DEFAULT_SPACE.to_string(),
+                    },
+                    SYSTEM_PRINCIPAL,
+                )
+                .await?;
+            println!(
+                "binding created: {} -> actor {} (binding id {})",
+                principal_id(&short),
+                actor,
+                binding._id
+            );
+            Ok(())
+        }
+        "probe" => {
+            let db = arg(&args, "--db")?;
+            let as_who = arg(&args, "--as")?;
+            let file = arg(&args, "--file")?;
+            let statement = std::fs::read_to_string(&file)?;
+            let nexus = connect(&db).await?;
+            let session = if as_who == "system" {
+                nexus.system_session()
+            } else {
+                nexus.session(AuthContext::principal(&principal_id(&as_who)))
+            };
+            let mut request = anda_kip::Request::single(statement.as_str());
+            // Optional :name parameter bindings (element ids etc.) from a
+            // JSON object file: --params <file.json>. KIP `:name` tokens in
+            // the statement resolve against these.
+            if let Some(w) = args.windows(2).find(|w| w[0] == "--params") {
+                let raw = std::fs::read_to_string(&w[1])?;
+                let value: serde_json::Value = serde_json::from_str(&raw)?;
+                if let serde_json::Value::Object(map) = value {
+                    request.parameters = Some(map);
+                }
+            }
+            let parsed = anda_kip::parse_kip(&statement)?;
+            let response = session
+                .execute(parsed, &request, &request.operations[0])
+                .await;
+            println!("status: {:?}", response.status);
+            match response.first_result() {
+                Some(v) => println!("{}", serde_json::to_string_pretty(v)?),
+                None => println!("(no result)"),
+            }
+            if format!("{:?}", response.status) != "Succeeded" {
+                println!("results: {:#?}", response.results);
+            }
+            Ok(())
+        }
+        _ => {
+            eprintln!("usage: bootstrap|bind|probe (see file header)");
+            std::process::exit(2);
+        }
+    }
+}

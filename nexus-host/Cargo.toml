@@ -1,0 +1,17 @@
+[package]
+name = "forge-nexus-host"
+version = "0.1.0"
+edition = "2021"
+
+# Pilot host tooling for the self-hosted Cognitive Nexus (Forge x ICP, W2).
+# Path deps pin the estate's anda-db checkout (~/src/repos/anda-db,
+# commit 7666ff2, Nexus 0.17.0 / anda_db 0.15.0 / anda_kip 0.16.3).
+[dependencies]
+anda_cognitive_nexus = { path = "../../anda-db/rs/anda_cognitive_nexus" }
+anda_kip = { path = "../../anda-db/rs/anda_kip" }
+anda_db = { path = "../../anda-db/rs/anda_db" }
+anda_object_store = { path = "../../anda-db/rs/anda_object_store" }
+anyhow = "1"
+object_store = "0.14"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
