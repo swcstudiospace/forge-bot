@@ -19,6 +19,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 const MAX_RECORD_BYTES: u32 = 8_192;
+/// Upper bound on entries scanned by one `find_by_pr*` query call, so a
+/// growing log cannot trap the call. Older entries remain reachable through
+/// `find_by_pr_page` windows / `get_attestation`.
+const MAX_SCAN_PER_CALL: u64 = 1_000;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct AttestationInput {
@@ -46,7 +50,8 @@ pub struct Attestation {
     pub timestamp: u64,
     /// Principal that submitted the record (transport identity).
     pub attested_by: String,
-    /// Hash-chain link: entry hash of the previous entry (hex), "" for genesis.
+    /// Hash-chain link: entry hash of the previous entry (hex); for genesis,
+    /// the hex of the 32 zero-byte genesis root.
     pub prev_hash: String,
     /// This entry's hash-chain hash (hex).
     pub entry_hash: String,
@@ -95,10 +100,53 @@ impl ic_stable_structures::Storable for Attestation {
     };
 }
 
-/// Pure hash-chain step: SHA-256 over the previous root and every field of the
-/// new entry. Deterministic; unit-tested on the host.
+/// True iff `caller` may attest as `reviewer_principal`: the transport
+/// caller must be the reviewer itself. Canister controllers may additionally
+/// attest on a reviewer's behalf (checked separately in `attest`).
+pub fn is_authorized_caller(caller: &str, reviewer_principal: &str) -> bool {
+    !caller.is_empty() && caller == reviewer_principal
+}
+
+fn check_field(name: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.is_empty() || value.len() > max || value.chars().any(|c| c.is_control()) {
+        return Err(format!("{name} must be 1..={max} bytes without control chars"));
+    }
+    Ok(())
+}
+
+fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
+    lens.contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Reject malformed/oversized input before it is candid-encoded into the
+/// bounded stable record (F-3). `findings_hash` must be a SHA-256 hex digest;
+/// `commit_sha` a git SHA-1 (40 hex) or SHA-256 (64 hex) digest.
+pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
+    check_field("repo", &input.repo, 128)?;
+    check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    check_field("score", &input.score, 16)?;
+    check_field("verdict", &input.verdict, 32)?;
+    check_field("ci_run_id", &input.ci_run_id, 128)?;
+    if !is_hex_of_len(&input.commit_sha, &[40, 64]) {
+        return Err("commit_sha must be 40 or 64 hex chars".to_string());
+    }
+    if !is_hex_of_len(&input.findings_hash, &[64]) {
+        return Err("findings_hash must be 64 hex chars".to_string());
+    }
+    Ok(())
+}
+
+fn update_field(h: &mut Sha256, field: &str) {
+    h.update((field.len() as u64).to_be_bytes());
+    h.update(field.as_bytes());
+}
+
+/// Pure hash-chain step: SHA-256 over the previous root, the stored
+/// `prev_hash` link, and every field of the new entry. Deterministic;
+/// unit-tested on the host.
 pub fn chain_hash(
     prev_root: &[u8; 32],
+    prev_hash: &str,
     log_index: u64,
     input: &AttestationInput,
     timestamp: u64,
@@ -106,6 +154,7 @@ pub fn chain_hash(
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(prev_root);
+    update_field(&mut h, prev_hash);
     h.update(log_index.to_be_bytes());
     for field in [
         input.repo.as_str(),
@@ -127,6 +176,26 @@ pub fn chain_hash(
 
 pub fn genesis_root() -> [u8; 32] {
     [0u8; 32]
+}
+
+/// Idempotency key over every input field: an identical resubmission (e.g.
+/// an outbox flush retried after a crash between on-chain ack and local
+/// persist) returns the original log index instead of a duplicate entry.
+fn dedup_key(input: &AttestationInput) -> String {
+    let mut h = Sha256::new();
+    for field in [
+        input.repo.as_str(),
+        &input.pr.to_string(),
+        input.commit_sha.as_str(),
+        input.reviewer_principal.as_str(),
+        input.score.as_str(),
+        input.verdict.as_str(),
+        input.findings_hash.as_str(),
+        input.ci_run_id.as_str(),
+    ] {
+        update_field(&mut h, field);
+    }
+    hex::encode(h.finalize())
 }
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -154,6 +223,12 @@ thread_local! {
             0u64,
         )
     );
+
+    static DEDUP: RefCell<StableBTreeMap<String, u64, Memory>> = RefCell::new(
+        StableBTreeMap::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(3)))
+        )
+    );
 }
 
 fn current_root() -> [u8; 32] {
@@ -166,33 +241,61 @@ fn current_root() -> [u8; 32] {
 }
 
 /// Append one attestation. Returns the log index assigned.
-/// The caller is recorded as `attested_by`; the reviewer principal is carried
-/// in the record itself (Forge's principal, design note §5).
+/// Authorization: the transport caller must be `reviewer_principal` itself
+/// (or a canister controller attesting on its behalf); anything else traps,
+/// so no principal can forge another reviewer's attestation. Malformed or
+/// oversized input likewise traps before any write. An identical
+/// resubmission returns the original log index (idempotency).
 #[ic_cdk::update]
 pub fn attest(input: AttestationInput) -> u64 {
-    let timestamp = ic_cdk::api::time();
     let attested_by = ic_cdk::caller().to_text();
+    if !is_authorized_caller(&attested_by, &input.reviewer_principal)
+        && !ic_cdk::api::caller_is_controller()
+    {
+        panic!("attest: caller is not the reviewer principal");
+    }
+    if let Err(e) = validate_input(&input) {
+        panic!("attest: invalid input: {e}");
+    }
+    let key = dedup_key(&input);
+    if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
+        return existing;
+    }
+    let timestamp = ic_cdk::api::time();
     let prev_root = current_root();
+    let prev_hash = hex::encode(prev_root);
     let log_index = COUNT.with(|c| *c.borrow().get());
-    let entry_hash = chain_hash(&prev_root, log_index, &input, timestamp, &attested_by);
+    let entry_hash = chain_hash(&prev_root, &prev_hash, log_index, &input, timestamp, &attested_by);
     let record = Attestation::from_input(
         &input,
         log_index,
         timestamp,
         attested_by,
-        if log_index == 0 {
-            String::new()
-        } else {
-            hex::encode(prev_root)
-        },
+        prev_hash,
         hex::encode(entry_hash),
     );
-    LOG.with(|l| l.borrow_mut().insert(log_index, record));
+    if record.to_bytes().len() > MAX_RECORD_BYTES as usize {
+        panic!("attest: encoded record exceeds {MAX_RECORD_BYTES} bytes");
+    }
+    LOG.with(|l| {
+        l.borrow_mut()
+            .insert(log_index, record)
+            .expect("persist attestation");
+    });
     ROOT.with(|r| {
-        let _ = r.borrow_mut().set(entry_hash.to_vec());
+        r.borrow_mut()
+            .set(entry_hash.to_vec())
+            .expect("persist chain root");
     });
     COUNT.with(|c| {
-        let _ = c.borrow_mut().set(log_index + 1);
+        c.borrow_mut()
+            .set(log_index + 1)
+            .expect("persist log count");
+    });
+    DEDUP.with(|d| {
+        d.borrow_mut()
+            .insert(key, log_index)
+            .expect("persist dedup index");
     });
     // Publish the chain root as certified data so certified reads can verify
     // the log's tip without trusting a single replica.
@@ -205,10 +308,22 @@ pub fn get_attestation(log_index: u64) -> Option<Attestation> {
     LOG.with(|l| l.borrow().get(&log_index))
 }
 
+/// Bounded scan of the most recent `MAX_SCAN_PER_CALL` entries.
 #[ic_cdk::query]
 pub fn find_by_pr(repo: String, pr: u64) -> Vec<Attestation> {
+    let start = count().saturating_sub(MAX_SCAN_PER_CALL);
+    find_by_pr_page(repo, pr, start, MAX_SCAN_PER_CALL)
+}
+
+/// Bounded window scan: at most `MAX_SCAN_PER_CALL` entries starting at
+/// `from_index` (limit is clamped), so lookup cost stays within instruction
+/// limits however long the log grows. Walk windows to cover full history.
+#[ic_cdk::query]
+pub fn find_by_pr_page(repo: String, pr: u64, from_index: u64, limit: u64) -> Vec<Attestation> {
     let n = count();
-    (0..n)
+    let start = from_index.min(n);
+    let end = start.saturating_add(limit.min(MAX_SCAN_PER_CALL)).min(n);
+    (start..end)
         .filter_map(|i| get_attestation(i))
         .filter(|a| a.repo == repo && a.pr == pr)
         .collect()
@@ -225,38 +340,60 @@ pub fn log_root() -> String {
 }
 
 /// Verification as an update call: the answer is consensus-certified.
-/// Recomputes the hash chain from genesis to `log_index` from the stored
-/// fields and checks the stored entry hash, the findings hash, and — when
-/// `log_index` is the tip — the certified chain root.
+/// O(1) single-step verification (bounded however long the log grows): checks
+/// the findings hash, the stored `prev_hash` link against the predecessor
+/// root (genesis root for index 0), recomputes this entry's hash from its
+/// stored fields — `chain_hash` covers `prev_hash`, so a tampered link also
+/// breaks the entry hash — and, at the tip, the certified chain root. A
+/// full-chain audit remains possible by paging `get_attestation` externally.
 #[ic_cdk::update]
 pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> bool {
     let target = match get_attestation(log_index) {
         Some(a) => a,
         None => return false,
     };
-    if target.findings_hash != expected_findings_hash {
+    if target.findings_hash != expected_findings_hash || target.log_index != log_index {
         return false;
     }
-    let mut root = genesis_root();
-    for i in 0..=log_index {
-        let a = match get_attestation(i) {
-            Some(a) => a,
+    let (prev_root, expected_prev_hash) = if log_index == 0 {
+        (genesis_root(), hex::encode(genesis_root()))
+    } else {
+        match get_attestation(log_index - 1) {
+            Some(prev) => {
+                let bytes = match hex::decode(&prev.entry_hash) {
+                    Ok(b) if b.len() == 32 => b,
+                    _ => return false,
+                };
+                let mut root = [0u8; 32];
+                root.copy_from_slice(&bytes);
+                (root, prev.entry_hash.clone())
+            }
             None => return false,
-        };
-        let input = AttestationInput {
-            repo: a.repo.clone(),
-            pr: a.pr,
-            commit_sha: a.commit_sha.clone(),
-            reviewer_principal: a.reviewer_principal.clone(),
-            score: a.score.clone(),
-            verdict: a.verdict.clone(),
-            findings_hash: a.findings_hash.clone(),
-            ci_run_id: a.ci_run_id.clone(),
-        };
-        root = chain_hash(&root, i, &input, a.timestamp, &a.attested_by);
-        if hex::encode(root) != a.entry_hash {
-            return false;
         }
+    };
+    if target.prev_hash != expected_prev_hash {
+        return false;
+    }
+    let input = AttestationInput {
+        repo: target.repo.clone(),
+        pr: target.pr,
+        commit_sha: target.commit_sha.clone(),
+        reviewer_principal: target.reviewer_principal.clone(),
+        score: target.score.clone(),
+        verdict: target.verdict.clone(),
+        findings_hash: target.findings_hash.clone(),
+        ci_run_id: target.ci_run_id.clone(),
+    };
+    let root = chain_hash(
+        &prev_root,
+        &target.prev_hash,
+        log_index,
+        &input,
+        target.timestamp,
+        &target.attested_by,
+    );
+    if hex::encode(root) != target.entry_hash {
+        return false;
     }
     if log_index + 1 == count() && hex::encode(root) != log_root() {
         return false;
@@ -274,7 +411,7 @@ mod tests {
         AttestationInput {
             repo: "swcstudiospace/Cosmo".to_string(),
             pr: 246,
-            commit_sha: "ba29f223".to_string(),
+            commit_sha: "ba29f223ba29f223ba29f223ba29f223ba29f223".to_string(),
             reviewer_principal: "forge-test-principal".to_string(),
             score: "2/5".to_string(),
             verdict: "changes-requested".to_string(),
@@ -283,27 +420,68 @@ mod tests {
         }
     }
 
+    fn genesis_prev_hash() -> String {
+        hex::encode(genesis_root())
+    }
+
     #[test]
     fn chain_is_deterministic() {
-        let a = chain_hash(&genesis_root(), 0, &sample(), 1_700_000_000, "caller-x");
-        let b = chain_hash(&genesis_root(), 0, &sample(), 1_700_000_000, "caller-x");
+        let a = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &sample(), 1_700_000_000, "caller-x");
+        let b = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &sample(), 1_700_000_000, "caller-x");
         assert_eq!(a, b);
     }
 
     #[test]
     fn chain_detects_field_tamper() {
         let mut tampered = sample();
-        let a = chain_hash(&genesis_root(), 0, &sample(), 1_700_000_000, "caller-x");
+        let a = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &sample(), 1_700_000_000, "caller-x");
         tampered.score = "5/5".to_string();
-        let b = chain_hash(&genesis_root(), 0, &tampered, 1_700_000_000, "caller-x");
+        let b = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &tampered, 1_700_000_000, "caller-x");
         assert_ne!(a, b, "changing the score must change the entry hash");
     }
 
     #[test]
+    fn chain_detects_prev_hash_tamper() {
+        let a = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &sample(), 1_700_000_000, "caller-x");
+        let b = chain_hash(&genesis_root(), &"f".repeat(64), 0, &sample(), 1_700_000_000, "caller-x");
+        assert_ne!(a, b, "changing prev_hash must change the entry hash");
+    }
+
+    #[test]
     fn chain_detects_order_tamper() {
-        let a = chain_hash(&genesis_root(), 0, &sample(), 1_700_000_000, "caller-x");
-        let b = chain_hash(&a, 1, &sample(), 1_700_000_100, "caller-x");
-        let c = chain_hash(&genesis_root(), 1, &sample(), 1_700_000_100, "caller-x");
+        let a = chain_hash(&genesis_root(), &genesis_prev_hash(), 0, &sample(), 1_700_000_000, "caller-x");
+        let b = chain_hash(&a, &hex::encode(a), 1, &sample(), 1_700_000_100, "caller-x");
+        let c = chain_hash(&genesis_root(), &genesis_prev_hash(), 1, &sample(), 1_700_000_100, "caller-x");
         assert_ne!(b, c, "the same entry at a different chain position must differ");
+    }
+
+    #[test]
+    fn only_the_reviewer_principal_is_authorized() {
+        assert!(is_authorized_caller("forge-p", "forge-p"));
+        assert!(!is_authorized_caller("attacker", "forge-p"));
+        assert!(!is_authorized_caller("", ""));
+    }
+
+    #[test]
+    fn validate_accepts_sample_and_rejects_each_bad_field() {
+        assert!(validate_input(&sample()).is_ok());
+        let cases: Vec<Box<dyn Fn(&mut AttestationInput)>> = vec![
+            Box::new(|i| i.repo = String::new()),
+            Box::new(|i| i.repo = "x".repeat(129)),
+            Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.score = String::new()),
+            Box::new(|i| i.score = "x".repeat(17)),
+            Box::new(|i| i.verdict = String::new()),
+            Box::new(|i| i.ci_run_id = "x".repeat(129)),
+            Box::new(|i| i.commit_sha = "ba29f223".to_string()),
+            Box::new(|i| i.commit_sha = "g".repeat(40)),
+            Box::new(|i| i.findings_hash = "a".repeat(63)),
+            Box::new(|i| i.findings_hash = "z".repeat(64)),
+        ];
+        for mutate in cases {
+            let mut bad = sample();
+            mutate(&mut bad);
+            assert!(validate_input(&bad).is_err(), "must reject {bad:?}");
+        }
     }
 }

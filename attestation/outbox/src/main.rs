@@ -84,9 +84,43 @@ fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
     Ok(out)
 }
 
+/// Advisory lockfile serializing submit/flush read-modify-write cycles
+/// across processes. `create_new` is the atomic claim; a lock older than
+/// 60s is treated as stale (holder died) and reclaimed. Removed on drop.
+struct OutboxLock {
+    path: PathBuf,
+}
+
+impl Drop for OutboxLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("outbox.lock");
+    for _ in 0..100 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(OutboxLock { path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(m) = std::fs::metadata(&path) {
+                    if m.modified().map(|t| t.elapsed().map(|d| d.as_secs() > 60).unwrap_or(false)).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("timed out acquiring outbox lock {}", path.display())
+}
+
 fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    let tmp = data_dir.join("outbox.jsonl.tmp");
+    let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", std::process::id()));
     let mut text = String::new();
     for e in entries {
         text.push_str(&serde_json::to_string(e)?);
@@ -111,10 +145,36 @@ async fn build_agent(url: &str, identity_pem: &Path) -> Result<Agent> {
         .with_url(url)
         .with_identity(identity)
         .build()?;
-    if url.contains("127.0.0.1") || url.contains("localhost") {
+    if is_local_url(url) {
         agent.fetch_root_key().await?;
     }
     Ok(agent)
+}
+
+/// Host part of `url` (lowercased, port/userinfo/brackets stripped), so
+/// trust decisions compare the exact host, never a substring.
+fn url_host(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(rest[..end].to_ascii_lowercase());
+    }
+    let host = hostport.split(':').next()?;
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Local replica iff the exact host is a loopback alias or a single-label
+/// container/intranet hostname — `localhost.evil.example` is not local.
+fn is_local_url(url: &str) -> bool {
+    match url_host(url) {
+        Some(h) => {
+            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+                || (!h.is_empty() && !h.contains('.'))
+        }
+        None => false,
+    }
 }
 
 #[tokio::main]
@@ -128,6 +188,7 @@ async fn main() -> Result<()> {
             let verdict: AttestationInput =
                 serde_json::from_str(&std::fs::read_to_string(&file)?)
                     .with_context(|| format!("parse verdict file {file}"))?;
+            let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
             let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
             entries.push(OutboxEntry {
@@ -153,6 +214,7 @@ async fn main() -> Result<()> {
             let url = arg(&args, "--url")?;
             let canister = Principal::from_text(arg(&args, "--canister")?)?;
             let identity = PathBuf::from(arg(&args, "--identity")?);
+            let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
             if !entries.iter().any(|e| e.status == "pending") {
                 println!("flush: nothing pending");
@@ -168,27 +230,48 @@ async fn main() -> Result<()> {
             };
             let mut delivered = 0usize;
             let mut failed = 0usize;
-            for entry in entries.iter_mut().filter(|e| e.status == "pending") {
-                let call = agent
-                    .update(&canister, "attest")
-                    .with_arg(Encode!(&entry.verdict)?)
-                    .call_and_wait()
-                    .await;
-                match call {
-                    Ok(bytes) => {
-                        let log_index = Decode!(bytes.as_slice(), u64)?;
-                        entry.status = "acked".to_string();
-                        entry.log_index = Some(log_index);
-                        delivered += 1;
-                        println!("flush: seq={} acked log_index={}", entry.seq, log_index);
-                    }
+            // Per-entry failures (encode/decode/delivery) never abort the
+            // loop, and each ack is persisted immediately so a crash or a
+            // later entry's failure cannot resubmit already-acked entries.
+            // The canister also dedups identical resubmissions.
+            for idx in 0..entries.len() {
+                let (seq, verdict) = (entries[idx].seq, entries[idx].verdict.clone());
+                if entries[idx].status != "pending" {
+                    continue;
+                }
+                let encoded = match Encode!(&verdict) {
+                    Ok(b) => b,
                     Err(e) => {
                         failed += 1;
-                        eprintln!("flush: seq={} delivery failed ({e}); stays pending", entry.seq);
+                        eprintln!("flush: seq={seq} encode failed ({e}); stays pending");
+                        continue;
+                    }
+                };
+                match agent.update(&canister, "attest").with_arg(encoded).call_and_wait().await {
+                    Ok(bytes) => match Decode!(bytes.as_slice(), u64) {
+                        Ok(log_index) => {
+                            entries[idx].status = "acked".to_string();
+                            entries[idx].log_index = Some(log_index);
+                            delivered += 1;
+                            println!("flush: seq={seq} acked log_index={log_index}");
+                            if let Err(e) = write_entries(&data_dir, &entries) {
+                                eprintln!("flush: seq={seq} ack persist failed ({e:#}); will retry final write");
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            eprintln!("flush: seq={seq} decode failed ({e}); stays pending");
+                        }
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("flush: seq={seq} delivery failed ({e}); stays pending");
                     }
                 }
             }
-            write_entries(&data_dir, &entries)?;
+            if let Err(e) = write_entries(&data_dir, &entries) {
+                eprintln!("flush: final persist failed ({e:#}); acked seqs may resubmit and dedup on-chain");
+            }
             println!("flush: delivered={delivered} failed={failed}");
             Ok(())
         }
