@@ -14,9 +14,12 @@
 //! Usage:
 //!   forge-attestation-outbox submit --data-dir <dir> --file <verdict.json>
 //!   forge-attestation-outbox flush  --data-dir <dir> --url <replica-url> \
-//!       --canister <canister-id> --identity <identity.pem>
+//!       --canister <canister-id> --identity <identity.pem> [--allow-local-replica]
 //!   forge-attestation-outbox verify --url <replica-url> --canister <id> \
-//!       --identity <identity.pem> --index <n> --findings-hash <hex>
+//!       --identity <identity.pem> --index <n> --findings-hash <hex> [--allow-local-replica]
+//! `submit` never waits indefinitely for the outbox lock: after a short
+//! bounded wait it appends to a local spill file that the next `flush`
+//! merges under the lock, so Forge is never blocked behind a flush.
 //!   forge-attestation-outbox pending --data-dir <dir>
 
 use anyhow::{Context, Result};
@@ -78,6 +81,14 @@ fn validate_input(input: &AttestationInput) -> Result<(), String> {
         return Err("findings_hash must be 64 hex chars".to_string());
     }
     Ok(())
+}
+
+/// Canonicalize hex digests to lowercase before storage, so the stored
+/// entry matches the lowercase digest standard tooling produces and
+/// `verify_attestation`'s comparison (and the canister dedup key) hit.
+fn normalize_input(input: &mut AttestationInput) {
+    input.commit_sha.make_ascii_lowercase();
+    input.findings_hash.make_ascii_lowercase();
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -250,13 +261,39 @@ fn spawn_heartbeat(
 }
 
 fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
+    // Flush queues indefinitely: it is the explicit delivery step and may
+    // hold the lock across network delivery for >60s.
+    Ok(acquire_lock_deadline(data_dir, None)?.expect("no deadline never times out"))
+}
+
+/// Bounded lock acquisition for `submit`, which must return immediately and
+/// never block Forge: a live flush holder refreshes the lock via heartbeat,
+/// so the 60s stale rule may never fire behind a stuck network call.
+/// Returns `Ok(None)` when the deadline passes; the caller queues locally
+/// (spill file) instead of waiting.
+fn acquire_lock_with_timeout(
+    data_dir: &Path,
+    timeout: std::time::Duration,
+) -> Result<Option<OutboxLock>> {
+    acquire_lock_deadline(
+        data_dir,
+        Some(std::time::Instant::now() + timeout),
+    )
+}
+
+fn acquire_lock_deadline(
+    data_dir: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<OutboxLock>> {
     use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("outbox.lock");
-    // Queue indefinitely for the lock: flush may hold it across network
-    // delivery for >60s, and submit must queue behind it (local write only,
-    // no network) instead of failing and losing the verdict.
     loop {
+        if let Some(d) = deadline {
+            if std::time::Instant::now() >= d {
+                return Ok(None);
+            }
+        }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => {
                 let token = lock_token();
@@ -265,13 +302,13 @@ fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
                 let stop = Arc::new(AtomicBool::new(false));
                 let heartbeat =
                     spawn_heartbeat(file.clone(), path.clone(), token.clone(), stop.clone());
-                return Ok(OutboxLock {
+                return Ok(Some(OutboxLock {
                     path,
                     token,
                     file,
                     stop,
                     heartbeat: Some(heartbeat),
-                });
+                }));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let observed = std::fs::read_to_string(&path).ok();
@@ -345,6 +382,90 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
     Ok(())
 }
 
+/// Append-only spill file `submit` writes to when the outbox lock is held
+/// by a flush past submit's bounded wait. `flush` merges it under the lock;
+/// writing it never requires the lock, so submit cannot hang behind flush
+/// (whose in-memory snapshot would otherwise overwrite a lock-free append
+/// to `outbox.jsonl`).
+fn spill_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("outbox-spill.jsonl")
+}
+
+fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+    let path = spill_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for line in std::fs::read_to_string(&path)?.lines() {
+        if !line.trim().is_empty() {
+            out.push(serde_json::from_str(line)?);
+        }
+    }
+    Ok(out)
+}
+
+fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spill_path(data_dir))?;
+    f.write_all(format!("{}\n", serde_json::to_string(entry)?).as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Fold spill entries into `entries` (in seq order), persist, then drop
+/// the claimed spill file. The spill is claimed by rename so no entry
+/// appended after the claim is lost; on persist failure it is restored.
+fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>) -> Result<()> {
+    let spill = spill_path(data_dir);
+    if !spill.exists() {
+        return Ok(());
+    }
+    let claim = spill.with_file_name(format!("outbox-spill.claim.{}", lock_token()));
+    match std::fs::rename(&spill, &claim) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut spilled = Vec::new();
+    let mut parsed = Ok(());
+    for line in std::fs::read_to_string(&claim)?.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<OutboxEntry>(line) {
+            Ok(e) => spilled.push(e),
+            Err(e) => {
+                parsed = Err(e);
+                break;
+            }
+        }
+    }
+    if let Err(e) = parsed {
+        let _ = std::fs::hard_link(&claim, &spill);
+        let _ = std::fs::remove_file(&claim);
+        return Err(e.into());
+    }
+    for mut e in spilled {
+        e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
+        entries.push(e);
+    }
+    if let Err(e) = write_entries(data_dir, entries) {
+        let _ = std::fs::hard_link(&claim, &spill);
+        let _ = std::fs::remove_file(&claim);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&claim);
+    Ok(())
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
 fn arg(args: &[String], name: &str) -> Result<String> {
     args.windows(2)
         .find(|w| w[0] == name)
@@ -352,14 +473,14 @@ fn arg(args: &[String], name: &str) -> Result<String> {
         .with_context(|| format!("missing required argument {name}"))
 }
 
-async fn build_agent(url: &str, identity_pem: &Path) -> Result<Agent> {
+async fn build_agent(url: &str, identity_pem: &Path, allow_local_replica: bool) -> Result<Agent> {
     let identity = Secp256k1Identity::from_pem_file(identity_pem)
         .with_context(|| format!("load identity from {}", identity_pem.display()))?;
     let agent = Agent::builder()
         .with_url(url)
         .with_identity(identity)
         .build()?;
-    if is_local_url(url) {
+    if trusts_root_key_fetch(url, allow_local_replica) {
         agent.fetch_root_key().await?;
     }
     Ok(agent)
@@ -375,16 +496,35 @@ fn url_host(url: &str) -> Option<String> {
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// Local replica iff the exact decoded host is a loopback alias or a
-/// single-label container/intranet hostname — `localhost.evil.example`
-/// and percent-encoded lookalikes such as `attacker%2eexample` are not
-/// local. Unparseable URLs are not local (fail closed: no root-key fetch).
+/// Trust a host with a plain-HTTP `fetch_root_key` only if it is
+/// loopback (`localhost` or a loopback IP). A bare single-label hostname
+/// is NOT trusted by default: search domains/DNS can resolve it to an
+/// impersonator, which could serve a fake root key and make flush mark
+/// forged responses acked. Single-label container/intranet replicas
+/// require the explicit `--allow-local-replica` opt-in.
+/// `localhost.evil.example` and percent-encoded lookalikes such as
+/// `attacker%2eexample` are never local. Unparseable URLs fail closed.
 fn is_local_url(url: &str) -> bool {
     match url_host(url) {
         Some(h) => {
-            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
-                || (!h.is_empty() && !h.contains('.') && !h.contains(':'))
+            h == "localhost"
+                || h.parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false)
         }
+        None => false,
+    }
+}
+
+fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
+    if is_local_url(url) {
+        return true;
+    }
+    if !allow_local_replica {
+        return false;
+    }
+    match url_host(url) {
+        Some(h) => !h.is_empty() && !h.contains('.') && !h.contains(':'),
         None => false,
     }
 }
@@ -397,7 +537,7 @@ async fn main() -> Result<()> {
         "submit" => {
             let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
             let file = arg(&args, "--file")?;
-            let verdict: AttestationInput =
+            let mut verdict: AttestationInput =
                 serde_json::from_str(&std::fs::read_to_string(&file)?)
                     .with_context(|| format!("parse verdict file {file}"))?;
             // Reject verdicts the canister would trap on before queueing;
@@ -405,24 +545,38 @@ async fn main() -> Result<()> {
             if let Err(e) = validate_input(&verdict) {
                 anyhow::bail!("invalid verdict file {file}: {e}");
             }
-            let _lock = acquire_lock(&data_dir)?;
-            let mut entries = read_entries(&data_dir)?;
-            let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
-            entries.push(OutboxEntry {
-                seq,
+            normalize_input(&mut verdict);
+            // Bounded wait only: a flush holding the lock across a stuck
+            // network call refreshes it via heartbeat, so the stale rule
+            // may never fire. On timeout, queue locally to the spill file
+            // (merged by the next flush) instead of blocking Forge.
+            let entry = OutboxEntry {
+                seq: 0,
                 status: "pending".to_string(),
                 verdict,
                 log_index: None,
-            });
-            _lock.assert_held()?;
-            write_entries(&data_dir, &entries)?;
-            // Fire-and-forget: no network was touched.
-            println!("queued seq={seq} (local outbox only; run flush to deliver)");
+            };
+            match acquire_lock_with_timeout(&data_dir, std::time::Duration::from_secs(2))? {
+                Some(_lock) => {
+                    let mut entries = read_entries(&data_dir)?;
+                    let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
+                    entries.push(OutboxEntry { seq, ..entry });
+                    _lock.assert_held()?;
+                    write_entries(&data_dir, &entries)?;
+                    // Fire-and-forget: no network was touched.
+                    println!("queued seq={seq} (local outbox only; run flush to deliver)");
+                }
+                None => {
+                    append_spill_entry(&data_dir, &entry)?;
+                    println!("queued to local spill (lock busy; next flush will deliver)");
+                }
+            }
             Ok(())
         }
         "pending" => {
             let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
-            let entries = read_entries(&data_dir)?;
+            let mut entries = read_entries(&data_dir)?;
+            entries.extend(read_spill_entries(&data_dir)?);
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())
@@ -432,13 +586,18 @@ async fn main() -> Result<()> {
             let url = arg(&args, "--url")?;
             let canister = Principal::from_text(arg(&args, "--canister")?)?;
             let identity = PathBuf::from(arg(&args, "--identity")?);
+            let allow_local_replica = has_flag(&args, "--allow-local-replica");
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
+            if let Err(e) = _lock.assert_held().and_then(|()| merge_spill(&data_dir, &mut entries)) {
+                eprintln!("flush: spill merge unavailable ({e:#}); entries stay pending");
+                return Ok(());
+            }
             if !entries.iter().any(|e| e.status == "pending") {
                 println!("flush: nothing pending");
                 return Ok(());
             }
-            let agent = match build_agent(&url, &identity).await {
+            let agent = match build_agent(&url, &identity, allow_local_replica).await {
                 Ok(a) => a,
                 Err(e) => {
                     // Chain unreachable: degrade, never halt the caller.
@@ -448,11 +607,19 @@ async fn main() -> Result<()> {
             };
             let mut delivered = 0usize;
             let mut failed = 0usize;
+            let mut lock_lost = false;
             // Per-entry failures (encode/decode/delivery) never abort the
             // loop, and each ack is persisted immediately so a crash or a
             // later entry's failure cannot resubmit already-acked entries.
             // The canister also dedups identical resubmissions.
             for idx in 0..entries.len() {
+                // Fencing: a stale holder (lease reclaimed while suspended)
+                // must abort before delivering or writing anything further.
+                if let Err(e) = _lock.assert_held() {
+                    eprintln!("flush: lock lost ({e:#}); aborting, entries stay pending");
+                    lock_lost = true;
+                    break;
+                }
                 let (seq, verdict) = (entries[idx].seq, entries[idx].verdict.clone());
                 if entries[idx].status != "pending" {
                     continue;
@@ -473,7 +640,9 @@ async fn main() -> Result<()> {
                             delivered += 1;
                             println!("flush: seq={seq} acked log_index={log_index}");
                             if let Err(e) = _lock.assert_held().and_then(|()| write_entries(&data_dir, &entries)) {
-                                eprintln!("flush: seq={seq} ack persist failed ({e:#}); will retry final write");
+                                eprintln!("flush: seq={seq} ack persist failed ({e:#}); aborting (lock lost)");
+                                lock_lost = true;
+                                break;
                             }
                         }
                         Err(e) => {
@@ -487,8 +656,12 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            if let Err(e) = write_entries(&data_dir, &entries) {
-                eprintln!("flush: final persist failed ({e:#}); acked seqs may resubmit and dedup on-chain");
+            // Final persist is fenced exactly like per-ack writes: never
+            // rename over a successor's outbox.jsonl from a stale snapshot.
+            if !lock_lost {
+                if let Err(e) = _lock.assert_held().and_then(|()| write_entries(&data_dir, &entries)) {
+                    eprintln!("flush: final persist failed ({e:#}); acked seqs may resubmit and dedup on-chain");
+                }
             }
             println!("flush: delivered={delivered} failed={failed}");
             Ok(())
@@ -499,7 +672,7 @@ async fn main() -> Result<()> {
             let identity = PathBuf::from(arg(&args, "--identity")?);
             let index: u64 = arg(&args, "--index")?.parse()?;
             let findings_hash = arg(&args, "--findings-hash")?;
-            let agent = build_agent(&url, &identity).await?;
+            let agent = build_agent(&url, &identity, has_flag(&args, "--allow-local-replica")).await?;
             let bytes = agent
                 .query(&canister, "get_attestation")
                 .with_arg(Encode!(&index)?)
@@ -595,24 +768,42 @@ mod tests {
             "http://127.0.0.1:8000/",
             "http://[::1]:8000/",
             "http://LOCALHOST:8000/",
-            "http://replica:8000/",
+            "http://localhost:8000/",
         ] {
             assert!(is_local_url(u), "must be local: {u}");
         }
         for u in [
+            // Single-label names are not trusted by default (search-domain /
+            // DNS impersonation); they need --allow-local-replica.
+            "http://replica:8000/",
             "http://localhost.evil.example/",
             "http://attacker%2eexample/",
             "http://attacker%2Eexample:8000/",
             "https://ic0.app/",
             "http://[fd00::1]:8000/",
+            "http://0.0.0.0:8000/",
             "not a url",
         ] {
             assert!(!is_local_url(u), "must not be local: {u}");
+            assert!(!trusts_root_key_fetch(u, false), "no trust by default: {u}");
         }
+        assert!(trusts_root_key_fetch("http://replica:8000/", true));
+        assert!(trusts_root_key_fetch("http://127.0.0.1:8000/", true));
+        assert!(!trusts_root_key_fetch("http://localhost.evil.example/", true));
         assert_eq!(
             url_host("http://attacker%2eexample:8000/").as_deref(),
             Some("attacker.example")
         );
+    }
+
+    #[test]
+    fn normalize_input_lowercases_hex_digests() {
+        let mut v = sample();
+        v.commit_sha = "ABCDEF".repeat(10).chars().take(40).collect();
+        v.findings_hash = "AB".repeat(32);
+        normalize_input(&mut v);
+        assert_eq!(v.commit_sha, "abcdef".repeat(10).chars().take(40).collect::<String>());
+        assert_eq!(v.findings_hash, "ab".repeat(32));
     }
 
     fn temp_data_dir(tag: &str) -> PathBuf {
@@ -632,6 +823,40 @@ mod tests {
         std::fs::write(dir.join("outbox.lock"), "other-token").unwrap();
         drop(lock);
         assert!(dir.join("outbox.lock").exists(), "successor lock must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submit_lock_wait_is_bounded_and_spill_merges() {
+        let dir = temp_data_dir("spill");
+        let held = acquire_lock(&dir).unwrap();
+        // Bounded acquire times out instead of hanging behind the holder.
+        let got = acquire_lock_with_timeout(&dir, std::time::Duration::from_millis(200)).unwrap();
+        assert!(got.is_none(), "bounded acquire must not block indefinitely");
+        // Spill append needs no lock; flush-side merge folds it in under lock.
+        append_spill_entry(
+            &dir,
+            &OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None },
+        )
+        .unwrap();
+        drop(held);
+        let lock = acquire_lock(&dir).unwrap();
+        let mut entries = read_entries(&dir).unwrap();
+        merge_spill(&dir, &mut entries).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].seq, 0);
+        assert!(!spill_path(&dir).exists());
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assert_held_fails_after_lease_reclaimed() {
+        let dir = temp_data_dir("reclaimed");
+        let lock = acquire_lock(&dir).unwrap();
+        std::fs::write(dir.join("outbox.lock"), "successor-token").unwrap();
+        assert!(lock.assert_held().is_err(), "stale holder must be fenced out");
+        drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

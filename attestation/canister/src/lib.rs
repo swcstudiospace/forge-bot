@@ -152,6 +152,14 @@ pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonicalize hex digests to lowercase before storage/dedup/hash-chain,
+/// so an uppercase submission stores the canonical lowercase digest that
+/// standard tooling and `verify_attestation` comparisons produce.
+pub fn normalize_input(input: &mut AttestationInput) {
+    input.commit_sha.make_ascii_lowercase();
+    input.findings_hash.make_ascii_lowercase();
+}
+
 fn update_field(h: &mut Sha256, field: &str) {
     h.update((field.len() as u64).to_be_bytes());
     h.update(field.as_bytes());
@@ -198,15 +206,19 @@ pub fn genesis_root() -> [u8; 32] {
 /// an outbox flush retried after a crash between on-chain ack and local
 /// persist) returns the original log index instead of a duplicate entry.
 fn dedup_key(input: &AttestationInput) -> String {
+    // Hex fields are case-insensitive digests: the same digest in upper
+    // case must hit the same dedup entry, not create a duplicate.
+    let commit_sha = input.commit_sha.to_ascii_lowercase();
+    let findings_hash = input.findings_hash.to_ascii_lowercase();
     let mut h = Sha256::new();
     for field in [
         input.repo.as_str(),
         &input.pr.to_string(),
-        input.commit_sha.as_str(),
+        commit_sha.as_str(),
         input.reviewer_principal.as_str(),
         input.score.as_str(),
         input.verdict.as_str(),
-        input.findings_hash.as_str(),
+        findings_hash.as_str(),
         input.ci_run_id.as_str(),
     ] {
         update_field(&mut h, field);
@@ -275,7 +287,7 @@ fn post_upgrade() {
 /// oversized input likewise traps before any write. An identical
 /// resubmission returns the original log index (idempotency).
 #[ic_cdk::update]
-pub fn attest(input: AttestationInput) -> u64 {
+pub fn attest(mut input: AttestationInput) -> u64 {
     let attested_by = ic_cdk::caller().to_text();
     if !is_authorized_caller(&attested_by, &input.reviewer_principal)
         && !ic_cdk::api::caller_is_controller()
@@ -285,6 +297,7 @@ pub fn attest(input: AttestationInput) -> u64 {
     if let Err(e) = validate_input(&input) {
         panic!("attest: invalid input: {e}");
     }
+    normalize_input(&mut input);
     let key = dedup_key(&input);
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
         publish_root();
@@ -368,24 +381,86 @@ pub fn log_root() -> String {
     hex::encode(current_root())
 }
 
+fn entry_input(a: &Attestation) -> AttestationInput {
+    AttestationInput {
+        repo: a.repo.clone(),
+        pr: a.pr,
+        commit_sha: a.commit_sha.clone(),
+        reviewer_principal: a.reviewer_principal.clone(),
+        score: a.score.clone(),
+        verdict: a.verdict.clone(),
+        findings_hash: a.findings_hash.clone(),
+        ci_run_id: a.ci_run_id.clone(),
+    }
+}
+
+/// One chain step: `entry.prev_hash` must name `prev_root` and the
+/// recomputed hash must equal the stored `entry_hash`. Stored fields are
+/// hashed verbatim, so legacy (pre-normalization) uppercase entries still
+/// recompute to the hash that was stored for them.
+fn recompute_entry(entry: &Attestation, prev_root: &[u8; 32]) -> Option<[u8; 32]> {
+    if entry.prev_hash != hex::encode(prev_root) {
+        return None;
+    }
+    let root = chain_hash(
+        prev_root,
+        &entry.prev_hash,
+        entry.log_index,
+        &entry_input(entry),
+        entry.timestamp,
+        &entry.attested_by,
+    );
+    (hex::encode(root) == entry.entry_hash).then_some(root)
+}
+
+/// True iff `entries` is a consecutive suffix that links step-by-step
+/// from `prev_root` all the way to `root_hex` (the certified chain
+/// root). This proves canonical-chain membership for any index, not
+/// only the tip: a forked suffix whose tip differs from the root fails
+/// even when its internal links are self-consistent.
+fn suffix_reaches_root(entries: &[Attestation], mut prev_root: [u8; 32], root_hex: &str) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let mut expected_index = entries[0].log_index;
+    for entry in entries {
+        if entry.log_index != expected_index {
+            return false;
+        }
+        match recompute_entry(entry, &prev_root) {
+            Some(root) => prev_root = root,
+            None => return false,
+        }
+        expected_index = expected_index.saturating_add(1);
+    }
+    hex::encode(prev_root) == root_hex
+}
+
 /// Verification as an update call: the answer is consensus-certified.
-/// O(1) single-step verification (bounded however long the log grows): checks
-/// the findings hash, the stored `prev_hash` link against the predecessor
-/// root (genesis root for index 0), recomputes this entry's hash from its
-/// stored fields — `chain_hash` covers `prev_hash`, so a tampered link also
-/// breaks the entry hash — and, at the tip, the certified chain root. A
-/// full-chain audit remains possible by paging `get_attestation` externally.
+/// Checks the findings hash (case-insensitively: hex digests are
+/// case-insensitive, storage is canonical lowercase), then walks every
+/// successor to the tip recomputing each link, requiring the tip to
+/// match the certified chain root — so non-tip entries prove they are
+/// on the canonical chain, not merely internally consistent.
 #[ic_cdk::update]
 pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> bool {
     let target = match get_attestation(log_index) {
         Some(a) => a,
         None => return false,
     };
-    if target.findings_hash != expected_findings_hash || target.log_index != log_index {
+    if target.log_index != log_index
+        || !target
+            .findings_hash
+            .eq_ignore_ascii_case(&expected_findings_hash)
+    {
         return false;
     }
-    let (prev_root, expected_prev_hash) = if log_index == 0 {
-        (genesis_root(), hex::encode(genesis_root()))
+    let n = count();
+    if log_index >= n {
+        return false;
+    }
+    let prev_root = if log_index == 0 {
+        genesis_root()
     } else {
         match get_attestation(log_index - 1) {
             Some(prev) => {
@@ -395,39 +470,19 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
                 };
                 let mut root = [0u8; 32];
                 root.copy_from_slice(&bytes);
-                (root, prev.entry_hash.clone())
+                root
             }
             None => return false,
         }
     };
-    if target.prev_hash != expected_prev_hash {
-        return false;
+    let mut suffix = Vec::new();
+    for i in log_index..n {
+        match get_attestation(i) {
+            Some(a) => suffix.push(a),
+            None => return false,
+        }
     }
-    let input = AttestationInput {
-        repo: target.repo.clone(),
-        pr: target.pr,
-        commit_sha: target.commit_sha.clone(),
-        reviewer_principal: target.reviewer_principal.clone(),
-        score: target.score.clone(),
-        verdict: target.verdict.clone(),
-        findings_hash: target.findings_hash.clone(),
-        ci_run_id: target.ci_run_id.clone(),
-    };
-    let root = chain_hash(
-        &prev_root,
-        &target.prev_hash,
-        log_index,
-        &input,
-        target.timestamp,
-        &target.attested_by,
-    );
-    if hex::encode(root) != target.entry_hash {
-        return false;
-    }
-    if log_index + 1 == count() && hex::encode(root) != log_root() {
-        return false;
-    }
-    true
+    suffix_reaches_root(&suffix, prev_root, &log_root())
 }
 
 ic_cdk::export_candid!();
@@ -519,5 +574,47 @@ mod tests {
             mutate(&mut bad);
             assert!(validate_input(&bad).is_err(), "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn normalize_and_dedup_are_case_insensitive_for_hex() {
+        let mut upper = sample();
+        upper.commit_sha = upper.commit_sha.to_uppercase();
+        upper.findings_hash = "A".repeat(64);
+        assert!(validate_input(&upper).is_ok());
+        assert_eq!(dedup_key(&upper), dedup_key(&sample()));
+        normalize_input(&mut upper);
+        assert_eq!(upper, sample());
+    }
+
+    fn record_at(idx: u64, ts: u64, prev_root: [u8; 32]) -> Attestation {
+        let input = sample();
+        let prev_hash = hex::encode(prev_root);
+        let h = chain_hash(&prev_root, &prev_hash, idx, &input, ts, "caller-x");
+        Attestation::from_input(&input, idx, ts, "caller-x".to_string(), prev_hash, hex::encode(h))
+    }
+
+    fn root_of(a: &Attestation) -> [u8; 32] {
+        hex::decode(&a.entry_hash).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn suffix_must_reach_certified_root_not_just_tip() {
+        let e0 = record_at(0, 100, genesis_root());
+        let e1 = record_at(1, 200, root_of(&e0));
+        let e2 = record_at(2, 300, root_of(&e1));
+        let root = e2.entry_hash.clone();
+        assert!(suffix_reaches_root(&[e0.clone(), e1.clone(), e2.clone()], genesis_root(), &root));
+        // Non-tip membership: suffix from e1 reaches the root via e2.
+        assert!(suffix_reaches_root(&[e1.clone(), e2.clone()], root_of(&e0), &root));
+        // Forked suffix: internally consistent links, different tip.
+        let f1 = record_at(1, 999, root_of(&e0));
+        let f2 = record_at(2, 1000, root_of(&f1));
+        assert_ne!(f2.entry_hash, root);
+        assert!(!suffix_reaches_root(&[f1.clone(), f2.clone()], root_of(&e0), &root));
+        assert!(suffix_reaches_root(&[f1, f2.clone()], root_of(&e0), &f2.entry_hash));
+        // Broken link / truncated suffix also fail against the root.
+        assert!(!suffix_reaches_root(&[e1], root_of(&e0), &root));
+        assert!(!suffix_reaches_root(&[], genesis_root(), &root));
     }
 }
