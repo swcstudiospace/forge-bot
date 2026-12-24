@@ -81,6 +81,20 @@ defmodule Wanda.SessionTest.SlowContext do
   def run(call, _emit, _opts), do: {:ok, Atom.to_string(call.context)}
 end
 
+defmodule Wanda.SessionTest.BrokenContext do
+  @moduledoc "An executor whose `context/3` raises."
+  @behaviour Wanda.Executor
+
+  @impl true
+  def context(_call, _messages, _opts), do: raise("the context broke")
+
+  @impl true
+  def run(_call, _emit, test) do
+    send(test, :ran)
+    {:ok, "written"}
+  end
+end
+
 defmodule Wanda.SessionTest.Questioner do
   @moduledoc false
   @behaviour Wanda.Questioner
@@ -126,6 +140,7 @@ defmodule Wanda.SessionTest do
 
   alias Wanda.SessionTest.{
     Approve,
+    BrokenContext,
     Executor,
     Provider,
     Questioner,
@@ -770,6 +785,16 @@ defmodule Wanda.SessionTest do
     end)
   end
 
+  test "a call whose context cannot be built did not run", context do
+    {host, _pid} = host(context, executor: {BrokenContext, self()})
+    :ok = input(host, "u1")
+    settled(host)
+
+    content = "the context of the call could not be built, so it did not run"
+    assert [%{"ok" => false, "content" => ^content}] = of_kind(context, "outcome")
+    refute_received :ran
+  end
+
   test "a core that cannot be started ends the turn and gives nothing up", context do
     File.mkdir_p!(context.root)
     core = Path.join(context.root, "not-a-program")
@@ -808,6 +833,14 @@ defmodule Wanda.SessionTest do
     File.ln_s!(Path.join(tree, "out"), Path.join(context.root, "via"))
     through_tree = {Wanda.Policy.JsonFile, Path.join(context.root, "via/policy.json")}
 
+    File.write!(Path.join(tree, "core"), "")
+    core_inside = {Path.join(context.root, "link/core"), []}
+    # As under QEMU, where the core is an argument.
+    core_argument = {Path.expand("core/main/wanda_core"), [Path.join(tree, "core")]}
+    loop = Path.join(context.root, "loop")
+    File.ln_s!(loop, loop)
+    looped = {Wanda.Policy.JsonFile, Path.join(loop, "policy.json")}
+
     assert %{restart: :temporary} = Wanda.Session.child_spec([])
 
     for {opts, message} <- [
@@ -826,6 +859,9 @@ defmodule Wanda.SessionTest do
           {[policy: through_tree, work_tree: tree], ~r/inside the work tree/},
           {[policy: inside, work_tree: nil], ~r/work_tree must be a path/},
           {[policy: inside, executor: guest], ~r/give work_tree/},
+          {[core: core_inside, work_tree: tree], ~r/the core .* inside the work tree/},
+          {[core: core_argument, work_tree: tree], ~r/the core .* inside the work tree/},
+          {[policy: looped, work_tree: tree], ~r/too many links/},
           {[tools: tools() ++ [hd(tools())]], ~r/tools named twice: \["write"\]/}
         ] do
       assert_raise ArgumentError, message, fn -> host(context, opts) end

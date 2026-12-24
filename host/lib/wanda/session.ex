@@ -169,8 +169,8 @@ defmodule Wanda.Session do
     # An answer that came in as the time ran out is kept.
     result =
       case Task.shutdown(task, :brutal_kill) do
-        {:ok, result} ->
-          result
+        {:ok, answer} ->
+          answer
 
         # It had crashed by then, which is said as a crash, not as running out of time.
         {:exit, _reason} ->
@@ -414,15 +414,14 @@ defmodule Wanda.Session do
   defp effect("event.emit", _body, state), do: {state, []}
 
   # `clarify` is the host's own tool: the operator answers it, and the executor never sees it.
-  defp execute(%{"name" => @clarify} = call, state) do
-    request = request(call)
-    session = state.id
-    questioner = state.config.questioner
-    start_task(state, :question, call["id"], fn -> Clarify.run(request, session, questioner) end)
-  end
+  defp execute(%{"name" => @clarify} = call, %{id: session, config: config} = state),
+    do:
+      start_task(state, :question, call["id"], fn ->
+        Clarify.run(request(call), session, config.questioner)
+      end)
 
-  defp execute(call, %{config: %{executor: {executor, opts}}} = state) do
-    request = call |> request() |> Map.put(:session, state.id)
+  defp execute(call, %{id: id, config: %{executor: {executor, opts}}} = state) do
+    request = call |> request() |> Map.put(:session, id)
     session = self()
     emit = fn output -> GenServer.call(session, {:output, output}, :infinity) end
 
@@ -432,13 +431,22 @@ defmodule Wanda.Session do
         do: Projection.context(state.projection)
 
     start_task(state, :tool, call["id"], fn ->
-      request =
-        if messages,
-          do: Map.put(request, :context, executor.context(request, messages, opts)),
-          else: request
-
-      executor.run(request, emit, opts)
+      case with_context(executor, request, messages, opts) do
+        {:ok, request} -> executor.run(request, emit, opts)
+        :error -> {:error, "the context of the call could not be built, so it did not run"}
+      end
     end)
+  end
+
+  # A `context/3` only reads, so a call that it fails has had no effects.
+  defp with_context(_executor, request, nil, _opts), do: {:ok, request}
+
+  defp with_context(executor, request, messages, opts) do
+    {:ok, Map.put(request, :context, executor.context(request, messages, opts))}
+  catch
+    kind, _reason ->
+      Logger.warning("session #{request.session}: the context of a call failed: #{kind}")
+      :error
   end
 
   # A question is a pure wait, which steering ends. An answer that came first is kept.

@@ -15,8 +15,9 @@ defmodule Wanda.Host do
   `tool` (30 minutes), `hook` (1 minute), `approval` and `question` (24 hours).
 
   `work_tree` is the directory that the tools can change. A `Wanda.Policy.JsonFile` inside it is
-  refused, since the model could rewrite its own rules. It is required when that policy is used
-  with a `Wanda.Executor.Guest` given as `guest`, which runs on this machine.
+  refused, since the model could rewrite its own rules, and so is a core inside it, which decides
+  what a call may do. It is required when that policy is used with a `Wanda.Executor.Guest` given
+  as `guest`, which runs on this machine.
   """
 
   use Supervisor
@@ -255,6 +256,7 @@ defmodule Wanda.Host do
     check_core(config.core)
     check_tools(config.tools)
     check_policy(config)
+    check_core_place(config)
     name = config.name
 
     Map.merge(config, %{
@@ -312,7 +314,7 @@ defmodule Wanda.Host do
 
   defp timeouts(given) do
     unless is_map(given), do: refuse("timeouts is a map")
-
+    # Only the kinds of the defaults are taken, each with a positive time or `:infinity`.
     for {kind, within} <- given,
         not (is_map_key(@defaults.timeouts, kind) and
                (within == :infinity or (is_integer(within) and within > 0))),
@@ -327,16 +329,7 @@ defmodule Wanda.Host do
 
     case Map.fetch(config, :work_tree) do
       {:ok, tree} when is_binary(tree) ->
-        # A link inside the tree on the way to the file would let the tools point it elsewhere.
-        {resolved, passed} = resolve(path)
-        {real_tree, _passed} = resolve(tree)
-
-        if inside?(Path.expand(path), Path.expand(tree)) or
-             Enum.any?([resolved | passed], &inside?(&1, real_tree)),
-           do:
-             refuse(
-               "the policy file #{path} is inside the work tree #{tree}, or reached through it"
-             )
+        refuse_in_tree("the policy file", path, tree)
 
       {:ok, _other} ->
         refuse("work_tree must be a path")
@@ -349,6 +342,25 @@ defmodule Wanda.Host do
   end
 
   defp check_policy(_config), do: :ok
+
+  # The core binary, which under QEMU is one of the arguments.
+  defp check_core_place(%{work_tree: tree, core: {executable, args}}) when is_binary(tree) do
+    for path <- [executable | args],
+        File.regular?(path),
+        do: refuse_in_tree("the core", path, tree)
+  end
+
+  defp check_core_place(_config), do: :ok
+
+  # A link inside the tree on the way to the file would let the tools point it elsewhere.
+  defp refuse_in_tree(what, path, tree) do
+    {resolved, passed} = resolve(path)
+    {real_tree, _passed} = resolve(tree)
+
+    if inside?(Path.expand(path), Path.expand(tree)) or
+         Enum.any?([resolved | passed], &inside?(&1, real_tree)),
+       do: refuse("#{what} #{path} is inside the work tree #{tree}, or reached through it")
+  end
 
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
@@ -372,13 +384,16 @@ defmodule Wanda.Host do
     next = Path.join(dir, part)
 
     case File.read_link(next) do
-      {:ok, target} when links > 0 ->
+      {:ok, target} ->
+        # As the kernel, which gives up on such a path: where it leads is not known.
+        if links == 0, do: refuse("too many links on the way to #{next}")
+
         case Path.split(target) do
           ["/" | parts] -> follow("/", parts ++ rest, links - 1, [next | passed])
           parts -> follow(dir, parts ++ rest, links - 1, [next | passed])
         end
 
-      _no_link ->
+      {:error, _not_a_link} ->
         follow(next, rest, links, passed)
     end
   end
