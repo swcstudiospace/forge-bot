@@ -11,10 +11,12 @@ SPE-48130 rule).
 Exit proof required: canister answers on a local replica on Texas, verification
 drill on three sample verdicts receipted, cargo tests green.
 
-**Status at reviewed HEAD: NOT MET (F-14).** The receipted drill ran
+**Status at reviewed HEAD: NOT MET (F-14/F-48).** The receipted drill ran
 against pre-fix code; a fresh-install re-drill at HEAD (install ->
 `set_reviewer_allowed` -> submit -> flush -> verify) has not been
-executed or receipted. Do not cite this spike as W1-complete.
+executed or receipted, including in the round-5 review-fix session
+(no replica run). Do not cite this spike as W1-complete, and do not
+merge as Phase-0/W1 proof until that re-drill is executed and receipted.
 
 Components live under `attestation/` in this repo (branch
 `feat/forge-icp-attestation-spike`): canister crate, outbox client, candid

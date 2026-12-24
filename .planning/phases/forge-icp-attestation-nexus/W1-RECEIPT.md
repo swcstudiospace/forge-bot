@@ -14,6 +14,12 @@
 > allowlist / init path unproven at HEAD. The drill transcript below
 > is historical pre-fix evidence only and must not be cited as proof
 > for this PR.
+>
+> **Round-5 (F-48):** the fresh-install re-drill at reviewed HEAD was
+> still not executed or receipted in the round-5 review-fix session
+> (no replica run); this file therefore still does NOT receipt W1
+> exit, and merging as Phase-0/W1 proof remains blocked until that
+> re-drill is executed and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

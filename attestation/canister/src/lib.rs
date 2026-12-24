@@ -2761,8 +2761,12 @@ mod tests {
         assert_eq!(chain_snapshot(), (count(), log_root()));
         let fork_root = [7u8; 32];
         plant(&[], fork_root, 1);
-        assert_eq!(chain_snapshot(), (1, hex::encode(fork_root)));
-        assert_eq!(chain_snapshot(), (count(), log_root()));
+        // F-44: empty LOG => effective tip 0, even though the planted
+        // COUNT cell is 1; snapshot pairs effective_count() with ROOT,
+        // never the COUNT cell, so it diverges from (count(), log_root()).
+        assert_eq!(chain_snapshot(), (0, hex::encode(fork_root)));
+        assert_eq!(chain_snapshot(), (effective_count(), log_root()));
+        assert_eq!(count(), 1);
     }
 
     #[test]
@@ -2891,8 +2895,17 @@ mod tests {
     fn attest_e2e_global_cap_trap() {
         let reviewer = sample().reviewer_principal.clone();
         ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
-        let far = record_ci(MAX_TOTAL_ATTESTATIONS - 1, 100, [9u8; 32], "cap-fixture");
-        plant(&[(MAX_TOTAL_ATTESTATIONS - 1, far)], genesis_root(), MAX_TOTAL_ATTESTATIONS);
+        // F-45: reconciled tip at the cap — predecessor at MAX-2 chained
+        // to the far entry at MAX-1, checkpoint at (MAX-1, pred_root),
+        // ROOT = far root — so reconcile succeeds and the cap check fires.
+        let pred = record_ci(MAX_TOTAL_ATTESTATIONS - 2, 100, [9u8; 32], "cap-pred");
+        let far = record_ci(MAX_TOTAL_ATTESTATIONS - 1, 101, root_of(&pred), "cap-fixture");
+        plant(
+            &[(MAX_TOTAL_ATTESTATIONS - 2, pred.clone()), (MAX_TOTAL_ATTESTATIONS - 1, far.clone())],
+            root_of(&far),
+            MAX_TOTAL_ATTESTATIONS,
+        );
+        store_checkpoint(MAX_TOTAL_ATTESTATIONS - 1, root_of(&pred));
         assert_attest_panics(sample(), &reviewer, "global attestation cap");
         assert_eq!(count(), MAX_TOTAL_ATTESTATIONS);
     }
@@ -3207,7 +3220,7 @@ mod tests {
         // F-18/F-15/F-23: 151 entries, anchor at tip. A self-consistent
         // tamper of entries 0+1 must fail dedup trust and verify,
         // while the legit deep entry passes both; with the anchor
-        // lagging at 10, historical windows and verify still pass.
+        // lagging at 10, historical windows still pass (F-46).
         reset_test_state();
         let mut entries: Vec<(u64, Attestation)> = Vec::new();
         let mut prev = genesis_root();
@@ -3235,7 +3248,12 @@ mod tests {
         store_checkpoint(10, root_of(&entries[9].1));
         assert!(chain_window(50, 150, &entries[149].1.entry_hash), "window ahead of lagging anchor ties");
         assert!(chain_window(50, 150, ""), "F-15: empty root ties via anchor walk, no caller-fetched end root needed");
-        assert!(verify_attestation(0, entries[0].1.findings_hash.clone()), "deep verify via lagging anchor");
+        // F-46: anchor (10, root9) is 141 entries behind the tip (>100),
+        // so anchor_tied_to_root rejects it, trusted anchor falls back to
+        // genesis, and direct verify of entry 0 fails closed under the
+        // bounded-window contract; entry 0 proves via a chained window.
+        assert!(!verify_attestation(0, entries[0].1.findings_hash.clone()), "deep verify beyond untied lagging anchor fails closed");
+        assert!(chain_window(0, 100, &entries[99].1.entry_hash), "deep entry verifies via bounded window chained to tip");
     }
 
     #[test]
@@ -3252,7 +3270,7 @@ mod tests {
         assert!(set_reviewer_allowed_as(DEPLOYER, &reviewer, true).is_err(), "removed controller loses allowlist power");
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_err(), "removed controller cannot rotate back");
         assert!(set_controller_as("2vxsx-fae", &reviewer, true).is_err(), "anonymous caller never rotates");
-        assert!(set_controller_as(&reviewer, DEPLOYER, false).is_err(), "last controller removal refused");
+        assert!(set_controller_as(&reviewer, &reviewer, false).is_err(), "last controller removal refused");
         // F-26 (round-3): anonymous-deployer install seeds nobody and
         // is bricked by design — no first-caller claim path exists.
         reset_test_state();

@@ -78,6 +78,10 @@ before installing.
 > this fix session ran no replica drill, so the init-caller seeding
 > and fail-closed allowlist bootstrap remain unproven on a real
 > replica and this PR must not merge as Phase-0/W1 proof.
+> Round-5 (F-48): still NOT executed or receipted at reviewed HEAD in
+> this review-fix session (no replica run); merge remains blocked as
+> Phase-0/W1 proof until a fresh-install re-drill is executed and
+> receipted — do not cite host unit tests as that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow
