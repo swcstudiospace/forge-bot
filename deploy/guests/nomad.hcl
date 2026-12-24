@@ -15,6 +15,10 @@ advertise {
 server {
   enabled          = true
   bootstrap_expect = 1
+
+  # A guest that has ended leaves its work tree until its job is collected, and the host cannot
+  # empty it: nothing runs there any more. Collected soon, it does not fill the disk for the others.
+  job_gc_threshold = "10m"
 }
 
 client {

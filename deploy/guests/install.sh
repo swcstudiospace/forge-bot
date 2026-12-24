@@ -39,6 +39,7 @@ kernels=(asterinas linux)
 guest_memory=2048
 tls=$state/tls
 ca=$tls/nomad-agent-ca.pem
+management=$state/nomad-management.token
 
 die() { echo "install: $*" >&2; exit 1; }
 step() { echo "== $*"; }
@@ -248,8 +249,8 @@ printf '# Origin: wanda\n[Unit]\nDescription=Wanda guest work trees\nRequiresMou
 systemctl daemon-reload
 systemctl enable --quiet --now "$work_unit"
 
-# Nomad's own authority and the two certificates it signs. They are made before Nomad starts, and it
-# answers nobody who shows none, so the first token cannot be taken by another process.
+# Nomad's own authority and the two certificates it signs. They are made before Nomad starts, it
+# answers nobody who shows none, and until the first token is taken only root can show one.
 step "certificates"
 command -v openssl >/dev/null || die "openssl is missing"
 install -d -m 0755 "$tls"
@@ -266,9 +267,11 @@ renew server -server
 renew cli -cli
 chmod 0600 "$tls/nomad-agent-ca-key.pem" "$tls/global-server-nomad-key.pem"
 chmod 0644 "$ca" "$tls/global-server-nomad.pem" "$tls/global-cli-nomad.pem"
-# The host shows the client certificate, so its account reads that key and no other.
-chgrp "$group" "$tls/global-cli-nomad-key.pem"
-chmod 0640 "$tls/global-cli-nomad-key.pem"
+# An earlier run that stopped short may have left the client key open to the host's group.
+if [[ ! -s $management ]]; then
+  chgrp root "$tls/global-cli-nomad-key.pem"
+  chmod 0600 "$tls/global-cli-nomad-key.pem"
+fi
 
 step "the Nomad service"
 install -d -m 0755 /etc/nomad.d
@@ -280,13 +283,14 @@ systemctl restart wanda-nomad
 export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=$ca
 export NOMAD_CLIENT_CERT=$tls/global-cli-nomad.pem NOMAD_CLIENT_KEY=$tls/global-cli-nomad-key.pem
 api() { curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" --key "$NOMAD_CLIENT_KEY" "$@"; }
+led() { [[ $(api "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) == *4647* ]]; }
 for _ in $(seq 150); do
-  [[ $(api "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) != *4647* ]] || break
+  ! led || break
   sleep 0.2
 done
+led || die "Nomad did not start: it has no leader. See journalctl -u wanda-nomad"
 
 step "access"
-management=$state/nomad-management.token
 if [[ ! -s $management ]]; then
   # Only a holder of the certificates can have asked before this. If one did, nothing here can be
   # trusted, and the script says so and stops.
@@ -296,6 +300,9 @@ else: stop wanda-nomad, look for who did it, move $data away and run this again"
   mv "$management.new" "$management"
   unset answer
 fi
+# The host shows the client certificate, so its account reads that key and no other.
+chgrp "$group" "$tls/global-cli-nomad-key.pem"
+chmod 0640 "$tls/global-cli-nomad-key.pem"
 NOMAD_TOKEN=$(cat "$management")
 export NOMAD_TOKEN
 nomad namespace apply -description "Wanda's guests" wanda

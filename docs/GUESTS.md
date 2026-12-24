@@ -49,13 +49,15 @@ A guest is made when its session first needs a tool. Nomad knows it by a hash of
 
 `Wanda.Guests.discard/2` ends the executor, empties the work tree with `--sole --wipe`, and ends the guest with `--sole --end`, which stops the holder. It does not ask Nomad to stop anything: stopping an allocation makes Nomad start another, and stopping a job takes a permission that could also change what a guest is.
 
+A guest that has ended on its own has nothing left to run that in, so `discard` does nothing for it. Nomad removes its work tree when it collects the ended job, which it is set to do after 10 minutes.
+
 `--sole` refuses to run unless the caller is at the root of its control group namespace and the group's first process is `wanda-executor --hold`, so it does nothing but fail outside a guest.
 
 ## Access
 
 The host's token can list and read jobs in the namespace `wanda`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, so it cannot change what a guest is, and it reads no other namespace. It can do anything inside any guest, emptying and ending included: the host is what every session's work passes through, and the isolation is of sessions from each other, not from the host. The install writes it to `/etc/wanda/guests.env`, readable by the account that runs the host. The management token stays with root.
 
-Nomad's API speaks TLS on 127.0.0.1 and asks every caller for a certificate that the install's own authority signed. So another process on the server can neither take Nomad's first token nor, by listening on its port while it is down, be handed the host's: `Wanda.Nomad` sends the token only to a server with a certificate of that authority. The host's account reads the client certificate's key and the token; anyone who can read both can run commands in every guest. The certificates last 825 days and the authority ten years; running the install again renews a certificate within 90 days of its end.
+Nomad's API speaks TLS on 127.0.0.1 and asks every caller for a certificate that the install's own authority signed. So another process on the server can neither take Nomad's first token nor, by listening on its port while it is down, be handed the host's: `Wanda.Nomad` sends the token only to a server with a certificate of that authority. The host's account reads the client certificate's key, which the install gives it only after Nomad's first token is taken, and the token; anyone who can read both can run commands in every guest. The certificates last 825 days and the authority ten years; running the install again renews a certificate within 90 days of its end.
 
 ## Installing
 
