@@ -2268,17 +2268,99 @@ fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 
             if !covered && !tip_tied {
                 return None;
             }
-        } else if log_index - 1 > 0 {
-            // Verify path: local linkage only; `chain_window` /
-            // `chain_certified` add the tip/anchor/ROOT tie after.
-            match get_attestation(log_index - 2) {
-                Some(p2)
-                    if p2.log_index == log_index - 2
-                        && prev
-                            .prev_hash
-                            .eq_ignore_ascii_case(&p2.entry_hash) =>
-                {}
-                _ => return None,
+        } else {
+            // F-55: the verify path must enforce the same trusted-anchor
+            // tie as the write path — a predecessor whose `prev_hash`
+            // merely links to the entry before it (2-entry local linkage)
+            // can be a self-consistent fork pair, so returning its stored
+            // root would let recompute walks start from an unanchored root.
+            // Accept only a consensus tie: covered by the ROOT-tied
+            // checkpoint anchor, recomputing to ROOT (or extending it),
+            // matching its per-entry certification, walking forward to
+            // the anchor/ROOT tip, reachable from the anchor root, or —
+            // on a log too long for one genesis-to-ROOT walk — reachable
+            // from genesis within budget (downstream window ties to the
+            // tip/anchor still gate public verify calls). Read-only: no
+            // checkpoint advance on this path (F-3).
+            let pred = log_index - 1;
+            let recomputed_pred = recomputed_entry_root(&prev);
+            let (a_next, a_root) = trusted_checkpoint_anchor();
+            let covered = if !(a_next > 0 && pred < a_next) {
+                false
+            } else if pred + 1 == a_next {
+                recomputed_pred == Some(a_root)
+            } else if a_next - (pred + 1) > MAX_CHAIN_WALK_PER_CALL {
+                false
+            } else {
+                match recomputed_pred {
+                    Some(mut r) => {
+                        let mut ok = true;
+                        for i in (pred + 1)..a_next {
+                            let Some(s) = get_attestation(i) else {
+                                ok = false;
+                                break;
+                            };
+                            if s.log_index != i {
+                                ok = false;
+                                break;
+                            }
+                            match recompute_entry(&s, &r) {
+                                Some(nr) => r = nr,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok && r == a_root
+                    }
+                    None => false,
+                }
+            };
+            let tip_tied = root_cell_ok()
+                && (recomputed_pred == Some(current_root())
+                    || prev
+                        .prev_hash
+                        .eq_ignore_ascii_case(&hex::encode(current_root())));
+            let certified_tied =
+                recomputed_pred.is_some() && certified_root(pred) == recomputed_pred;
+            let forward_tied = recomputed_pred.is_some_and(|r| {
+                forward_walk_ties(pred + 1, a_next, a_root, r)
+                    || (tip_end_is_clean(effective_count())
+                        && forward_walk_ties(pred + 1, effective_count(), current_root(), r))
+            });
+            let anchor_tied = a_next > 0
+                && pred >= a_next
+                && recomputed_pred
+                    .is_some_and(|r| forward_walk_ties(a_next, pred + 1, r, a_root));
+            let genesis_tied = effective_count() > MAX_CHAIN_WALK_PER_CALL
+                && pred < MAX_CHAIN_WALK_PER_CALL
+                && match recomputed_pred {
+                    Some(rp) => {
+                        let mut r = genesis_root();
+                        let mut ok = true;
+                        for i in 0..=pred {
+                            match get_attestation(i) {
+                                Some(e) if e.log_index == i => match recompute_entry(&e, &r) {
+                                    Some(nr) => r = nr,
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ok && r == rp
+                    }
+                    None => false,
+                };
+            if !(covered || tip_tied || certified_tied || forward_tied || anchor_tied || genesis_tied)
+            {
+                return None;
             }
         }
     }
@@ -3590,6 +3672,30 @@ mod tests {
         plant(&[(0, f0.clone()), (1, f1.clone())], root_of(&e1), 2);
         assert!(!is_valid_stored_entry(0, &f0), "F-2: genesis fork entry must not validate untied to ROOT");
         assert!(!is_valid_stored_entry(1, &f1), "F-2: genesis fork successor must not validate untied to ROOT");
+    }
+
+    #[test]
+    fn verify_prev_root_rejects_forked_predecessor_pair() {
+        // F-55: a self-consistent fork pair (local linkage only) must not
+        // supply a start root on the verify path; the canonical
+        // predecessor (genesis-tied to ROOT) still does.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "canon-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "canon-b");
+        let e2 = record_ci(2, 300, root_of(&e1), "canon-c");
+        plant(&[(0, e0.clone()), (1, e1.clone()), (2, e2.clone())], root_of(&e2), 3);
+        assert_eq!(prev_root_for(2, false), Some(root_of(&e1)), "canonical predecessor anchors");
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
+        let f2 = record_ci(2, 1001, root_of(&f1), "fork-c");
+        LOG.with(|l| {
+            l.borrow_mut().insert(0, f0).expect("forge0");
+            l.borrow_mut().insert(1, f1.clone()).expect("forge1");
+            l.borrow_mut().insert(2, f2.clone()).expect("forge2");
+        });
+        assert!(stored_entry_self_valid(1, &f1), "fork predecessor is locally self-consistent");
+        assert_eq!(prev_root_for(2, false), None, "F-55: fork predecessor has no trusted-anchor tie");
+        assert!(!chain_window(2, 3, &f2.entry_hash), "fork window must not verify from unanchored root");
     }
 
     #[test]
