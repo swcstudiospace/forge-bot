@@ -156,6 +156,16 @@ class OffCorpusLoadTests(unittest.TestCase):
                 json.dump(SEEDED, fh)
             self.assertEqual(rh.load_off_corpus(present), SEEDED)
 
+    def test_empty_explicit_store_path_fails(self):
+        # F-78: an empty explicit --off-corpus-file is still explicit,
+        # never the unconfigured-default fallback.
+        import os
+        with self.assertRaises(RuntimeError):
+            rh.load_off_corpus("")
+        with mock.patch.dict(os.environ, {"FORGE_LOCAL_MEMORY_FILE": ""}):
+            with self.assertRaises(RuntimeError):
+                rh.load_off_corpus()
+
     def test_explicit_env_missing_store_fails(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as d:

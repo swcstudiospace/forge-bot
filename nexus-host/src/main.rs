@@ -166,15 +166,35 @@ fn lock_owner_pid(content: &str) -> Option<u32> {
     }
 }
 
+/// Classify a `kill -0` result: success means alive; failure with
+/// EPERM (another uid's live pid) also means alive — only ESRCH-style
+/// failure (no /proc entry, no permission error) proves the pid dead.
+/// Mirrors run-pilot.sh's pid_provably_dead. Unknown spawn failures
+/// fail closed (alive) so a lock is never mislabelled stale.
+fn pid_alive_from(kill_success: bool, proc_exists: bool, stderr: &str) -> bool {
+    if kill_success || proc_exists {
+        return true;
+    }
+    stderr.contains("Operation not permitted")
+        || stderr.contains("Permission denied")
+        || stderr.contains("EPERM")
+}
+
 fn pid_is_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
+    match std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(out) => pid_alive_from(
+            out.status.success(),
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        Err(_) => true,
+    }
 }
 
 fn acquire_host_writer_lock(db_path: &str) -> Result<HostWriterLock> {
@@ -320,6 +340,27 @@ fn optional_arg(args: &[String], name: &str) -> Result<Option<String>> {
 /// principal assert as another's actor; the governance API offers
 /// no binding-read to check against, so enforce the pilot binding
 /// for the named actor id when `--as` is not system.
+/// Pilot actor concept ids (forge=C-1, cosmo=C-2, ove=C-3). A
+/// statement may bind its target actor under any parameter name
+/// (:who, :actor_ref, ...), so the binding check walks the whole
+/// params tree: any string value or nested `id` naming a pilot
+/// actor concept other than `--as`'s own refuses (fail closed).
+fn find_foreign_actor_binding(value: &serde_json::Value, expected: &str) -> Option<String> {
+    const ACTORS: [&str; 3] = ["C-1", "C-2", "C-3"];
+    match value {
+        serde_json::Value::String(s) if ACTORS.contains(&s.as_str()) && s != expected => {
+            Some(s.clone())
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|v| find_foreign_actor_binding(v, expected)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .find_map(|v| find_foreign_actor_binding(v, expected)),
+        _ => None,
+    }
+}
+
 fn validate_params_actor(
     as_who: &str,
     params: &serde_json::Map<String, serde_json::Value>,
@@ -327,22 +368,26 @@ fn validate_params_actor(
     if as_who == "system" {
         return Ok(());
     }
-    let Some(actor) = params.get("actor") else {
-        return Ok(());
-    };
-    let id = actor
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("--params actor must be an object with a string id"))?;
     let expected = match as_who {
         "forge" => "C-1",
         "cosmo" => "C-2",
         "ove" => "C-3",
         _ => return Ok(()),
     };
-    if id != expected {
+    // Preserve the shape contract for the canonical "actor" key: a
+    // present-but-malformed actor is an error, never silently ignored.
+    if let Some(actor) = params.get("actor") {
+        actor
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("--params actor must be an object with a string id"))?;
+    }
+    if let Some(foreign) = find_foreign_actor_binding(
+        &serde_json::Value::Object(params.clone()),
+        expected,
+    ) {
         bail!(
-            "--params actor id {id} does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor"
+            "--params binds actor {foreign} which does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor"
         );
     }
     Ok(())
@@ -467,25 +512,37 @@ async fn main() -> Result<()> {
                 validate_params_actor(&as_who, p)?;
             }
             let parsed = anda_kip::parse_kip(&statement)?;
-            // Check the operation count of the parsed tree actually
-            // executed, not Request::single's text-derived count:
+            // Validate BOTH operation lists before connect/execute:
             // parse_kip may normalise differently (comments-only or
-            // whitespace second statements), and the two can diverge.
+            // whitespace second statements) from Request::single's
+            // text-derived list, and the two can diverge. Execution
+            // indexes request.operations[0], so that vector must be
+            // checked too — and must carry the same single operation
+            // as the parsed tree — or an empty/divergent request
+            // would panic or execute the wrong operation.
             ensure_single_operation(parsed.operations.len())?;
+            let mut request = anda_kip::Request::single(statement.as_str());
+            // Optional :name parameter bindings (already validated above).
+            if let Some(p) = params {
+                request.parameters = Some(p);
+            }
+            ensure_single_operation(request.operations.len())?;
+            if format!("{:?}", parsed.operations[0]) != format!("{:?}", request.operations[0]) {
+                bail!(
+                    "probe request operation does not match the parsed statement; refusing to execute a divergent operation"
+                );
+            }
             let (_host_lock, nexus) = connect(&db).await?;
             let session = if as_who == "system" {
                 nexus.system_session()
             } else {
                 nexus.session(AuthContext::principal(&principal_id(&as_who)))
             };
-            let mut request = anda_kip::Request::single(statement.as_str());
-            // Optional :name parameter bindings (already validated above).
-            if let Some(p) = params {
-                request.parameters = Some(p);
-            }
-            let response = session
-                .execute(parsed, &request, &request.operations[0])
-                .await;
+            let operation = request
+                .operations
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("probe request carries no operation"))?;
+            let response = session.execute(parsed, &request, operation).await;
             println!("status: {:?}", response.status);
             match response.first_result() {
                 Some(v) => println!("{}", serde_json::to_string_pretty(v)?),
@@ -510,7 +567,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{
         acquire_host_writer_lock, arg, ensure_server_stopped, ensure_single_operation,
-        is_already_present_grant_error, lock_owner_pid, optional_arg, parse_params,
+        is_already_present_grant_error, lock_owner_pid, optional_arg, parse_params, pid_alive_from,
         validate_params_actor, validate_principal,
     };
 
@@ -564,6 +621,26 @@ mod tests {
         assert!(validate_params_actor("ove", &p("C-3")).is_ok());
         assert!(validate_params_actor("system", &p("C-2")).is_ok());
         assert!(validate_params_actor("forge", &parse_params("{}", "p.json").unwrap()).is_ok());
+        // F-75: the actor bound under any other parameter name (object
+        // id or bare string, nested or in a list) is checked too.
+        let q = |raw: &str| parse_params(raw, "p.json").unwrap();
+        assert!(validate_params_actor("forge", &q(r#"{"who":{"id":"C-2"}}"#)).is_err());
+        assert!(validate_params_actor("forge", &q(r#"{"actor_ref":"C-3"}"#)).is_err());
+        assert!(validate_params_actor("cosmo", &q(r#"{"wrap":[{"id":"C-1"}]}"#)).is_err());
+        assert!(validate_params_actor("forge", &q(r#"{"who":{"id":"C-1"},"cls":{"id":"C-4"}}"#)).is_ok());
+        assert!(validate_params_actor("forge", &q(r#"{"actor":"C-1"}"#)).is_err());
+    }
+
+    #[test]
+    fn pid_alive_distinguishes_eperm_from_esrch() {
+        // F-76: EPERM / a live /proc entry means another uid's live
+        // pid, never provably dead; only ESRCH-style failure is dead.
+        assert!(pid_alive_from(true, false, ""));
+        assert!(pid_alive_from(false, true, "kill: (1): No such process"));
+        assert!(pid_alive_from(false, false, "kill: (1): Operation not permitted"));
+        assert!(pid_alive_from(false, false, "EPERM"));
+        assert!(!pid_alive_from(false, false, "kill: (1): No such process"));
+        assert!(!pid_alive_from(false, false, ""));
     }
 
     #[test]

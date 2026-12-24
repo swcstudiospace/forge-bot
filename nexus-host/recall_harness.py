@@ -95,7 +95,14 @@ def load_off_corpus(path=None) -> list:
     # never an honestly-empty one: fail instead of PASSing OFF on zero
     # queries against real data. Only the unconfigured default may be
     # absent-as-empty (fresh machine, no local memory store yet).
-    if path:
+    if path is not None:
+        # An explicitly supplied empty path is still explicit
+        # (mis-pointed store), never the unconfigured default.
+        if path == "":
+            raise RuntimeError(
+                "off corpus path was explicitly supplied as empty "
+                "(--off-corpus-file/$FORGE_LOCAL_MEMORY_FILE); "
+                "refusing to treat it as the default store")
         corpus_path, explicit = Path(path), True
     elif "FORGE_LOCAL_MEMORY_FILE" in os.environ:
         corpus_path = Path(os.environ["FORGE_LOCAL_MEMORY_FILE"])

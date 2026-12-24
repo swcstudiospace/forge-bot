@@ -304,9 +304,14 @@ CREATE_OUT=$("$ICP_CLI" canister create --network ic --detached \
   --controller "$OVE_PRINCIPAL" \
   --with-icp 2)
 echo "create reply: $CREATE_OUT"
-CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
-if [ -z "${CANISTER_ID:-}" ]; then
-  echo "REFUSED: could not parse a canister id from the create reply." >&2
+# Parse only the explicit canister-id field/line of the pinned
+# icp-cli 1.11.0 create reply (e.g. `canister id: <id>` or a
+# `canister_id`/`canisterId` JSON field): the first principal-shaped
+# token anywhere in the reply could be an earlier controller/warning
+# principal, and verify/install/delete would then target it instead.
+CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -iE 'canister[ _-]?id' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
+if [ -z "${CANISTER_ID:-}" ] || ! principal_crc_ok "$CANISTER_ID"; then
+  echo "REFUSED: could not parse a valid canister id from the explicit canister-id field of the create reply." >&2
   exit 4
 fi
 echo "created canister: $CANISTER_ID"
