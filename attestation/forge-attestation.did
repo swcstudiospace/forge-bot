@@ -23,8 +23,16 @@ type AttestationInput = record {
   score : text;
   verdict : text;
 };
+type AttestError = variant {
+  CallerMismatch;
+  GlobalCapExceeded;
+  InvalidInput : text;
+  NotAllowlisted;
+  QuotaExceeded;
+  Transient : text;
+};
 service : (vec principal) -> {
-  attest : (AttestationInput) -> (nat64);
+  attest : (AttestationInput) -> (result nat64 : AttestError);
   chain_snapshot : () -> (nat64, text) query;
   count : () -> (nat64) query;
   find_by_pr : (text, nat64) -> (vec Attestation) query;
@@ -33,8 +41,8 @@ service : (vec principal) -> {
   is_corrupt_attestation : (nat64) -> (bool) query;
   log_root : () -> (text) query;
   is_reviewer_allowed : (text) -> (bool) query;
-  set_controller : (text, bool) -> (bool);
-  set_reviewer_allowed : (text, bool) -> (bool);
+  set_controller : (text, bool) -> (result bool : text);
+  set_reviewer_allowed : (text, bool) -> (result bool : text);
   verify_attestation : (nat64, text) -> (bool);
   verify_attestation_bounded : (nat64, text, nat64, text) -> (bool);
   verify_attestation_full : (nat64, AttestationInput) -> (bool);

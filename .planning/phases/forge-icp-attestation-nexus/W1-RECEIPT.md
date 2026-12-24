@@ -88,7 +88,16 @@ provisioner ran `realm up` because the sandbox was `unbound` — self-report).
   → installed successfully. Exit 0.
 - `icp canister call forge-attestation count "()"` → `(0 : nat64)` pre-drill.
 
-## Verification drill (three sample verdicts)
+## Verification drill (three sample verdicts) — HISTORICAL pre-fix transcript only
+
+> F-50: everything in this section (hashes, counts, install without
+> `--argument`, no allowlist) predates the explicit `(vec principal)`
+> init argument and the fail-closed allowlist at HEAD. It is retained
+> as a historical record only and is NOT evidence for the code in
+> this PR; presenting its hashes/counts as current proof would be
+> wrong. The fresh-install re-drill at HEAD remains NOT executed
+> (see the status banner at the top) and merge as Phase-0/W1 proof
+> remains blocked until it is run and receipted here.
 
 Forge test principal (spike identity, key in `attestation/identity/`, gitignored):
 `7nnh4-i2ofs-jmnjh-mutdi-ualnq-ig6ki-7h7w3-cpnt7-dweze-ubzph-7q`

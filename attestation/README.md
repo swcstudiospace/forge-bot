@@ -37,8 +37,14 @@ the caller as contiguous windows to a tip-tied final window (outbox
 verifies valid entries >200 behind the tip on a checkpoint-at-tip log;
 standalone `chain_window` still fails untied windows closed.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48;
-it also refuses compiler-redirection env such as `RUSTFLAGS`/`RUSTC_WRAPPER`, uses an
-unpredictable tmp name, and honors an optional `FORGE_ATTESTATION_WASM_SHA256` pin, F-1).
+it also refuses compiler/toolchain-redirection env such as `RUSTFLAGS`/`RUSTC_WRAPPER`/
+`RUSTUP_TOOLCHAIN`/`CARGO_BUILD_TARGET`/per-target linker vars and `.cargo/config`
+redirection, walks only repo-local path components so symlinked system prefixes
+(macOS `/tmp`, `/home`, Nix/Homebrew) still build, uses an
+unpredictable tmp name, and honors an optional `FORGE_ATTESTATION_WASM_SHA256` pin, F-1/F-42/F-43).
+`attest` returns `result nat64 : AttestError` (F-45): `NotAllowlisted`/`QuotaExceeded`/
+`GlobalCapExceeded`/`Transient` are retryable (the outbox leaves the entry pending
+without burning delivery attempts); only `InvalidInput`/`CallerMismatch` are permanent.
 Build the outbox likewise with `cargo build --locked --release -p forge-attestation-outbox` (F-12).
 
 ## Deployment & bootstrap (F-24)

@@ -13,25 +13,65 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
 fi
 CARGO_TARGET_DIR="$PWD/target"
 export CARGO_TARGET_DIR
-# F-1: refuse env that can redirect the compiler/rustc wrapper chain —
-# a poisoned RUSTFLAGS/RUSTC_WRAPPER/CARGO_ENCODED_RUSTFLAGS produces
-# arbitrary wasm that would then be deployed. Cargo.lock pinning alone
-# does not cover a swapped toolchain/wrapper.
-for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER; do
+# F-1/F-42: refuse env that can redirect the compiler/rustc wrapper chain
+# or the toolchain itself — a poisoned RUSTFLAGS/RUSTC_WRAPPER,
+# RUSTUP_TOOLCHAIN, CARGO_BUILD_TARGET, per-target linker/rustflags, or a
+# CARGO_HOME/RUSTUP_HOME pointing outside the invoking user's home
+# produces arbitrary wasm that would then be deployed. Cargo.lock
+# pinning alone does not cover a swapped toolchain/wrapper. PATH itself
+# cannot be refused (it finds the tools), so the resolved tools are
+# additionally refused when they live inside this tree or /tmp.
+for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS LINKER CC CXX AR; do
   if [ -n "${!_v:-}" ]; then
-    echo "build-canister.sh: ${_v} from the environment is refused (compiler-redirection supply-chain risk); unset it and rebuild" >&2
+    echo "build-canister.sh: ${_v} from the environment is refused (compiler/toolchain-redirection supply-chain risk); unset it and rebuild" >&2
     exit 1
   fi
 done
 unset _v
-# F-12: disable globbing and never word-split $PWD — a component with
-# spaces/glob characters must stay one literal component. Validate
-# every prefix component of $CARGO_TARGET_DIR through an O_NOFOLLOW
-# descriptor walk BEFORE cargo runs (creating target/ through the
-# validated parent dir_fd if absent), record each component's
-# (dev, ino), and re-validate the same inodes by descriptor after
-# the build: a symlink swap (O_NOFOLLOW open fails) or a different
-# directory (inode mismatch) refuses deployment of the wasm.
+if env | grep -Eq '^CARGO_TARGET_[A-Za-z0-9_]+_(LINKER|RUSTFLAGS)='; then
+  echo "build-canister.sh: per-target CARGO_TARGET_*_LINKER/RUSTFLAGS from the environment is refused (supply-chain risk); unset it and rebuild" >&2
+  exit 1
+fi
+if [ -n "${CARGO_HOME:-}" ] && [ "$CARGO_HOME" != "${HOME}/.cargo" ]; then
+  echo "build-canister.sh: CARGO_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
+  exit 1
+fi
+if [ -n "${RUSTUP_HOME:-}" ] && [ "$RUSTUP_HOME" != "${HOME}/.rustup" ]; then
+  echo "build-canister.sh: RUSTUP_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
+  exit 1
+fi
+# F-42: refuse .cargo/config redirection (linker/rustc/rustflags/target)
+# in this tree or its parent — config files redirect cargo exactly like
+# the refused env vars above.
+for _cfg in ./.cargo/config ./.cargo/config.toml ../.cargo/config ../.cargo/config.toml; do
+  if [ -f "$_cfg" ] && grep -Eq '^[[:space:]]*(linker|rustc|rustflags|target)[[:space:]]*=' "$_cfg"; then
+    echo "build-canister.sh: $_cfg sets a linker/rustc/rustflags/target redirection; refusing to build (supply-chain risk)" >&2
+    exit 1
+  fi
+done
+unset _cfg
+export CARGO_BUILD_TARGET=wasm32-unknown-unknown
+# F-42: resolved build tools must be absolute and outside this tree//tmp.
+for _tool in cargo rustc python3; do
+  _resolved="$(command -v "$_tool" || true)"
+  case "$_resolved" in
+    /*) ;;
+    *) echo "build-canister.sh: $_tool not resolved to an absolute path; refusing to build" >&2; exit 1 ;;
+  esac
+  case "$_resolved/" in
+    "$PWD"/*|/tmp/*|/private/tmp/*)
+      echo "build-canister.sh: $_tool resolves inside the workspace or a temp dir ($_resolved); refusing to build" >&2; exit 1 ;;
+  esac
+done
+unset _tool _resolved
+# F-12/F-27/F-43: disable globbing and never word-split $PWD. Validate
+# ONLY the repo-local components below the attestation dir ("." and
+# "target") through an O_NOFOLLOW descriptor walk, creating target/
+# through the cwd dir_fd if absent — never mkdir from "/" and never
+# pre-create cargo's release subdirs. System prefixes above $PWD may
+# legitimately be symlinks (macOS /tmp->private/tmp, /home, Nix/Homebrew
+# layouts); walking them O_NOFOLLOW refused every such host. Record
+# (dev, ino) pre-build and re-validate by descriptor post-build.
 set -f
 if ! command -v python3 >/dev/null 2>&1; then
   echo "build-canister.sh: python3 is required (no unsafe fallback); refusing to build" >&2
@@ -39,44 +79,46 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 _VALIDATED_INODES="$(mktemp "${TMPDIR:-/tmp}/forge-build-inodes.XXXXXX")"
 trap 'rm -f "$_VALIDATED_INODES"' EXIT
-python3 - "$CARGO_TARGET_DIR" "$_VALIDATED_INODES" <<'PYEOF'
+python3 - "$_VALIDATED_INODES" <<'PYEOF'
 import os, sys
-target, out = sys.argv[1], sys.argv[2]
-# F-27: pin release subdirs too, not just the target prefix, so a
-# swapped wasm32-unknown-unknown/release symlink/dir during build is
-# caught by the post-build inode re-validation below.
-parts = [p for p in os.path.abspath(target).split(os.sep) if p] + ["wasm32-unknown-unknown", "release"]
-fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+out = sys.argv[1]
+fd = os.open(".", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 records = []
 try:
-    for i, p in enumerate(parts):
-        try:
-            os.mkdir(p, 0o755, dir_fd=fd)
-        except FileExistsError:
-            pass
-        nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
+    st = os.fstat(fd)
+    records.append("%s %d %d" % (os.fsencode(".").hex(), st.st_dev, st.st_ino))
+    try:
+        os.mkdir("target", 0o755, dir_fd=fd)
+    except FileExistsError:
+        pass
+    nfd = os.open("target", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
+    try:
         st = os.fstat(nfd)
-        records.append("%s %d %d" % (os.fsencode(p).hex(), st.st_dev, st.st_ino))
-        os.close(fd)
-        fd = nfd
+        records.append("%s %d %d" % (os.fsencode("target").hex(), st.st_dev, st.st_ino))
+    finally:
+        os.close(nfd)
 finally:
     os.close(fd)
 with open(out, "w") as f:
     f.write("\n".join(records) + "\n")
 PYEOF
 cargo build --locked --target wasm32-unknown-unknown --release -p forge-attestation-canister
-python3 - "$CARGO_TARGET_DIR" "$_VALIDATED_INODES" <<'PYEOF'
+python3 - "$_VALIDATED_INODES" <<'PYEOF'
 import os, sys
-target, expected_path = sys.argv[1], sys.argv[2]
+expected_path = sys.argv[1]
 want = []
 for line in open(expected_path):
     if not line.strip():
         continue
     hx, d, i = line.split()
     want.append((os.fsdecode(bytes.fromhex(hx)), int(d), int(i)))
-parts = [p for p in os.path.abspath(target).split(os.sep) if p] + ["wasm32-unknown-unknown", "release"]
-fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
-seen = []
+# Cargo created wasm32-unknown-unknown/release during the build; walk
+# repo-local components from "." (never from "/") and require the
+# pre-build "."/"target" inodes unchanged. The release subdirs are
+# required to be real directories (O_NOFOLLOW open), not symlinks.
+parts = ["target", "wasm32-unknown-unknown", "release"]
+fd = os.open(".", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+seen = [want[0]]
 try:
     for p in parts:
         nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
@@ -86,26 +128,28 @@ try:
         fd = nfd
 finally:
     os.close(fd)
-if seen != want:
+if seen[:2] != want:
     sys.exit("build-canister.sh: target prefix inode changed during build (possible symlink swap); refusing to deploy")
 PYEOF
 WASM_SRC="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/forge_attestation_canister.wasm"
 # F-25: pathname checks (-L) before use are TOCTOU-racy — a symlink swapped
 # in after the check would be followed by cp. Re-check after the build,
-# then copy through a no-follow (O_NOFOLLOW) open of every path component
-# (target dir included) into a temp file that is atomically renamed over
-# the destination, so neither a swapped source nor a pre-planted symlinked
-# destination is ever followed. Fallback verifies digests instead.
+# then copy through a no-follow (O_NOFOLLOW) open of every repo-local path
+# component into a temp file atomically renamed over the destination, so
+# neither a swapped source nor a pre-planted symlinked destination is
+# ever followed. Fallback verifies digests instead.
 if [ -L "$CARGO_TARGET_DIR" ] || [ -L "$WASM_SRC" ]; then
   echo "build-canister.sh: target dir or wasm artifact is a symlink; refusing to deploy it" >&2
   exit 1
 fi
 if command -v python3 >/dev/null 2>&1; then
-  python3 - "$CARGO_TARGET_DIR" ./forge-attestation.wasm <<'PYEOF'
+  python3 - ./forge-attestation.wasm <<'PYEOF'
 import hashlib, os, secrets, stat, sys
-target, dest = sys.argv[1], sys.argv[2]
+dest = sys.argv[1]
 def open_no_follow(parts, flags):
-    fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    # F-43: start at "." (the attestation dir), never at "/" — system
+    # prefixes above $PWD may legitimately be symlinks.
+    fd = os.open(".", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     try:
         for p in parts:
             if p in ("", "."):
@@ -117,12 +161,7 @@ def open_no_follow(parts, flags):
     except BaseException:
         os.close(fd)
         raise
-# F-20: never realpath — resolving symlinked prefix components (e.g.
-# a planted /home symlink) before the walk follows the redirect the
-# O_NOFOLLOW walk exists to refuse. abspath normalizes "." / ".."
-# without resolving symlinks, so any symlinked component (prefix
-# included) fails the O_NOFOLLOW open below and is refused.
-parts = os.path.abspath(target).split(os.sep) + ["wasm32-unknown-unknown", "release"]
+parts = ["target", "wasm32-unknown-unknown", "release"]
 dir_fd = open_no_follow(parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 try:
     src_fd = os.open("forge_attestation_canister.wasm", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -131,13 +170,11 @@ finally:
 try:
     if not stat.S_ISREG(os.fstat(src_fd).st_mode):
         sys.exit("build-canister.sh: wasm artifact is not a regular file; refusing")
-    # F-19: pin the destination directory with a per-component
-    # O_NOFOLLOW walk (like the source side) so a swapped/symlinked
-    # dest directory cannot redirect the tmp file or the rename.
-    dest_abs = os.path.abspath(dest)
-    dest_dir_parts = dest_abs.split(os.sep)[:-1]
-    dest_base = dest_abs.split(os.sep)[-1]
-    ddir_fd = open_no_follow(dest_dir_parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    # F-19: pin the destination directory ("." — the attestation dir)
+    # so a swapped/symlinked dest directory cannot redirect the tmp
+    # file or the rename.
+    dest_base = os.path.basename(os.path.abspath(dest))
+    ddir_fd = open_no_follow([], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     try:
         # F-1: unpredictable tmp name (128-bit random), never pid-only —
         # a pre-planted predictable name in a shared dir caused DoS.

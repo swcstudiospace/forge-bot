@@ -147,6 +147,42 @@ fn anchor_walk_ties(
     root == start_root
 }
 
+/// F-45: structured `attest` rejection reasons returned in-band as a
+/// candid `result`, instead of trapping the update call. `Transient`
+/// covers canister-side states that clear on their own or on retry
+/// (delisting is `NotAllowlisted`, quota/global cap exhaustion, an
+/// inconclusive reconcile); `InvalidInput`/`CallerMismatch` describe
+/// the submission itself. Clients must treat `Transient` rejections as
+/// retryable (entry stays pending), never as poison.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
+pub enum AttestError {
+    CallerMismatch,
+    InvalidInput(String),
+    NotAllowlisted,
+    QuotaExceeded,
+    GlobalCapExceeded,
+    Transient(String),
+}
+
+fn attest_error_message(e: &AttestError) -> String {
+    match e {
+        AttestError::CallerMismatch => {
+            "attest: caller is not the reviewer principal".to_string()
+        }
+        AttestError::InvalidInput(m) => format!("attest: invalid input: {m}"),
+        AttestError::NotAllowlisted => {
+            "attest: reviewer is not on the allowlist".to_string()
+        }
+        AttestError::QuotaExceeded => format!(
+            "attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)"
+        ),
+        AttestError::GlobalCapExceeded => format!(
+            "attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)"
+        ),
+        AttestError::Transient(m) => m.clone(),
+    }
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct AttestationInput {
     pub repo: String,
@@ -576,15 +612,16 @@ thread_local! {
         )
     );
 
-    /// F-16/F-24: controllers authorized to manage the allowlist, seeded
-    /// at init from the install caller (the deployer) — never learned from
-    /// a `canister_status` query response (a single replica can serve a
-    /// forged query answer naming an arbitrary caller as controller).
-    /// Seeding from the caller (not an explicit `(vec principal)` init
-    /// argument, which a no-`--argument` install cannot supply and which
-    /// left fresh deployments bricked with an empty list) keeps a fresh
-    /// install bootstrap-able: the deployer is the sole app-level
-    /// controller until it lists reviewers via `set_reviewer_allowed`.
+    /// F-16/F-24/F-44: controllers authorized to manage the allowlist,
+    /// seeded ONLY at init from the explicit `(vec principal)` install
+    /// argument (`derive_init_controllers`), which rejects empty lists
+    /// and anonymous/management-canister entries. NEVER seeded from
+    /// `ic_cdk::caller()`: at init that caller is the management
+    /// canister (`aaaaa-aa`), which no user identity can authenticate
+    /// as, so caller-seeding bricks a fresh install (and a first-caller
+    /// claim path would let a stranger seize the allowlist). Never
+    /// learned from a `canister_status` query response either (a single
+    /// replica can serve a forged query answer).
     static CONTROLLERS: RefCell<StableBTreeMap<String, bool, Memory>> = RefCell::new(
         StableBTreeMap::init(
             MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(7)))
@@ -1365,6 +1402,32 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
     if !root_cell_ok() {
         return false;
     }
+    // F-46: O(1) certified fast path. Certifications are written only by
+    // the attest append (predecessor validated vs trusted anchor/ROOT)
+    // and by genesis/certified-origin checkpoint walks, so a recomputed
+    // root matching the certification, plus the immediate successor's
+    // prev_hash link (or ROOT at the tip), trusts this entry without
+    // the O(window) successor walk below — repeated idempotent
+    // resubmissions near the tip no longer burn a full window of
+    // SHA-256 recomputation per call. A certification mismatch fails
+    // closed immediately; no certification falls through to the walks.
+    if stored_entry_self_valid(idx, entry) {
+        if let Some(cert) = certified_root(idx) {
+            if recomputed_entry_root(entry) != Some(cert) {
+                return false;
+            }
+            let n = effective_count();
+            if idx.saturating_add(1) < n {
+                return get_attestation(idx + 1).is_some_and(|s| {
+                    s.log_index == idx + 1
+                        && s.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
+                });
+            }
+            if idx.saturating_add(1) == n && cert == current_root() {
+                return true;
+            }
+        }
+    }
     // F-25: a genesis-anchor fallback alone never acks (genesis self-validity
     // is tautological); only a non-genesis ROOT-tied anchor, or the
     // successor-walk to ROOT below, may trust this entry.
@@ -1460,15 +1523,22 @@ fn post_upgrade() {
 /// oversized input likewise traps before any write. An identical
 /// resubmission returns the original log index (idempotency).
 #[ic_cdk::update]
-pub fn attest(input: AttestationInput) -> u64 {
-    attest_with_caller(input, &ic_cdk::caller().to_text(), ic_cdk::api::time())
+pub fn attest(input: AttestationInput) -> Result<u64, AttestError> {
+    attest_with_caller_result(input, &ic_cdk::caller().to_text(), ic_cdk::api::time())
+}
+
+/// Host-test wrapper (F-45): preserves the historical trap-with-message
+/// surface for unit tests; the candid entrypoint returns `AttestError`.
+fn attest_with_caller(input: AttestationInput, caller: &str, ts: u64) -> u64 {
+    attest_with_caller_result(input, caller, ts)
+        .unwrap_or_else(|e| panic!("{}", attest_error_message(&e)))
 }
 
 /// The actual `attest` update path (allowlist gate, dedup/orphan healing,
 /// quota/global caps, checkpoint advance), with caller and timestamp
 /// injected so host tests drive it end-to-end against the stable
 /// structures (F-26) instead of only testing pure helpers.
-fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, timestamp: u64) -> u64 {
+fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str, timestamp: u64) -> Result<u64, AttestError> {
     // F-18: canonicalize once so allowlist/dedup/quota keys all agree.
     let attested_by = canonical_principal(attested_by_text);
     // F-31 (round-3): canonicalize the reviewer before validation and
@@ -1478,10 +1548,10 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     // F-35: no controller bypass. A controller compromise must not be able
     // to forge `reviewer_principal=victim`; only the reviewer itself attests.
     if !is_authorized_caller(&attested_by, &input.reviewer_principal) {
-        panic!("attest: caller is not the reviewer principal");
+        return Err(AttestError::CallerMismatch);
     }
     if let Err(e) = validate_input(&input) {
-        panic!("attest: invalid input: {e}");
+        return Err(AttestError::InvalidInput(e));
     }
     normalize_input(&mut input);
     // F-39: attested_by is part of the key, so a dedup hit can never mask
@@ -1498,7 +1568,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         (a.len() == 0, a.get(&attested_by).unwrap_or(false))
     });
     if !attest_gate_allows(allowlist_empty, is_listed) {
-        panic!("attest: reviewer is not on the allowlist");
+        return Err(AttestError::NotAllowlisted);
     }
     if let Some(packed) = DEDUP.with(|d| d.borrow().get(&key)) {
         let dedup_idx = dedup_log_index(packed);
@@ -1518,9 +1588,11 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
                 if entry.log_index == dedup_idx
                     && entry_matches_dedup_key(entry, &key)
                     && dedup_entry_trusted(dedup_idx, entry) => {}
-            _ => panic!(
-                "attest: dedup entry {dedup_idx} failed revalidation; refusing to ack stale index"
-            ),
+            _ => {
+                return Err(AttestError::Transient(format!(
+                    "attest: dedup entry {dedup_idx} failed revalidation; refusing to ack stale index"
+                )))
+            }
         }
         // F-9: heal a trap between the DEDUP promise and the
         // REVIEWER_COUNTS increment, accounting for this trapped entry
@@ -1543,7 +1615,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
             });
         }
         publish_root();
-        return dedup_idx;
+        return Ok(dedup_idx);
     }
     // F-116 follow-up: a prior attempt may have trapped after LOG/ROOT/
     // COUNT but before DEDUP/REVIEWER_COUNTS, leaving an orphaned tip
@@ -1557,14 +1629,16 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         // F-38: adoption increments the reviewer count, so it must not
         // push a reviewer already at the cap past MAX.
         if !orphan_adoption_allowed(orphan_reviewer_count) {
-            panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
+            return Err(AttestError::QuotaExceeded);
         }
         // F-33: fail visibly here, before any write, when the orphan
         // index or the post-increment total cannot pack into the dedup
         // value (corrupt/legacy REVIEWER_COUNTS near 2^31, planted
         // index near 2^32) instead of trapping on every retry.
         if !orphan_adoption_packable(orphan_idx, orphan_reviewer_count) {
-            panic!("attest: orphan index {orphan_idx} or reviewer total overflows dedup packing; refusing adoption");
+            return Err(AttestError::Transient(format!(
+                "attest: orphan index {orphan_idx} or reviewer total overflows dedup packing; refusing adoption"
+            )));
         }
         DEDUP.with(|d| {
             d.borrow_mut()
@@ -1587,7 +1661,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
             }
         }
         publish_root();
-        return orphan_idx;
+        return Ok(orphan_idx);
     }
     // F-13/F-31: fail closed before quota/cap when reconcile was
     // inconclusive; cap/index derive from the reconciled tip below,
@@ -1605,19 +1679,21 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         None => log_nonempty,
     };
     if inconclusive {
-        panic!("attest: log reconcile inconclusive; refusing to append");
+        return Err(AttestError::Transient(
+            "attest: log reconcile inconclusive; refusing to append".to_string(),
+        ));
     }
     // F-31: cap against the next index (reconciled tip + 1, or 0 on an
     // empty log), not `effective_count()` which counts a corrupt raw tip.
     let next_index = log_tip().map(|t| t.saturating_add(1)).unwrap_or(0);
     if global_cap_exceeded(next_index) {
-        panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
+        return Err(AttestError::GlobalCapExceeded);
     }
     // F-62: per-reviewer quota on distinct entries, checked after the
     // dedup hit above so idempotent retries never trip it.
     let reviewer_count = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
     if quota_exceeded(reviewer_count) {
-        panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
+        return Err(AttestError::QuotaExceeded);
     }
     // F-116: never reuse an index a surviving LOG entry already occupies
     // (a trap after the LOG insert but before COUNT would otherwise let
@@ -1633,22 +1709,34 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => tip.saturating_add(1),
         // F-20: tip exists but reconcile is inconclusive/mismatched —
         // fail closed (already trapped above; kept as defense).
-        Some(tip) => panic!(
-            "attest: predecessor chain broken or reconcile inconclusive at tip {tip}; refusing to append"
-        ),
+        Some(tip) => {
+            return Err(AttestError::Transient(format!(
+                "attest: predecessor chain broken or reconcile inconclusive at tip {tip}; refusing to append"
+            )))
+        }
         // Empty LOG (inconclusive check passed): start at genesis,
         // ignoring any corrupt-inflated COUNT cell.
         None => 0,
     };
     // F-21: reject before any write if the index would wrap dedup packing.
     if !dedup_packable(log_index, reviewer_count.saturating_add(1)) {
-        panic!("attest: log index {log_index} overflows dedup packing");
+        return Err(AttestError::Transient(format!(
+            "attest: log index {log_index} overflows dedup packing"
+        )));
     }
     let prev_root = if log_index == 0 {
         genesis_root()
     } else {
-        // F-39: trap on a broken predecessor instead of forking from ROOT.
-        require_prev_root(log_index, prev_root_for(log_index, true))
+        // F-39/F-45: refuse (structured transient error) on a broken
+        // predecessor instead of forking from ROOT.
+        match prev_root_for(log_index, true) {
+            Some(r) => r,
+            None => {
+                return Err(AttestError::Transient(format!(
+                    "attest: predecessor chain broken at index {log_index}; refusing to append an unverifiable entry"
+                )))
+            }
+        }
     };
     let prev_hash = hex::encode(prev_root);
     let entry_hash = chain_hash(&prev_root, &prev_hash, log_index, &input, timestamp, &attested_by);
@@ -1661,7 +1749,9 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         hex::encode(entry_hash),
     );
     if record.to_bytes().len() > MAX_RECORD_BYTES as usize {
-        panic!("attest: encoded record exceeds {MAX_RECORD_BYTES} bytes");
+        return Err(AttestError::InvalidInput(format!(
+            "attest: encoded record exceeds {MAX_RECORD_BYTES} bytes"
+        )));
     }
     LOG.with(|l| {
         l.borrow_mut()
@@ -1706,7 +1796,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     // Publish the chain root as certified data so certified reads can verify
     // the log's tip without trusting a single replica.
     publish_root();
-    log_index
+    Ok(log_index)
 }
 
 /// F-18: app-level controllers come ONLY from the explicit init
@@ -1777,9 +1867,11 @@ fn is_controller_caller(caller: &str) -> bool {
 /// F-71/F-16: controller-only allowlist management. `allowed=true` lists
 /// the reviewer (activating the gate for everyone else); `false` delists.
 #[ic_cdk::update]
-pub fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
+pub fn set_reviewer_allowed(
+    reviewer_principal: String,
+    allowed: bool,
+) -> Result<bool, String> {
     set_reviewer_allowed_as(&ic_cdk::caller().to_text(), &reviewer_principal, allowed)
-        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Caller-injected core of `set_reviewer_allowed` for host tests (F-26);
@@ -1820,9 +1912,11 @@ fn can_remove_controller(listed_count: u64) -> bool {
 /// compromised or lost deployer key is rotatable and the canister can
 /// never be left with nobody able to manage the allowlist.
 #[ic_cdk::update]
-pub fn set_controller(controller_principal: String, allowed: bool) -> bool {
+pub fn set_controller(
+    controller_principal: String,
+    allowed: bool,
+) -> Result<bool, String> {
     set_controller_as(&ic_cdk::caller().to_text(), &controller_principal, allowed)
-        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn controller_listed_count() -> u64 {
@@ -1897,7 +1991,13 @@ pub fn is_corrupt_attestation(log_index: u64) -> bool {
 
 /// F-90/F-96: the submitting identity must be the named reviewer.
 fn binding_ok(a: &Attestation) -> bool {
-    canonical_principal(&a.attested_by) == canonical_principal(&a.reviewer_principal)
+    // F-51: exact stored-spelling binding. The write path stores both
+    // fields in canonical `to_text()` form, so a legacy entry whose
+    // spellings differ only in case/dashes (or are non-canonical at
+    // all) is NOT bound — canonical-equality here let variant-spelling
+    // legacy entries verify inconsistently with the write path.
+    a.attested_by == a.reviewer_principal
+        && a.attested_by == canonical_principal(&a.attested_by)
 }
 
 /// Bounded scan of the most recent `MAX_SCAN_PER_CALL` entries.
@@ -2015,7 +2115,7 @@ fn recompute_entry(entry: &Attestation, prev_root: &[u8; 32]) -> Option<[u8; 32]
     // only in the full-field check — a legacy/controller-forged entry
     // with attested_by != reviewer_principal is chain-consistent but
     // was never made by the named reviewer.
-    if canonical_principal(&entry.attested_by) != canonical_principal(&entry.reviewer_principal) {
+    if !binding_ok(entry) {
         return None;
     }
     // F-53: legacy uppercase stored hashes compare case-insensitively
@@ -2300,10 +2400,17 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
     // checks below anchor the recomputed end root to consensus
     // tip/anchor state themselves, and an untied empty-root window
     // fails there. A non-empty expectation is still enforced exactly.
-    if !expected_end_root.is_empty()
-        && !hex::encode(prev_root)
-            .eq_ignore_ascii_case(&effective_end_root(end, expected_end_root))
-    {
+    // F-47: an empty expected root is accepted ONLY at the clean tip
+    // (where it anchors to the certified ROOT cell via the tie checks
+    // below). An intermediate window must pin its exact end root —
+    // skipping the exact-root check let a forward-walk/anchor tie
+    // certify a window whose end root the caller never pinned to the
+    // previous window's returned root, weakening composition.
+    if expected_end_root.is_empty() {
+        if !tip_end_is_clean(end) {
+            return false;
+        }
+    } else if !hex::encode(prev_root).eq_ignore_ascii_case(expected_end_root) {
         return false;
     }
     if !require_tie && end != effective_count() {
@@ -2466,8 +2573,9 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
         || !target
             .findings_hash
             .eq_ignore_ascii_case(&expected_findings_hash)
-        // F-90: default verify binds attested_by == reviewer_principal.
-        || canonical_principal(&target.attested_by) != canonical_principal(&target.reviewer_principal)
+        // F-90/F-51: default verify binds attested_by == reviewer_principal
+        // in exact canonical stored spelling.
+        || !binding_ok(&target)
     {
         return false;
     }
@@ -2520,8 +2628,7 @@ fn expected_matches(target: &Attestation, log_index: u64, expected: &Attestation
         && target.verdict == expected.verdict
         && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
         && target.ci_run_id == expected.ci_run_id
-        && canonical_principal(&target.attested_by)
-            == canonical_principal(&target.reviewer_principal)
+        && binding_ok(target)
 }
 
 #[ic_cdk::update]
@@ -2769,6 +2876,31 @@ mod tests {
         let forged = Attestation::from_input(&input, 0, 100, "aaaaa-aa".to_string(), prev_hash, hex::encode(h));
         assert!(recompute_entry(&forged, &genesis_root()).is_none());
         assert!(!suffix_reaches_root(&[forged.clone()], genesis_root(), &forged.entry_hash));
+    }
+
+    #[test]
+    fn noncanonical_principal_spelling_fails_binding() {
+        // F-51: variant spellings (uppercase/undashed) of the same
+        // principal canonicalize equal but are not the stored form —
+        // binding/recompute must reject them.
+        let reviewer = sample().reviewer_principal.clone();
+        let variant = reviewer.to_uppercase();
+        let input = sample();
+        let prev_hash = hex::encode(genesis_root());
+        let h = chain_hash(&genesis_root(), &prev_hash, 0, &input, 100, &variant);
+        let mut legacy = Attestation::from_input(&input, 0, 100, variant.clone(), prev_hash, hex::encode(h));
+        legacy.reviewer_principal = variant;
+        assert!(!binding_ok(&legacy), "non-canonical spelling must not bind");
+        assert!(recompute_entry(&legacy, &genesis_root()).is_none());
+        let canonical_entry = record_at(0, 100, genesis_root());
+        assert!(binding_ok(&canonical_entry));
+        // F-45: structured result path — delisted reviewer is an
+        // in-band NotAllowlisted error, not a trap.
+        reset_test_state();
+        assert_eq!(
+            attest_with_caller_result(sample(), &reviewer, 100),
+            Err(AttestError::NotAllowlisted)
+        );
     }
 
     #[test]
@@ -3729,7 +3861,7 @@ mod tests {
         plant(&entries, tip_root, 151);
         store_checkpoint(10, root_of(&entries[9].1));
         assert!(chain_window(50, 150, &entries[149].1.entry_hash), "window ahead of lagging anchor ties");
-        assert!(chain_window(50, 150, ""), "F-15: empty root ties via anchor walk, no caller-fetched end root needed");
+        assert!(!chain_window(50, 150, ""), "F-47: empty root for an intermediate window fails closed; pin the exact end root");
         // F-46: anchor (10, root9) is 141 entries behind the tip (>100),
         // so anchor_tied_to_root rejects it, trusted anchor falls back to
         // genesis, and direct verify of entry 0 fails closed under the
