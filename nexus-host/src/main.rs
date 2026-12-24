@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 //! forge-nexus-host — pilot host tooling for the self-hosted Cognitive Nexus
 //! (Forge × ICP programme, W2). Governance (principals, grants, actor
 //! bindings) is a control plane reachable only from a host program, never

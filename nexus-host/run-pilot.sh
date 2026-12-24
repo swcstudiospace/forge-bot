@@ -1,5 +1,5 @@
 #!/bin/bash
-# Origin: forge
+# Origin: wanda
 # Forge x ICP W2 — Cognitive Nexus pilot bring-up, one clean pass.
 # Idempotent by construction: wipes the pilot DB and rebuilds it.
 # set -e/pipefail: any failed step (bootstrap, probe, bind, seed) aborts

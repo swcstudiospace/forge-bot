@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Origin: forge
+# Origin: wanda
 """run-pilot.sh wipe guards: what it may delete and when it must refuse.
 
 Run: python3 -m unittest test_run_pilot -v   (from nexus-host/)

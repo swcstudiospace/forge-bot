@@ -1,5 +1,5 @@
 #!/bin/bash
-# Origin: forge
+# Origin: wanda
 # Forge x ICP — W3 mainnet deployment of the attestation canister.
 #
 # Preconditions (ALL must hold; the script refuses otherwise):

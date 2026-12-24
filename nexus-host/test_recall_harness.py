@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Origin: forge
+# Origin: wanda
 """Focused regression checks for recall_harness (F-10, F-15).
 
 Run: python3 -m unittest test_recall_harness -v   (from nexus-host/)
