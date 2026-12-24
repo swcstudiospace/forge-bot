@@ -43,6 +43,32 @@ class FirstResultTests(unittest.TestCase):
             rh.first_result({"results": [{"result": ["P-1"]}]}), ["P-1"])
 
 
+class StructuralHitTests(unittest.TestCase):
+    def test_requires_succeeded_and_exact_seeded_id(self):
+        self.assertTrue(rh.structural_hit("succeeded", ["P-1"]))
+        self.assertFalse(rh.structural_hit("failed", ["P-1"]))
+        self.assertFalse(rh.structural_hit("succeeded", ["P-9"]))
+        self.assertFalse(rh.structural_hit("succeeded", []))
+        self.assertFalse(rh.structural_hit("succeeded", "P-1"))
+        self.assertFalse(rh.structural_hit(None, None))
+
+    def test_main_non_object_response_is_fail_not_attribute_error(self):
+        # F-22: main() must validate shape (first_result) before .get("status").
+        import io, os, tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+            fh.write("k"); path = fh.name
+        try:
+            argv = ["recall_harness.py", "--key-file", path]
+            for bad in ([], "x", 42, None):
+                with mock.patch.object(rh, "kip", return_value=bad), \
+                     mock.patch("sys.argv", argv), \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(rh.main(), 1, repr(bad))
+        finally:
+            os.unlink(path)
+
+
 class KipErrorTests(unittest.TestCase):
     def test_http_and_url_errors_become_runtime_error(self):
         for exc in (urllib.error.URLError("refused"),

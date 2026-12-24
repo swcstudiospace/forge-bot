@@ -7,7 +7,10 @@
 //!   bootstrap --db <path>
 //!       Install + activate the bundled schema packages, create the estate
 //!       principals (D5: forge, cosmo, ove) and grant each assert + recall
-//!       actions in the default space. Idempotent (ensure_* where offered).
+//!       actions in the default space. Principals are ensured
+//!       (idempotent); grant creation is NOT idempotent — re-running
+//!       against an existing DB fails closed at grant creation, because
+//!       no ensure/read API can verify an existing grant's actions.
 //!   bind --db <path> --principal <forge|cosmo|ove> --actor <concept-id>
 //!       Bind a principal to its semantic actor Concept.
 //!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip>
@@ -94,6 +97,16 @@ fn parse_params(
     }
 }
 
+/// Probe executes only operations[0]; reject multi-operation files
+/// instead of silently skipping every statement after the first.
+fn ensure_single_operation(count: usize) -> Result<()> {
+    if count == 1 {
+        Ok(())
+    } else {
+        bail!("probe expects exactly one KIP operation in --file, got {count}; split multi-statement files into single-operation probes")
+    }
+}
+
 async fn connect(db_path: &str) -> Result<CognitiveNexus> {
     // Mirror anda_cognitive_nexus_server's storage stack exactly (its
     // main.rs build_object_store + DBConfig): a plain LocalFileSystem
@@ -164,9 +177,11 @@ async fn main() -> Result<()> {
                     })
                     .await?;
                 println!("principal ensured: {pid} ({class})");
-                // No ensure_grant is offered, so keep bootstrap idempotent
-                // by tolerating an already-existing identical grant instead
-                // of failing (or duplicating) on a re-run.
+                // No ensure_grant/read API is offered, so bootstrap is
+                // NOT idempotent for grants: an already-present grant
+                // fails closed below (its actions cannot be verified
+                // against PILOT_ACTIONS). Re-running bootstrap requires
+                // a fresh DB (as run-pilot.sh provides by wiping).
                 match nexus
                     .governance()
                     .create_grant(
@@ -249,6 +264,11 @@ async fn main() -> Result<()> {
                 request.parameters = Some(parse_params(&raw, &w[1])?);
             }
             let parsed = anda_kip::parse_kip(&statement)?;
+            // `request.operations` is the field execute() indexes ([0]);
+            // Request::single() builds it from the statement text, so a
+            // multi-statement file yields >1 operations here and must be
+            // rejected rather than silently executing only the first.
+            ensure_single_operation(request.operations.len())?;
             let response = session
                 .execute(parsed, &request, &request.operations[0])
                 .await;
@@ -271,7 +291,7 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_already_present_grant_error, parse_params};
+    use super::{ensure_single_operation, is_already_present_grant_error, parse_params};
 
     #[test]
     fn grant_error_classification_is_fail_closed() {
@@ -281,6 +301,13 @@ mod tests {
         assert!(!is_already_present_grant_error("principal not found"));
         assert!(!is_already_present_grant_error("already locked"));
         assert!(!is_already_present_grant_error("permission denied"));
+    }
+
+    #[test]
+    fn probe_requires_exactly_one_operation() {
+        assert!(ensure_single_operation(1).is_ok());
+        assert!(ensure_single_operation(0).is_err());
+        assert!(ensure_single_operation(2).is_err());
     }
 
     #[test]

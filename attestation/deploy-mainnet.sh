@@ -34,6 +34,33 @@ if [ -z "${OVE_PRINCIPAL:-}" ]; then
   echo "REFUSED: OVE_PRINCIPAL is not set (D3 — Ove is sole controller)." >&2
   exit 2
 fi
+if [ "$OVE_PRINCIPAL" = "$FORGE_PRINCIPAL" ]; then
+  echo "REFUSED: OVE_PRINCIPAL equals FORGE_PRINCIPAL (D3 — Forge must never be a controller)." >&2
+  exit 2
+fi
+if ! printf '%s' "$OVE_PRINCIPAL" | grep -Eq '^([a-z0-9]{5}-){4,}[a-z0-9]{1,5}$'; then
+  echo "REFUSED: OVE_PRINCIPAL is not a valid ICP principal (lowercase base32 groups separated by '-')." >&2
+  exit 2
+fi
+
+# Verify CANISTER_ID's controller set is exactly {OVE_PRINCIPAL} (D3).
+# Fails closed: any other/multiple/missing controllers abort the deploy.
+verify_sole_controller() {
+  local status controllers
+  status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID")
+  echo "canister status for $CANISTER_ID:"
+  echo "$status"
+  controllers=$(printf '%s\n' "$status" | awk '
+    /^Controllers?:/ {in_list=1; sub(/^[^:]*:[[:space:]]*/, ""); if (length($0)) print}
+    in_list && /^[[:space:]]/ {print}
+    in_list && /^[^[:space:]]/ && !/^Controllers?:/ {in_list=0}
+  ' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' || true)
+  if [ "$controllers" != "$OVE_PRINCIPAL" ]; then
+    echo "REFUSED: controllers are not exactly OVE_PRINCIPAL (got: ${controllers:-<none>})." >&2
+    exit 4
+  fi
+  echo "sole controller verified: $OVE_PRINCIPAL"
+}
 
 "$ICP_CLI" identity default forge-mainnet >/dev/null
 ACTUAL="$("$ICP_CLI" identity principal)"
@@ -58,16 +85,25 @@ fi
 
 # Build the wasm fresh from this tree, then create + install.
 ./build-canister.sh
-"$ICP_CLI" canister create --network ic forge-attestation \
+# Create detached so install targets the verified new canister id, never a
+# name-resolved (possibly pre-existing, differently-controlled) canister.
+# No `|| true`: under set -e a failed create aborts here.
+CREATE_OUT=$("$ICP_CLI" canister create --network ic --detached \
   --controller "$OVE_PRINCIPAL" \
-  --with-icp 2 --cycles 2000000000000 || true
-# (icp-cli creates by name inside a project environment; if the project
-# has no mainnet environment, create detached and record the id:)
-#   icp canister create --network ic --detached --controller "$OVE_PRINCIPAL" --with-icp 2
-"$ICP_CLI" canister install --network ic forge-attestation \
+  --with-icp 2 --cycles 2000000000000)
+echo "create reply: $CREATE_OUT"
+CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
+if [ -z "${CANISTER_ID:-}" ]; then
+  echo "REFUSED: could not parse a canister id from the create reply." >&2
+  exit 4
+fi
+echo "created canister: $CANISTER_ID"
+verify_sole_controller
+"$ICP_CLI" canister install --network ic "$CANISTER_ID" \
   --wasm forge-attestation.wasm --mode install
+verify_sole_controller
 
 echo "--- smoke test ---"
-"$ICP_CLI" canister call --network ic forge-attestation count '()'
-"$ICP_CLI" canister call --network ic forge-attestation log_root '()'
-echo "DEPLOY DONE — record the canister id in the W3 receipt."
+"$ICP_CLI" canister call --network ic "$CANISTER_ID" count '()'
+"$ICP_CLI" canister call --network ic "$CANISTER_ID" log_root '()'
+echo "DEPLOY DONE — canister id $CANISTER_ID; record it in the W3 receipt."

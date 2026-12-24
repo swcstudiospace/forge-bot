@@ -34,6 +34,18 @@ QUERIES = [
     'FIND(COUNT(?a)) WHERE { ?a ASSERTION {} }',
 ]
 
+# PASS requires the structural query (index 1) to succeed and surface the
+# seeded canonical_order -> must_satisfy proposition; unrelated hits from
+# other queries (or a failed structural query) must not produce a PASS.
+STRUCTURAL_QUERY_INDEX = 1
+SEEDED_PROPOSITION_ID = "P-1"
+
+
+def structural_hit(status: object, result: object) -> bool:
+    """True iff the structural query succeeded and surfaced P-1 exactly."""
+    return (status == "succeeded" and isinstance(result, list)
+            and SEEDED_PROPOSITION_ID in result)
+
 
 def kip(url: str, key: str, command: str) -> dict:
     body = json.dumps({
@@ -132,21 +144,28 @@ def main() -> int:
         print(f"FAIL: cannot read --key-file: {e}")
         return 1
     on_hits = []
+    structural_status = None
+    structural_result = None
     try:
-        for q in QUERIES:
+        for idx, q in enumerate(QUERIES):
             out = kip(args.url, key, q)
-            status = out.get("status")
+            # Validate shape BEFORE status access: a non-object response
+            # must raise RuntimeError (FAIL verdict), not AttributeError.
             result = first_result(out)
+            status = out.get("status")
             print(f"Q: {q}\n  status={status} result={json.dumps(result)}")
             if status == "succeeded" and result:
                 on_hits.append(result)
+            if idx == STRUCTURAL_QUERY_INDEX:
+                structural_status, structural_result = status, result
     except RuntimeError as e:
         print(f"FAIL: {e}")
         print("VERDICT: FAIL")
         return 1
     print()
     surfaced_ids = [r for r in on_hits if isinstance(r, list) and r and isinstance(r[0], str)]
-    passed = (bool(surfaced_ids) and off_queries_run == len(QUERIES)
+    passed = (structural_hit(structural_status, structural_result)
+              and off_queries_run == len(QUERIES)
               and not off_hits and not off_errors)
     print(f"ON surfaced proposition id sets: {surfaced_ids}")
     print(f"OFF surfaced: {off_hits}")
