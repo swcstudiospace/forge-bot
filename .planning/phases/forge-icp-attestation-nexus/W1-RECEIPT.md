@@ -48,6 +48,20 @@ be540fa556401f70d274904bb1c4cb1fdae1b44b), #3 synthetic drill fixture (4/5).
   on an empty allowlist every `attest` traps "reviewer is not on the
   allowlist". The drill below succeeded because the gate did not yet
   exist; on a fresh canister, run this step before the first flush.
+- F-24 errata (supersedes the install/bootstrap note above): at the
+  reviewed HEAD, `init` required an explicit `(vec principal)` of
+  app-level controllers and the install command above passes no
+  `--argument`, so a fresh install either trapped on argument decode or
+  left the app-level controller list empty and bricked the canister —
+  no caller could then ever call `set_reviewer_allowed`. That list is
+  NOT the IC platform controller list from canister creation. Corrected
+  flow at HEAD: `init` takes no argument and seeds the install caller
+  (deployer) as sole app-level controller, so the receipted sequence is
+  `icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm`
+  (no `--argument`), then the deployer calls `set_reviewer_allowed`
+  for the reviewer principal, then flush. A fresh-install re-drill on a
+  local replica at this HEAD is still required to re-receipt it; it was
+  not re-executed in the fixing session.
 - submit ×3 → `queued seq=0..2 (local outbox only)`; pending=3. No network touched.
 - flush → `seq=0 acked log_index=0`, `seq=1 acked log_index=1`,
   `seq=2 acked log_index=2`, delivered=3 failed=0, FLUSH_EXIT=0; pending=0.

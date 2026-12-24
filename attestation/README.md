@@ -27,6 +27,29 @@ via `get_attestation`/`find_by_pr*` but is not certified-verifiable
 until the next `attest`/`post_upgrade` reconciles COUNT/ROOT.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
 
+## Deployment & bootstrap (F-24)
+
+`init` takes **no argument**: the install caller (deployer) is seeded at
+init as the sole app-level controller (distinct from the IC platform
+controllers recorded at canister creation, though in practice usually the
+same identity). Install therefore needs no `--argument`:
+
+```
+icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm
+```
+
+The allowlist is fail-closed (empty admits nobody), so that controller
+must bootstrap the first reviewer before any `attest`:
+
+```
+icp canister call forge-attestation set_reviewer_allowed '("<reviewer-principal>", true)'
+```
+
+(An earlier `(vec principal)` init argument bricked fresh installs: a
+no-`--argument` install either trapped on decode or left the app-level
+controller list empty, after which nobody could ever call
+`set_reviewer_allowed`.)
+
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow
 (witness) mode (D4).

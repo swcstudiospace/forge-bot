@@ -1,5 +1,10 @@
 canisters:
   - name: forge-attestation
+    # F-24: init takes NO argument; the install caller (deployer) is seeded
+    # as sole app-level controller at init. A plain
+    # `icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm`
+    # (no --argument) bootstraps; that controller then calls
+    # set_reviewer_allowed before the first attest (fail-closed allowlist).
     build:
       steps:
         - type: script

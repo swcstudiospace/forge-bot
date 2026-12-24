@@ -472,10 +472,15 @@ thread_local! {
         )
     );
 
-    /// F-16: controllers authorized to manage the allowlist, fixed at
-    /// init from the deployer's explicit argument — never learned from a
-    /// `canister_status` query response (a single replica can serve a
+    /// F-16/F-24: controllers authorized to manage the allowlist, seeded
+    /// at init from the install caller (the deployer) — never learned from
+    /// a `canister_status` query response (a single replica can serve a
     /// forged query answer naming an arbitrary caller as controller).
+    /// Seeding from the caller (not an explicit `(vec principal)` init
+    /// argument, which a no-`--argument` install cannot supply and which
+    /// left fresh deployments bricked with an empty list) keeps a fresh
+    /// install bootstrap-able: the deployer is the sole app-level
+    /// controller until it lists reviewers via `set_reviewer_allowed`.
     static CONTROLLERS: RefCell<StableBTreeMap<String, bool, Memory>> = RefCell::new(
         StableBTreeMap::init(
             MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(7)))
@@ -512,7 +517,13 @@ fn current_root() -> [u8; 32] {
 /// write, on dedup hits, and from `post_upgrade` (upgrades clear certified
 /// data, so it must be restored from `ROOT` or certified reads stay stale).
 fn publish_root() {
+    // Host tests exercise the attest path against stable structures
+    // without a replica (F-26); certified-data publication is a no-op
+    // off-wasm and unconditional on-chain.
+    #[cfg(target_arch = "wasm32")]
     ic_cdk::api::certified_data_set(current_root().to_vec());
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = current_root();
 }
 
 /// F-116/F-117: reconcile COUNT/ROOT with the LOG tip after a trap or
@@ -851,8 +862,16 @@ fn post_upgrade() {
 /// oversized input likewise traps before any write. An identical
 /// resubmission returns the original log index (idempotency).
 #[ic_cdk::update]
-pub fn attest(mut input: AttestationInput) -> u64 {
-    let attested_by = ic_cdk::caller().to_text();
+pub fn attest(input: AttestationInput) -> u64 {
+    attest_with_caller(input, &ic_cdk::caller().to_text(), ic_cdk::api::time())
+}
+
+/// The actual `attest` update path (allowlist gate, dedup/orphan healing,
+/// quota/global caps, checkpoint advance), with caller and timestamp
+/// injected so host tests drive it end-to-end against the stable
+/// structures (F-26) instead of only testing pure helpers.
+fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, timestamp: u64) -> u64 {
+    let attested_by = attested_by_text.to_string();
     // F-35: no controller bypass. A controller compromise must not be able
     // to forge `reviewer_principal=victim`; only the reviewer itself attests.
     if !is_authorized_caller(&attested_by, &input.reviewer_principal) {
@@ -968,7 +987,6 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if quota_exceeded(reviewer_count) {
         panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
     }
-    let timestamp = ic_cdk::api::time();
     // F-116: never reuse an index a surviving LOG entry already occupies
     // (a trap after the LOG insert but before COUNT would otherwise let
     // the next attest overwrite it). The anchor is the recomputed
@@ -1053,18 +1071,33 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     log_index
 }
 
-/// F-16: install-time controller list (canonical principal text).
+/// F-24: app-level controllers derived at init from the deployer (the
+/// install caller). A `(vec principal)` init argument is never supplied
+/// by a plain `icp canister install --wasm ...` (no `--argument`), so
+/// requiring it either trapped install on argument decode or left
+/// CONTROLLERS empty and bricked every later `set_reviewer_allowed`.
 /// This is the ONLY source of controller authority: a
 /// `canister_status` query answer is served by a single replica and
-/// must never be able to make an arbitrary caller a controller.
+/// must never be able to make an arbitrary caller a controller (F-16).
+fn derive_init_controllers(deployer: &Principal) -> Vec<String> {
+    if *deployer == Principal::anonymous() {
+        Vec::new()
+    } else {
+        vec![deployer.to_text()]
+    }
+}
+
 #[ic_cdk::init]
-fn init(controllers: Vec<Principal>) {
+fn init() {
+    let controllers = derive_init_controllers(&ic_cdk::caller());
+    assert!(
+        !controllers.is_empty(),
+        "init: deployer (install caller) principal required to seed controllers"
+    );
     for c in controllers {
-        if c != Principal::anonymous() {
-            CONTROLLERS.with(|m| {
-                let _ = m.borrow_mut().insert(c.to_text(), true);
-            });
-        }
+        CONTROLLERS.with(|m| {
+            let _ = m.borrow_mut().insert(c, true);
+        });
     }
 }
 
@@ -1077,26 +1110,31 @@ pub fn controller_gate_allows(caller: &str, is_listed: bool) -> bool {
     }
 }
 
-fn caller_is_controller() -> bool {
-    let caller = ic_cdk::caller().to_text();
-    let (is_listed, _) = CONTROLLERS.with(|m| {
-        let m = m.borrow();
-        (m.get(&canonical_principal(&caller)).unwrap_or(false), ())
+fn is_controller_caller(caller: &str) -> bool {
+    let is_listed = CONTROLLERS.with(|m| {
+        m.borrow().get(&canonical_principal(caller)).unwrap_or(false)
     });
-    controller_gate_allows(&caller, is_listed)
+    controller_gate_allows(caller, is_listed)
 }
 
 /// F-71/F-16: controller-only allowlist management. `allowed=true` lists
 /// the reviewer (activating the gate for everyone else); `false` delists.
 #[ic_cdk::update]
 pub fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
-    if !caller_is_controller() {
-        panic!("set_reviewer_allowed: caller is not a canister controller");
+    set_reviewer_allowed_as(&ic_cdk::caller().to_text(), &reviewer_principal, allowed)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Caller-injected core of `set_reviewer_allowed` for host tests (F-26);
+/// error strings are the exact panic messages the update entry traps with.
+fn set_reviewer_allowed_as(caller: &str, reviewer_principal: &str, allowed: bool) -> Result<bool, String> {
+    if !is_controller_caller(caller) {
+        return Err("set_reviewer_allowed: caller is not a canister controller".to_string());
     }
-    let principal = canonical_principal(&reviewer_principal);
+    let principal = canonical_principal(reviewer_principal);
     match Principal::from_text(&principal) {
         Ok(p) if p != Principal::anonymous() => {}
-        _ => panic!("set_reviewer_allowed: invalid reviewer principal"),
+        _ => return Err("set_reviewer_allowed: invalid reviewer principal".to_string()),
     }
     ALLOWLIST.with(|a| {
         let mut a = a.borrow_mut();
@@ -1106,7 +1144,7 @@ pub fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
             a.remove(&principal);
         }
     });
-    true
+    Ok(true)
 }
 
 /// F-71/F-77: effective gate decision for `reviewer_principal` (fail-
@@ -1849,5 +1887,154 @@ mod tests {
         let mut sentinel = e0.clone();
         sentinel.log_index = u64::MAX;
         assert!(!entry_matches_dedup_key(&sentinel, &key));
+    }
+
+    // ---- F-26: end-to-end attest path against the stable structures ----
+    const DEPLOYER: &str = "aaaaa-aa";
+
+    fn bootstrap_reviewer(reviewer: &str) {
+        // F-24: init derives the sole app controller from the deployer.
+        let p = Principal::from_text(DEPLOYER).unwrap();
+        assert_eq!(derive_init_controllers(&p), vec![DEPLOYER.to_string()]);
+        assert!(derive_init_controllers(&Principal::anonymous()).is_empty());
+        for c in derive_init_controllers(&p) {
+            CONTROLLERS.with(|m| { let _ = m.borrow_mut().insert(c, true); });
+        }
+        assert!(set_reviewer_allowed_as(DEPLOYER, reviewer, true).is_ok());
+        assert!(set_reviewer_allowed_as(reviewer, reviewer, true).is_err());
+    }
+
+    fn reviewer_count_of(p: &str) -> u64 {
+        REVIEWER_COUNTS.with(|m| m.borrow().get(p).unwrap_or(0))
+    }
+
+    fn assert_attest_panics(input: AttestationInput, caller: &str, needle: &str) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            attest_with_caller(input, caller, 1_700_000_000)
+        }));
+        let err = r.expect_err("attest must trap");
+        let msg = err.downcast_ref::<String>().cloned()
+            .unwrap_or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()).unwrap_or_default());
+        assert!(msg.contains(needle), "panic {msg:?} must contain {needle:?}");
+    }
+
+    fn with_ci(ci: &str) -> AttestationInput {
+        let mut i = sample();
+        i.ci_run_id = ci.to_string();
+        i
+    }
+
+    fn record_ci(idx: u64, ts: u64, prev_root: [u8; 32], ci: &str) -> Attestation {
+        let input = with_ci(ci);
+        let by = input.reviewer_principal.clone();
+        let prev_hash = hex::encode(prev_root);
+        let h = chain_hash(&prev_root, &prev_hash, idx, &input, ts, &by);
+        Attestation::from_input(&input, idx, ts, by, prev_hash, hex::encode(h))
+    }
+
+    fn plant(entries: &[(u64, Attestation)], root: [u8; 32], count: u64) {
+        for (k, v) in entries {
+            LOG.with(|l| l.borrow_mut().insert(*k, v.clone()).expect("plant"));
+        }
+        ROOT.with(|r| r.borrow_mut().set(root.to_vec()).expect("plant root"));
+        COUNT.with(|c| c.borrow_mut().set(count).expect("plant count"));
+    }
+
+    #[test]
+    fn attest_e2e_append_dedup_checkpoint_and_gate_order() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
+        assert_eq!(count(), 1);
+        let e0 = get_attestation(0).unwrap();
+        assert_eq!(e0.attested_by, reviewer);
+        assert_eq!(e0.reviewer_principal, reviewer);
+        assert_eq!(log_root(), e0.entry_hash);
+        assert_eq!(checkpoint_anchor(), (1, root_of(&e0)), "checkpoint advances on write");
+        assert_eq!(attest_with_caller(with_ci("second"), &reviewer, 200), 1);
+        assert_eq!(checkpoint_anchor().0, 2);
+        // Idempotent resubmission: same index, no quota consumed.
+        assert_eq!(attest_with_caller(sample(), &reviewer, 300), 0);
+        assert_eq!(count(), 2);
+        assert_eq!(reviewer_count_of(&reviewer), 2);
+        // F-97: gate precedes dedup — delisted reviewer cannot resubmit.
+        assert!(set_reviewer_allowed_as(DEPLOYER, &reviewer, false).is_ok());
+        assert_attest_panics(sample(), &reviewer, "not on the allowlist");
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn attest_e2e_buried_orphan_adoption_and_quota() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        let e0 = record_ci(0, 100, genesis_root(), "orphan");
+        let e1 = record_ci(1, 200, root_of(&e0), "later");
+        plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
+        // Trap after LOG/ROOT/COUNT but before DEDUP: retry adopts idx 0.
+        assert_eq!(attest_with_caller(with_ci("orphan"), &reviewer, 300), 0);
+        assert_eq!(count(), 2);
+        assert_eq!(reviewer_count_of(&reviewer), 1);
+        let key = dedup_key(&with_ci("orphan"), &reviewer);
+        let packed = DEDUP.with(|d| d.borrow().get(&key)).unwrap();
+        assert!(dedup_is_counted(packed) && dedup_log_index(packed) == 0);
+        assert_eq!(attest_with_caller(with_ci("orphan"), &reviewer, 400), 0);
+        assert_eq!(reviewer_count_of(&reviewer), 1);
+    }
+
+    #[test]
+    fn attest_e2e_orphan_adoption_respects_quota() {
+        let reviewer = sample().reviewer_principal.clone();
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
+        let e0 = record_ci(0, 100, genesis_root(), "orphan-q");
+        plant(&[(0, e0.clone())], root_of(&e0), 1);
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER).expect("quota"));
+        assert_attest_panics(with_ci("orphan-q"), &reviewer, "reviewer quota exceeded");
+    }
+
+    #[test]
+    fn attest_e2e_dedup_healing_and_stale_revalidation() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
+        let key = dedup_key(&sample(), &reviewer);
+        // Simulate trap between DEDUP promise and REVIEWER_COUNTS increment.
+        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_promise_value(0, 1)).expect("promise"));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 0).expect("zero"));
+        assert_eq!(attest_with_caller(sample(), &reviewer, 200), 0);
+        assert_eq!(reviewer_count_of(&reviewer), 1, "healed exactly once");
+        let packed = DEDUP.with(|d| d.borrow().get(&key)).unwrap();
+        assert!(dedup_is_counted(packed));
+        assert_eq!(attest_with_caller(sample(), &reviewer, 300), 0);
+        assert_eq!(reviewer_count_of(&reviewer), 1);
+    }
+
+    #[test]
+    fn attest_e2e_dedup_hit_traps_on_corrupt_entry() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
+        let mut bad = get_attestation(0).unwrap();
+        bad.score = "5/5".to_string();
+        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        assert_attest_panics(sample(), &reviewer, "failed revalidation");
+    }
+
+    #[test]
+    fn attest_e2e_quota_and_global_cap_trap() {
+        let reviewer = sample().reviewer_principal.clone();
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER).expect("quota"));
+        assert_attest_panics(sample(), &reviewer, "reviewer quota exceeded");
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn attest_e2e_global_cap_trap() {
+        let reviewer = sample().reviewer_principal.clone();
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
+        let far = record_ci(MAX_TOTAL_ATTESTATIONS - 1, 100, [9u8; 32], "cap-fixture");
+        plant(&[(MAX_TOTAL_ATTESTATIONS - 1, far)], genesis_root(), MAX_TOTAL_ATTESTATIONS);
+        assert_attest_panics(sample(), &reviewer, "global attestation cap");
+        assert_eq!(count(), MAX_TOTAL_ATTESTATIONS);
     }
 }
