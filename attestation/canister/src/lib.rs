@@ -2066,6 +2066,19 @@ fn recomputed_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
 
 fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 32]> {
     if log_index == 0 {
+        // F-19/F-20: genesis is never a free-floating constant — tie it
+        // to the stored genesis entry (self-valid against the zero root,
+        // and matching its persisted certification when one exists) so
+        // a forged prefix cannot start a window from an unchecked root.
+        let e0 = get_attestation(0)?;
+        if e0.log_index != 0 || !stored_entry_self_valid(0, &e0) {
+            return None;
+        }
+        if let Some(cert) = certified_root(0) {
+            if recomputed_entry_root(&e0) != Some(cert) {
+                return None;
+            }
+        }
         return Some(genesis_root());
     }
     let prev = get_attestation(log_index - 1)?;
@@ -2282,10 +2295,20 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
     // F-13/F-16: a window fully covered by the trusted (ROOT-tied)
     // anchor ties when both its start predecessor and its last
     // entry match their per-entry certifications.
+    // F-19/F-20: for a genesis-start window the vacuous
+    // `start_root == genesis_root()` proved nothing — require the
+    // stored genesis entry itself to match its certification.
+    let genesis_tied = log_index == 0
+        && start_root == genesis_root()
+        && certified_root(0).is_some_and(|cert| {
+            get_attestation(0).is_some_and(|e0| {
+                e0.log_index == 0 && recomputed_entry_root(&e0) == Some(cert)
+            })
+        });
     let certified_tied = anchor_next > 0
         && anchor_next >= end
         && certified_root(end - 1) == Some(prev_root)
-        && ((log_index == 0 && start_root == genesis_root())
+        && (genesis_tied
             || (log_index > 0 && certified_root(log_index - 1) == Some(start_root)));
     // F-31/F-41: caller-supplied end root alone proves only window
     // self-consistency; require a canonical tie: tip ROOT cell,
@@ -3265,6 +3288,31 @@ mod tests {
         plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
         assert!(chain_window(0, 2, &e1.entry_hash));
         assert!(chain_window(0, 2, ""));
+    }
+
+    #[test]
+    fn forged_genesis_prefix_rejected_when_genesis_certified() {
+        // F-19/F-20: a self-consistent forged genesis prefix whose
+        // recomputed window matches a caller-supplied root must not
+        // certify when the stored genesis entry mismatches its
+        // persisted certification — genesis is tied to entry 0.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "gen-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "gen-b");
+        let tip = root_of(&e1);
+        plant(&[(0, e0.clone()), (1, e1)], tip, 2);
+        certify_entry(0, root_of(&e0));
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
+        LOG.with(|l| {
+            l.borrow_mut().insert(0, f0.clone()).expect("forge0");
+            l.borrow_mut().insert(1, f1.clone()).expect("forge1");
+        });
+        assert!(stored_entry_self_valid(0, &f0), "forged genesis is self-consistent");
+        assert_eq!(prev_root_for(0, false), None, "forged genesis mismatches certification");
+        assert!(!chain_window(0, 2, &f1.entry_hash));
+        assert!(!verify_attestation_range(0, 2, f1.entry_hash.clone()));
+        assert!(!verify_attestation_bounded(0, f0.findings_hash.clone(), 2, f1.entry_hash.clone()));
     }
 
     #[test]

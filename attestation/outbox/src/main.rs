@@ -359,12 +359,24 @@ impl OutboxLock {
     /// this holder was suspended, so a stale holder never writes entries.
     fn assert_held(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
+        // F-22: pin the path's dev/ino before reading its content and
+        // re-check after, so a successor's rename+hardlink swap landing
+        // between the content read and the inode check cannot pair a
+        // stale token read with a fresh inode (or vice versa). This
+        // fence runs on every write (write_entries), so a lease lost
+        // during a long network delivery fails the ack persist and the
+        // entry is safely redelivered via canister dedup.
+        let before = std::fs::metadata(&self.path)
+            .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
         let content = std::fs::read_to_string(&self.path)
             .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+        let path_meta = std::fs::metadata(&self.path)?;
+        if (before.dev(), before.ino()) != (path_meta.dev(), path_meta.ino()) {
+            anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
+        }
         if content.trim() != self.token {
             anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
         }
-        let path_meta = std::fs::metadata(&self.path)?;
         let own_meta = self.file.lock().unwrap().metadata()?;
         if (path_meta.dev(), path_meta.ino()) != (own_meta.dev(), own_meta.ino()) {
             anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
@@ -1392,6 +1404,16 @@ fn open_identity_file(identity_pem: &Path) -> Result<std::fs::File> {
     }
     if md.uid() != unsafe { libc::geteuid() } {
         anyhow::bail!("identity file {} is not owned by the current user", identity_pem.display());
+    }
+    // F-21: an owner-only mode on one name proves nothing if the same
+    // inode is hardlinked at a group/world-readable path elsewhere —
+    // reject any extra link instead of trusting this path's mode alone.
+    if md.nlink() != 1 {
+        anyhow::bail!(
+            "identity file {} must have exactly one hard link; got {} (remove extra links)",
+            identity_pem.display(),
+            md.nlink()
+        );
     }
     if md.mode() & 0o077 != 0 {
         anyhow::bail!(
@@ -2636,6 +2658,12 @@ mod tests {
         let link = dir.join("link.pem");
         std::os::unix::fs::symlink(&pem, &link).unwrap();
         assert!(check_identity_owner_only(&link).is_err(), "symlink identity must be rejected");
+        // F-21: a second hard link to the same owner-only inode (e.g. at
+        // a group-readable path) must be rejected despite the 0600 mode.
+        std::fs::set_permissions(&pem, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = dir.join("alias.pem");
+        std::fs::hard_link(&pem, &alias).unwrap();
+        assert!(check_identity_owner_only(&pem).is_err(), "hardlinked identity must be rejected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
