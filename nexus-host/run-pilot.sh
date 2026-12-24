@@ -20,7 +20,14 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # Pre-flight BEFORE any destructive step: verify the host binary and
 # the KIP directory exist, so a wrong-layout checkout fails here
 # instead of destroying the existing pilot DB at $D and then failing.
-[ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host or set FORGE_NEXUS_HOST)" >&2; exit 1; }
+# Build provenance: the default binary must be built from the
+# committed Cargo.lock (`cargo build --release --locked`, a no-op when
+# fresh). With FORGE_NEXUS_HOST set the operator attests its provenance.
+if [ -z "${FORGE_NEXUS_HOST:-}" ]; then
+  command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo required to build forge-nexus-host with --locked (or set FORGE_NEXUS_HOST to a prebuilt binary)" >&2; exit 1; }
+  (cd "$SCRIPT_DIR" && cargo build --release --locked) || { echo "ERROR: cargo build --release --locked failed" >&2; exit 1; }
+fi
+[ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host with cargo build --release --locked or set FORGE_NEXUS_HOST)" >&2; exit 1; }
 [ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
 # $D sanity guard BEFORE any destructive step (the rm -rf at the wipe
 # below): D is env-overridable via FORGE_NEXUS_DB, and a mistyped
@@ -177,18 +184,23 @@ pid_provably_dead() {
   esac
   return 0
 }
+WRITER_LOCK_FD=""
 acquire_writer_lock() {
   if command -v flock >/dev/null 2>&1; then
     # Append mode, not >: truncating on open would erase the current
     # holder's pid before the flock attempt, so a contender could
     # never report who holds the lock. Truncate only once held.
-    exec 9>>"$WRITER_LOCKFILE"
-    if ! flock -n 9; then
+    # Dynamic {fd} allocation (not fixed fd 9): bash marks these
+    # close-on-exec, so host children spawned by the body do not
+    # inherit the lock fd / open file description.
+    exec {WRITER_LOCK_FD}>>"$WRITER_LOCKFILE"
+    if ! flock -n "$WRITER_LOCK_FD"; then
       echo "ERROR: writer lock $WRITER_LOCKFILE held by pid $(cat "$WRITER_LOCKFILE" 2>/dev/null || echo '<unknown>') — another run-pilot/host run is active; stop it first" >&2
+      exec {WRITER_LOCK_FD}>&-; WRITER_LOCK_FD=""
       return 1
     fi
     : > "$WRITER_LOCKFILE"
-    printf '%s\n' "$$" >&9
+    printf '%s\n' "$$" >&"$WRITER_LOCK_FD"
     return 0
   fi
   local attempt pid trash reaped
@@ -234,10 +246,11 @@ release_writer_lock() {
     rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true
     SERVER_LOCK_HELD=0
   fi
-  if command -v flock >/dev/null 2>&1; then
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
-  elif [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
+  if [ -n "${WRITER_LOCK_FD:-}" ]; then
+    flock -u "$WRITER_LOCK_FD" 2>/dev/null || true
+    exec {WRITER_LOCK_FD}>&- 2>/dev/null || true
+    WRITER_LOCK_FD=""
+  elif ! command -v flock >/dev/null 2>&1 && [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
     rm -rf "$WRITER_LOCKDIR"
   fi
 }
@@ -354,7 +367,7 @@ EOF
 # restricting to the C-4..C-8 ids/names and requiring
 # non-interleaving pairs proves each creation maps as hardcoded.
 check_classes_ordered() {
-  local json=${1#*$'\n'} prev_end=0 i id name idpos namepos pair_min pair_end
+  local json=${1#*$'\n'} prev_end=0 i id name idpos namepos pair_min pair_end off tok otherpos
   local -a _ids=(4 5 6 7 8)
   local -a _names=("class: codebase invariant" "class: recurring defect pattern" "class: repo convention" "class: tooling fact" "class: gate state")
   for i in 0 1 2 3 4; do
@@ -369,6 +382,22 @@ check_classes_ordered() {
     if [ "$namepos" -gt "$pair_end" ]; then pair_end=$namepos; fi
     if [ "$pair_min" -le "$prev_end" ]; then
       echo "ERROR: class pairs out of order/interleaved at $id / \"$name\" (expected C-4..C-8 paired in creation order), got: $1" >&2; exit 1
+    fi
+    # Like check_id: no OTHER quoted C-<n> token (C-1..C-3 or another
+    # class id) may precede/intervene this pair within its own window
+    # (prev_end, pair_end] — tokens from earlier verified pairs sit at
+    # or before prev_end and are legitimate. An embedded echo/reference
+    # in this window would otherwise shift pair_min and pass with a
+    # wrong id-name mapping.
+    otherpos=""
+    while IFS=: read -r off tok; do
+      [ -n "$off" ] || continue
+      if [ "$tok" != "\"$id\"" ] && [ "$off" -gt "$prev_end" ] && [ "$off" -le "$pair_end" ]; then otherpos=$off; break; fi
+    done <<EOF
+$(printf '%s\n' "$json" | grep -boE '"C-[0-9]+"' || true)
+EOF
+    if [ -n "$otherpos" ]; then
+      echo "ERROR: class pair $id / \"$name\" is not the first concept pair in probe output (another C-<n> token precedes or intervenes); cannot prove the id-name mapping, got: $1" >&2; exit 1
     fi
     prev_end=$pair_end
   done

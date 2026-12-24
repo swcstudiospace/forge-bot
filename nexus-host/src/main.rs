@@ -299,9 +299,13 @@ const KNOWN_FLAGS: &[&str] = &["--db", "--as", "--principal", "--actor", "--file
 /// value that merely looks like a flag name is not mis-parsed as one.
 fn flag_value(args: &[String], name: &str) -> Result<Option<String>> {
     let mut i = 0;
+    let mut found: Option<String> = None;
     while i < args.len() {
         let tok = &args[i];
         if tok == name {
+            if found.is_some() {
+                bail!("duplicate flag {name}");
+            }
             let v = args
                 .get(i + 1)
                 .with_context(|| format!("missing value for {name}"))?;
@@ -310,21 +314,39 @@ fn flag_value(args: &[String], name: &str) -> Result<Option<String>> {
             if v.starts_with("--") {
                 bail!("missing value for {name} (next token {v:?} looks like a flag)");
             }
-            return Ok(Some(v.clone()));
+            found = Some(v.clone());
+            i += 2;
+            continue;
         }
         if let Some(v) = tok.strip_prefix(&format!("{name}=")) {
+            if found.is_some() {
+                bail!("duplicate flag {name}");
+            }
             if v.is_empty() {
                 bail!("missing value for {name} (--name= with empty value)");
             }
-            return Ok(Some(v.to_string()));
+            // Same rule as the space form: a `--`-prefixed value is a
+            // missing value, never accepted via `=` while rejected spaced.
+            if v.starts_with("--") {
+                bail!("missing value for {name} (value {v:?} looks like a flag)");
+            }
+            found = Some(v.to_string());
+            i += 1;
+            continue;
         }
         if KNOWN_FLAGS.contains(&tok.as_str()) {
+            // A known flag skipped as another flag's name must still
+            // have a value token; a trailing valueless flag is an
+            // error, not silently "searched flag absent".
+            if i + 1 >= args.len() {
+                bail!("missing value for {tok}");
+            }
             i += 2; // skip this flag and its value token
         } else {
             i += 1;
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn arg(args: &[String], name: &str) -> Result<String> {
@@ -359,6 +381,43 @@ fn find_foreign_actor_binding(value: &serde_json::Value, expected: &str) -> Opti
             .find_map(|v| find_foreign_actor_binding(v, expected)),
         _ => None,
     }
+}
+
+/// Statement-literal foreign actor ids (`by: "C-2"` written directly
+/// in the .kip instead of via :parameter) bypass the params walk, so
+/// scan the statement text for whole-token C-1/C-2/C-3 references and
+/// refuse any other than `--as`'s own (system exempt). Whole-token:
+/// a neighbouring alphanumeric/`-`/`_` (C-10, xC-1) does not match.
+fn validate_statement_actor(as_who: &str, statement: &str) -> Result<()> {
+    if as_who == "system" {
+        return Ok(());
+    }
+    let expected = match as_who {
+        "forge" => "C-1",
+        "cosmo" => "C-2",
+        "ove" => "C-3",
+        _ => return Ok(()),
+    };
+    for foreign in ["C-1", "C-2", "C-3"] {
+        if foreign == expected {
+            continue;
+        }
+        let bytes = statement.as_bytes();
+        let mut start = 0;
+        while let Some(rel) = statement[start..].find(foreign) {
+            let pos = start + rel;
+            let end = pos + foreign.len();
+            let before_ok = pos == 0
+                || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'-' || bytes[pos - 1] == b'_');
+            let after_ok = end >= bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_');
+            if before_ok && after_ok {
+                bail!("statement names foreign actor {foreign} which does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor");
+            }
+            start = pos + 1;
+        }
+    }
+    Ok(())
 }
 
 fn validate_params_actor(
@@ -466,6 +525,19 @@ async fn main() -> Result<()> {
             let short = arg(&args, "--principal")?;
             validate_principal(&short, &["forge", "cosmo", "ove"], "--principal")?;
             let actor = arg(&args, "--actor")?;
+            // Pilot mapping is fixed (forge=C-1, cosmo=C-2, ove=C-3):
+            // refuse a mismatched/unknown actor before connecting, so
+            // an operator typo cannot silently bind a principal to
+            // another's actor concept if governance permits it.
+            let expected_actor = match short.as_str() {
+                "forge" => "C-1",
+                "cosmo" => "C-2",
+                "ove" => "C-3",
+                _ => unreachable!("validate_principal already restricted --principal"),
+            };
+            if actor != expected_actor {
+                bail!("--actor {actor:?} does not match the pilot binding for --principal {short} ({expected_actor}); refusing to bind a mismatched actor");
+            }
             let (_host_lock, nexus) = connect(&db).await?;
             let binding = nexus
                 .governance()
@@ -484,6 +556,12 @@ async fn main() -> Result<()> {
                     SYSTEM_PRINCIPAL,
                 )
                 .await?;
+            // Read-back: the returned binding must name the requested
+            // principal and actor, not merely echo request values.
+            let binding_debug = format!("{binding:?}");
+            if !binding_debug.contains(&principal_id(&short)) || !binding_debug.contains(&actor) {
+                bail!("created binding does not match requested {} -> actor {actor}: {binding_debug}", principal_id(&short));
+            }
             println!(
                 "binding created: {} -> actor {} (binding id {})",
                 principal_id(&short),
@@ -511,6 +589,7 @@ async fn main() -> Result<()> {
             if let Some(p) = &params {
                 validate_params_actor(&as_who, p)?;
             }
+            validate_statement_actor(&as_who, &statement)?;
             let parsed = anda_kip::parse_kip(&statement)?;
             // Validate BOTH operation lists before connect/execute:
             // parse_kip may normalise differently (comments-only or
@@ -527,11 +606,11 @@ async fn main() -> Result<()> {
                 request.parameters = Some(p);
             }
             ensure_single_operation(request.operations.len())?;
-            if format!("{:?}", parsed.operations[0]) != format!("{:?}", request.operations[0]) {
-                bail!(
-                    "probe request operation does not match the parsed statement; refusing to execute a divergent operation"
-                );
-            }
+            // No Debug-string equality between the two trees: Debug
+            // output can reflect HashMap iteration order, so identical
+            // operations could spuriously diverge. Both lists are
+            // proven single-operation above, and execution below uses
+            // request.operations[0] consistently as `operation`.
             let (_host_lock, nexus) = connect(&db).await?;
             let session = if as_who == "system" {
                 nexus.system_session()
@@ -568,7 +647,7 @@ mod tests {
     use super::{
         acquire_host_writer_lock, arg, ensure_server_stopped, ensure_single_operation,
         is_already_present_grant_error, lock_owner_pid, optional_arg, parse_params, pid_alive_from,
-        validate_params_actor, validate_principal,
+        validate_params_actor, validate_principal, validate_statement_actor,
     };
 
     #[test]
@@ -603,6 +682,20 @@ mod tests {
         assert!(arg(&v(&["--db="]), "--db").is_err());
         assert!(arg(&v(&["--file", "--db", "x"],), "--db").is_err());
         assert_eq!(arg(&v(&["--db", "x", "--file=f.kip"]), "--file").unwrap(), "f.kip");
+        // F-82: duplicates, `=`-form flag-like values, and a trailing
+        // valueless known flag are errors, never first-wins/absent.
+        assert!(arg(&v(&["--db", "good", "--db", "evil"]), "--db").is_err());
+        assert!(arg(&v(&["--db=--as"]), "--db").is_err());
+        assert!(arg(&v(&["--db", "d", "--file"]), "--db").is_err());
+    }
+
+    #[test]
+    fn statement_actor_literal_must_match_as_principal() {
+        assert!(validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: :actor}").is_ok());
+        assert!(validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: \"C-2\"}").is_err());
+        assert!(validate_statement_actor("cosmo", "x \"C-2\" y").is_ok());
+        assert!(validate_statement_actor("system", "x \"C-2\" y").is_ok());
+        assert!(validate_statement_actor("forge", "x C-10 y").is_ok());
     }
 
     #[test]

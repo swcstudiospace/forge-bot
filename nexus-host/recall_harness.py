@@ -154,7 +154,22 @@ def _off_entry_id(p) -> str:
 
 
 def _off_haystacks(p) -> list:
-    return [p[f] for f in OFF_TEXT_FIELDS if isinstance(p.get(f), str)]
+    # Deep-collect every string (keys and values, nested objects/lists)
+    # so a leaked proposition stored under a different schema
+    # ({subject_id, predicate_id, ...} or {proposition:{...}}) still
+    # surfaces instead of silently PASSing OFF on unknown fields.
+    out = []
+    def walk(v):
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            for k, val in v.items():
+                walk(k); walk(val)
+        elif isinstance(v, (list, tuple)):
+            for val in v:
+                walk(val)
+    walk(p)
+    return out
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -167,20 +182,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def kip(url: str, key: str, command: str) -> dict:
     validate_url(url)
+    # A corrupt key (embedded CR/LF or non-ASCII) would make header
+    # construction raise ValueError: fail as a RuntimeError verdict.
+    if any(ord(c) < 32 or ord(c) > 126 for c in key):
+        raise RuntimeError("/kip request failed: bearer key contains CR/LF or non-ASCII characters")
     body = json.dumps({
         "method": "execute_kip",
         "params": {"kip": "2.0", "operations": [{"command": command}]},
     }).encode()
-    req = urllib.request.Request(
-        url + "/kip", data=body, method="POST",
-        headers={"Authorization": f"Bearer {key}",
-                 "Content-Type": "application/json"})
     try:
+        req = urllib.request.Request(
+            url.rstrip("/") + "/kip", data=body, method="POST",
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"})
         opener = urllib.request.build_opener(_NoRedirectHandler())
         with opener.open(req, timeout=15) as resp:
             return json.loads(resp.read())
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-            OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
         raise RuntimeError(f"/kip request failed: {e}") from e
 
 

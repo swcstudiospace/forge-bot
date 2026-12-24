@@ -121,6 +121,16 @@ case $OVE_PRINCIPAL in
     echo "REFUSED: OVE_PRINCIPAL=$OVE_PRINCIPAL is a non-signing special principal (management/anonymous) and cannot be a signing sole controller." >&2
     exit 2 ;;
 esac
+# A signing identity principal has a 29-byte blob (53 hyphen-stripped
+# chars, decoded 33 bytes incl. CRC). Shorter CRC-valid principals
+# (0/1-byte blobs, incl. the specials above) are typo-shaped principal
+# strings nobody can sign with as Ove; refuse them pre-spend instead
+# of spending ~2 ICP creating a canister under an uncontrollable one.
+OVE_JOINED=${OVE_PRINCIPAL//-/}
+if [ "${#OVE_JOINED}" -ne 53 ]; then
+  echo "REFUSED: OVE_PRINCIPAL is not a full-length (29-byte-blob / 53-char) signing principal; short-blob principals are refused pre-spend." >&2
+  exit 2
+fi
 
 # Verify CANISTER_ID's controller set is exactly {OVE_PRINCIPAL} (D3).
 # Returns non-zero on any other/multiple/missing controllers. NOTE:
@@ -134,6 +144,10 @@ esac
 # principal in any grouping, or '' for empty input.
 canonical_principal() {
   local joined=${1//-/} out="" pos chunk
+  # Strip ALL whitespace (incl. newlines from a multi-token controllers
+  # string) before regrouping, so a stray newline cannot survive into
+  # the comparison and false-mismatch a valid sole controller.
+  joined=$(printf '%s' "$joined" | tr -d '[:space:]')
   joined=${joined,,}
   for ((pos = 0; pos < ${#joined}; pos += 5)); do
     chunk=${joined:pos:5}
@@ -161,6 +175,23 @@ verify_sole_controller() {
     in_list && /^[[:space:]]/ {print; next}
     in_list && /^[^[:space:]]/ {in_list=0}
   ' | grep -oE '([a-z2-7]{5}(-[a-z2-7]{5})*(-[a-z2-7]{1,5})?|[a-z2-7]{7,53})' || true)
+  # Exactly one controller token, and it must be a CRC-valid
+  # principal: grep -oE alone can match a truncated 7-53 char slice
+  # of a longer principal string, so validate every extracted token
+  # whole (canonical spelling + CRC) and refuse on any extra token.
+  local _n=0 _tok
+  for _tok in $controllers; do
+    _n=$((_n + 1))
+    if ! printf '%s' "$_tok" | grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' \
+       || ! principal_crc_ok "$_tok"; then
+      echo "REFUSED: extracted controller token '${_tok}' is not a whole valid principal." >&2
+      return 1
+    fi
+  done
+  if [ "$_n" -ne 1 ]; then
+    echo "REFUSED: expected exactly one controller token, got $_n (${controllers:-<none>})." >&2
+    return 1
+  fi
   # Compare canonical re-encodings, never raw text equality: a
   # non-canonically grouped/printed spelling must not false-mismatch.
   if [ "$(canonical_principal "$controllers")" != "$(canonical_principal "$OVE_PRINCIPAL")" ]; then
@@ -189,6 +220,14 @@ abort_unverified_controller() {
   candidates+=("forge-mainnet")
   for candidate in "${candidates[@]}"; do
     "$ICP_CLI" identity default "$candidate" >/dev/null 2>&1 || continue
+    # Re-verify the Ove installer identity still maps to
+    # OVE_PRINCIPAL before deleting as it: it may have been
+    # deleted/renamed since the pre-spend check, and deleting as a
+    # non-controller silently no-ops.
+    if [ "$candidate" = "${OVE_IDENTITY:-}" ]; then
+      _cand_principal=$("$ICP_CLI" identity principal 2>/dev/null || true)
+      if [ "$_cand_principal" != "$OVE_PRINCIPAL" ]; then continue; fi
+    fi
     if "$ICP_CLI" canister delete --network ic "$CANISTER_ID" >/dev/null 2>&1; then
       deleted=0; break
     fi
@@ -288,7 +327,13 @@ ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
 # of which is the pinned build whose sole-controller semantics were
 # attested. The token keeps any suffix, so rc/patch variants fail
 # the exact match below.
-ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+# Anchor to the icp line itself: the first semver-like token anywhere
+# (a date/dependency version on another line) must not be taken as the
+# CLI version and refuse a valid pinned build.
+ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -iE '\bicp\b' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+if [ -z "$ICP_VERSION_TOKEN" ]; then
+  ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+fi
 case $ICP_VERSION_TOKEN in
   1.11.0) ;;
   *) echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4 ;;
@@ -310,8 +355,17 @@ echo "create reply: $CREATE_OUT"
 # token anywhere in the reply could be an earlier controller/warning
 # principal, and verify/install/delete would then target it instead.
 CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -iE 'canister[ _-]?id' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
+if [ -z "${CANISTER_ID:-}" ]; then
+  # Detached create may print just the bare canister id on its own
+  # line (no `canister id` label): accept it only when the whole
+  # reply contains exactly one distinct CRC-valid principal token,
+  # so the ~2 ICP spend is not orphaned by a label-less reply.
+  CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done | head -n 1 || true)
+  _n_ids=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done | wc -l | tr -d ' ' || true)
+  if [ "${_n_ids:-0}" != "1" ]; then CANISTER_ID=""; fi
+fi
 if [ -z "${CANISTER_ID:-}" ] || ! principal_crc_ok "$CANISTER_ID"; then
-  echo "REFUSED: could not parse a valid canister id from the explicit canister-id field of the create reply." >&2
+  echo "REFUSED: could not parse a valid canister id from the create reply (explicit canister-id field, or a sole bare CRC-valid principal for --detached output); the created canister cannot be addressed by this script — record/delete it manually from the create reply above." >&2
   exit 4
 fi
 echo "created canister: $CANISTER_ID"

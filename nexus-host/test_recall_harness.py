@@ -94,6 +94,22 @@ class KipErrorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
 
+    def test_trailing_slash_url_and_bad_key_are_runtime_errors(self):
+        # F-85: trailing slash normalises (no //kip); a CR/LF key is a
+        # RuntimeError verdict, not a header-construction traceback.
+        resp = mock.MagicMock()
+        resp.read.return_value = b'{"results":[{"result":[]}]}'
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        patcher, op = self._opener()
+        op.open.return_value = resp
+        with patcher:
+            rh.kip("http://127.0.0.1:8094/", "k", "FIND(?p.id) WHERE {}")
+            called_url = op.open.call_args.args[0].full_url
+            self.assertEqual(called_url, "http://127.0.0.1:8094/kip")
+            with self.assertRaises(RuntimeError):
+                rh.kip("http://127.0.0.1:8094", "bad\r\nkey", "FIND(?p.id) WHERE {}")
+
     def test_redirect_handler_never_follows(self):
         h = rh._NoRedirectHandler()
         self.assertIsNone(h.redirect_request(None, None, 307, "", {}, "https://evil.example/"))
@@ -184,6 +200,14 @@ class OffCorpusLoadTests(unittest.TestCase):
                 rh.load_off_corpus(p)
         with self.assertRaises(RuntimeError):
             rh.run_off_query(rh.QUERIES[0], [{"text": "canonical_order"}])
+
+    def test_nested_id_schema_entry_surfaces_in_off_queries(self):
+        # F-84: a leaked proposition under a nested/id schema must
+        # surface via deep haystacks, not PASS on unknown fields.
+        entry = [{"id": "local-1", "proposition": {
+            "subject_id": "canonical_order", "predicate_id": "must_satisfy"}}]
+        surfaced = [rh.run_off_query(q, entry) for q in rh.QUERIES]
+        self.assertTrue(any(surfaced), surfaced)
 
     def test_structured_entry_surfaces_in_off_queries(self):
         entry = [{"id": "P-1",
