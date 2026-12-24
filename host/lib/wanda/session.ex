@@ -281,29 +281,39 @@ defmodule Wanda.Session do
       # likewise dropped only in that `retry == body` case.
       {:ok, [%{type: "error", body: %{"reason" => "unknown_call"}}], core}
       when type == "hook.result" ->
-        state = %{state | core: core}
-        retry = refused_stop(state, body)
-
-        # The pending hook is kept for the retry, so its id survives a second refusal; a
-        # retry that is already the canonical stop shape would only be refused again.
-        if retry != body do
-          drive(state, [{"hook.result", retry} | events])
-        else
-          Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
-          drive(state, events)
-        end
+        unknown_call_retry(%{state | core: core}, body, events)
 
       {:ok, effects, core} ->
-        {state, more} =
-          Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
-            {state, next} = effect(effect.type, effect.body, state)
-            {state, more ++ next}
-          end)
+        # An unknown_call refusal may arrive with other effects; handle it the same way
+        # rather than dropping the hook answer on the floor (which would deadlock the core).
+        if type == "hook.result" and
+             Enum.any?(effects, &match?(%{type: "error", body: %{"reason" => "unknown_call"}}, &1)) do
+          unknown_call_retry(%{state | core: core}, body, events)
+        else
+          {state, more} =
+            Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
+              {state, next} = effect(effect.type, effect.body, state)
+              {state, more ++ next}
+            end)
 
-        drive(state, events ++ more)
+          drive(state, events ++ more)
+        end
 
       {:error, reason} ->
         exit({:core, reason})
+    end
+  end
+
+  # The pending hook is kept for the retry, so its id survives a second refusal; a retry that
+  # is already the canonical stop shape would only be refused again, so it is dropped.
+  defp unknown_call_retry(state, body, events) do
+    retry = refused_stop(state, body)
+
+    if retry != body do
+      drive(state, [{"hook.result", retry} | events])
+    else
+      Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
+      drive(state, events)
     end
   end
 
@@ -322,8 +332,9 @@ defmodule Wanda.Session do
 
   # A stop answer in the shape the pending point takes. The id is the pending hook's own,
   # carried through the retry by keeping `pending_hook` set; the refused event body supplies
-  # it only when no hook is pending. An id is sent only where the point expects one
-  # (`before_tool`): one sent to `before_model` or `stop` is refused as unknown.
+  # it only for a known `before_tool` point. An id is sent only where the point expects one:
+  # one sent to `before_model` or `stop` (or when no hook is pending, so the point is
+  # unknown) is refused as unknown, so it is never attached then.
   defp refused_stop(state, body) do
     {point, pending_id} =
       case state.pending_hook do
@@ -332,11 +343,12 @@ defmodule Wanda.Session do
         _other -> {nil, nil}
       end
 
+    # The pending id came from the core's own hook.invoke, already within its contract, so
+    # it is carried as-is rather than re-validated here.
     id =
       cond do
-        point == :before_tool and valid_id?(pending_id) -> pending_id
+        point == :before_tool and is_binary(pending_id) and pending_id != "" -> pending_id
         point == :before_tool and valid_id?(body["id"]) -> body["id"]
-        is_nil(point) and valid_id?(body["id"]) -> body["id"]
         true -> nil
       end
 
@@ -344,10 +356,12 @@ defmodule Wanda.Session do
     if id, do: Map.put(stop, "id", id), else: stop
   end
 
+  # The core's contract for an id (docs/PROTOCOL.md): 1..128 bytes written without a
+  # backslash. Quotes and control characters are not excluded by the core.
   defp valid_id?(id),
     do:
       is_binary(id) and String.valid?(id) and byte_size(id) in 1..@max_name and
-        not String.match?(id, ~r/["\\\x00-\x1F\x7F]/)
+        not String.contains?(id, "\\")
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))
@@ -575,9 +589,14 @@ defmodule Wanda.Session do
   end
 
   # A hook task started by any other shape of meta answers as the point it names, with no
-  # call id unless the meta is the id itself.
+  # call id unless the meta is the id itself. The token is the pending hook's own when it
+  # names this point and id, so the clearing check in the 3-tuple clause can match it;
+  # a freshly minted token would never equal the pending hook and would leak a stale id.
   defp finished(:hook, {point, id}, answer, state),
-    do: finished(:hook, {point, id, make_ref()}, answer, state)
+    do: finished(:hook, {point, id, hook_token(state, point, id)}, answer, state)
+
+  defp hook_token(%{pending_hook: {point, id, token}}, point, id), do: token
+  defp hook_token(_state, _point, _id), do: make_ref()
 
   defp finished(:hook, id, answer, state) when is_binary(id),
     do: finished(:hook, {:before_tool, id}, answer, state)

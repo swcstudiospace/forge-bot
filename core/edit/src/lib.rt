@@ -89,18 +89,27 @@ fn unseen(total: u64, shown: &[Span], edit: Span) -> Option<u64> {
         (anchor, anchor.saturating_add(1))
     };
     // One run must hold the whole part: the host sends runs joined, so a part that needs two
-    // runs to cover it names the first line past the run that held its first line. Every run
+    // runs to cover it names the first line past the runs that held its first line. Every run
     // that holds the first line is considered, so an overlapping run that does cover the part
-    // is found even if an earlier, shorter one does not.
+    // is found even if an earlier, shorter one does not. Runs may be given out of order, so the
+    // refusal line is the largest end among the runs holding the first line (in slice order it
+    // would depend on their order), hence the first line past every such run and inside the part.
     let mut first_end: Option<u64> = None;
     for &span in shown {
         if span.start <= start && start < span.end {
             if end <= span.end {
                 return None;
             }
-            if first_end.is_none() {
-                first_end = Some(span.end);
-            }
+            first_end = Some(match first_end {
+                Some(prev) => {
+                    if span.end > prev {
+                        span.end
+                    } else {
+                        prev
+                    }
+                }
+                None => span.end,
+            });
         }
     }
     match first_end {

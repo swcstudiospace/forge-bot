@@ -235,14 +235,43 @@ defmodule Wanda.ConformanceTest do
   # An acknowledgement that is not the one waited for starts nothing, and the step it delayed
   # still runs after it.
   defp shows?(5, steps) do
-    at = Enum.find_index(steps, fn {_event, out} -> has?(out, "error") and Enum.any?(out, &(&1["body"]["reason"] == "wrong_ack")) end)
+    at =
+      Enum.find_index(steps, fn {_event, out} ->
+        Enum.any?(effects([{nil, out}], "error"), &(&1["reason"] == "wrong_ack"))
+      end)
 
-    if is_nil(at) do
-      false
-    else
-      rest = Enum.drop(steps, at + 1)
-      boundary = Enum.find_index(rest, fn {event, _out} -> event["type"] == "model.done" end) || length(rest)
-      effects(Enum.take(rest, boundary), "tool.execute") != []
+    pending =
+      if at do
+        steps
+        |> Enum.take(at)
+        |> Enum.reverse()
+        |> Enum.find_value(fn {_event, out} ->
+          case effects([{nil, out}], "journal.append") do
+            [%{"n" => n, "rows" => rows} | _] -> {n, rows}
+            _ -> nil
+          end
+        end)
+      end
+
+    case {at, pending} do
+      {at, {n, rows}} when is_integer(at) ->
+        ack_at =
+          Enum.find_index(Enum.drop(steps, at + 1), fn {event, _out} ->
+            event["type"] == "journal.ack" and event["body"]["n"] == n
+          end)
+
+        ids =
+          for %{"row" => "assistant", "calls" => calls} <- rows, call <- calls, do: call["id"]
+
+        ack_at != nil and ids != [] and
+          effects(Enum.take(steps, at + 1 + ack_at), "tool.execute") == [] and
+          Enum.any?(
+            effects([Enum.at(steps, at + 1 + ack_at)], "tool.execute"),
+            &Enum.all?(ids, fn id -> Enum.any?(&1["calls"] || [], &(&1["id"] == id)) end)
+          )
+
+      _ ->
+        false
     end
   end
 
@@ -261,21 +290,25 @@ defmodule Wanda.ConformanceTest do
   defp shows?(7, steps), do: Enum.any?(rows(steps), &(&1["row"] == "note"))
 
   defp shows?(8, steps) do
-    asked =
-      for event <- events(steps), event["type"] == "model.done", call <- event["body"]["calls"] || [],
-          into: %{} do
-        {call["id"], call["args"]}
-      end
+    indexed = Enum.with_index(steps)
 
-    ran =
-      for body <- effects(steps, "tool.execute"), call <- body["calls"], do: {call["id"], call["args"]}
-
-    Enum.any?(events(steps), fn event ->
+    Enum.any?(indexed, fn {{event, _out}, hook_at} ->
       body = event["body"]
 
+      asked_before =
+        for {{asked_event, _}, at} <- indexed, at < hook_at, asked_event["type"] == "model.done",
+            call <- asked_event["body"]["calls"] || [], call["id"] == body["id"],
+            do: call["args"]
+
+      ran_after =
+        for {{_event, _}, at} <- indexed, at > hook_at,
+            exec <- effects([elem(Enum.at(steps, at), 1) |> then(&{nil, &1})], "tool.execute"),
+            call <- exec["calls"] || [],
+            do: {call["id"], call["args"]}
+
       event["type"] == "hook.result" and is_map(body["args"]) and
-        Map.get(asked, body["id"]) not in [nil, body["args"]] and
-        {body["id"], body["args"]} in ran
+        Enum.any?(asked_before, &(&1 != body["args"])) and
+        {body["id"], body["args"]} in ran_after
     end)
   end
 
@@ -307,12 +340,16 @@ defmodule Wanda.ConformanceTest do
   defp rows(steps), do: Enum.flat_map(effects(steps, "journal.append"), & &1["rows"])
 
   # SPEC 5.2 (1) and (6): the rows after a reply are its results, one for each call, in order.
-  defp paired?([%{"row" => "assistant", "calls" => calls} | rest]) do
-    {results, rest} = Enum.split(rest, length(calls))
+  defp paired?([%{"row" => "assistant", "calls" => calls} | rest]) when is_list(calls) do
+    results = Enum.take(rest, length(calls))
 
-    Enum.map(results, &{Map.get(&1, "row"), Map.get(&1, "id")}) ==
-      Enum.map(calls, &{"result", Map.get(&1, "id")}) and
-      paired?(rest)
+    if length(results) == length(calls) and
+         Enum.map(results, &{Map.get(&1, "row"), Map.get(&1, "id")}) ==
+           Enum.map(calls, &{"result", Map.get(&1, "id")}) do
+      paired?(Enum.drop(rest, length(calls)))
+    else
+      false
+    end
   end
 
   # An assistant row with no calls list is not a row to skip: it breaks the pairing.
