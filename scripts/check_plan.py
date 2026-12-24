@@ -167,7 +167,7 @@ def broken_links(path: Path, text: str) -> list[str]:
     return errors
 
 
-def links_and_secrets() -> list[str]:
+def scan_files() -> list[str]:
     errors: list[str] = []
     for path in files():
         name = path.relative_to(ROOT)
@@ -188,7 +188,7 @@ def links_and_secrets() -> list[str]:
 
 
 def main() -> int:
-    errors = required_files() + traceability() + links_and_secrets()
+    errors = required_files() + traceability() + scan_files()
     for error in errors:
         print(error)
     print("plan check:", "FAIL" if errors else "ok")

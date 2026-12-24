@@ -188,11 +188,11 @@ class Secrets(Repository):
     def test_registry_versions_in_the_lockfile_are_not_addresses(self) -> None:
         text = f"/modules/name/{address(1, 2, 3, 4)}/MODULE.bazel"
         self.write({"MODULE.bazel.lock": text, "other": text})
-        self.assertEqual(len(gate.links_and_secrets()), 1)
+        self.assertEqual(len(gate.scan_files()), 1)
 
     def test_a_listed_file_that_is_missing_is_refused(self) -> None:
         self.names.append("gone")
-        self.assertIn("not a readable file", gate.links_and_secrets()[0])
+        self.assertIn("not a readable file", gate.scan_files()[0])
 
 
 class Main(Repository):
