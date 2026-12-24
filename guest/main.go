@@ -79,6 +79,9 @@ func main() {
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// The first signal ends the server. Letting go of them then means that a second one ends the
+	// process, should ending take too long.
+	context.AfterFunc(ctx, stop)
 
 	server, err := executor.New(*root, token)
 	if err != nil {

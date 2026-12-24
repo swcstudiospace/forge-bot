@@ -4,7 +4,7 @@ How the host and the program that runs a session's tools talk. The design is in 
 
 ## Where it runs
 
-The executor serves one work tree: `wanda-executor --root DIR`, with the token in `WANDA_EXECUTOR_TOKEN`. The containment is the machine that it runs in. `Wanda.Guests` starts it in a guest of the session's own ([GUESTS.md](GUESTS.md)). A host given a `Wanda.Guest` instead starts it as a child process on the host. **That is not a sandbox:** file requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself.
+The executor serves one work tree: `wanda-executor --root DIR`, with the token in `WANDA_EXECUTOR_TOKEN`. It needs `/proc` mounted and readable, and does not start without it: a command's working directory is named through `/proc/self/fd`, and what a command started is found there. The containment is the machine that it runs in. `Wanda.Guests` starts it in a guest of the session's own ([GUESTS.md](GUESTS.md)). A host given a `Wanda.Guest` instead starts it as a child process on the host. **That is not a sandbox:** file requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself.
 
 In a guest it takes these flags besides:
 
@@ -16,19 +16,21 @@ In a guest it takes these flags besides:
 | `--end` | With `--sole`: ends the guest |
 | `--hold` | Alone: holds a guest up as its first process |
 
+**Who can read the token.** A token given in `WANDA_EXECUTOR_TOKEN` stays in `/proc/<executor>/environ`, which any command can read, since it runs as the same user; the executor cannot take it out of there. With `--token-frame` (`token_by: :frame` on `Wanda.Guest`), it is in neither the environment nor the arguments, though the same user may still be able to read the executor's memory. Treat it as no secret from the commands. It is checked only in the first frame, and made anew for each start.
+
 ## Frames
 
 A frame is a 4-byte big-endian length and then one JSON object, on the executor's standard input and output (Erlang's `packet: 4`). A frame from the host is at most 8 MiB. Binary data is base64 in fields named `data_b64`.
 
-The first frame from the host is `{"type":"hello","v":1,"token":...}`, answered by `{"type":"hello","v":1}`. A wrong version or token is answered `{"type":"error","reason":"version"}` or `"token"`, and the executor ends. The token is made for one start.
+The first frame from the host is `{"type":"hello","v":1,"token":...}`, answered by `{"type":"hello","v":1}`. Fields that the executor does not know are ignored in this frame only. A wrong version or token is answered `{"type":"error","reason":"version"}` or `"token"`, and the executor ends. The token is made for one start.
 
 ## Requests
 
-`{"id":...,"op":...}` and the fields of the op. An id is 1 to 128 bytes and names one request at a time. A field that the op does not name is refused.
+`{"id":...,"op":...}` and the fields of the op. An id is 1 to 128 bytes and names one request at a time. A field that the op does not name is refused, and so is a field name that is not in lower case.
 
-Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held; the others wait their turn, and past that a request is answered `busy`. A `job_wait` only waits, so it takes no place among the 32: 32 of them can wait at once, and one more is answered at once with what there is. `kill` is always answered, and `job_kill` takes no place either. A kill ends a command, a `search`, a `read`, `stat` or `list`, a `write` that has not yet replaced its file, and a `job_wait` (never the job). A request killed this way, or while it waits, is answered with the error `killed`; a command that was running is answered with its result, and a `job_wait` with where the job is.
+Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held, with at most 64 MiB of request frames between them; the others wait their turn, and past either limit a request is answered `busy`. A `job_wait` only waits, so it takes no place among the 32: 32 of them can wait at once, and one more is answered at once with what there is. `kill` is always answered, and `job_kill` takes no place either. A kill ends a command, a `search`, a `read`, `stat` or `list`, a `write` that has not yet replaced its file, and a `job_wait` (never the job). A request killed this way, or while it waits, is answered with the error `killed`; a command that was running is answered with its result, and a `job_wait` with where the job is.
 
-A frame that is not an object with an id, a frame over the limit, or an id that is in use ends the executor, which first kills what it runs. It does the same when its input ends.
+A frame that does not read as one object with an id, a frame over the limit, or an id that is in use ends the executor, which first kills what it runs. It does the same when its input ends.
 
 | `op` | Fields | Result |
 |---|---|---|
@@ -37,7 +39,7 @@ A frame that is not an object with an id, a frame over the limit, or an id that 
 | `read` | `path`, and optionally `limit` (256 KiB; at most 1 MiB) and either `offset` or `from_line` with `max_lines` | `data_b64`, `size` and `hash` of the whole file, `eof`; by lines also `from_line`, `lines`, `total_lines`, `cut` |
 | `write` | `path`, `data_b64` (at most 4 MiB), `expect_hash` | `hash`, `size` |
 | `stat` | `path` | `kind` (`file`, `directory`, `link`, `other`), `size`, `mode` |
-| `list` | `path`, and optionally `limit` (1,000; at most 10,000) | `entries`, each with `name`, `kind`, `size`, `mode`; `truncated` |
+| `list` | `path`, and optionally `limit` (1,000; at most 10,000) | `entries`, each with `name`, `kind`, `size`, `mode`; `truncated`, `skipped` |
 | `search` | `pattern`, and optionally `path`, `glob`, `ignore_case`, `max_matches` (100; at most 1,000) | `files`, each with `path`, `hash`, `total_lines` and `matches` (`line`, `text`, `cut`); `truncated`, `skipped` |
 | `job_start` | `argv`, and optionally `cwd`, `env`, `timeout_ms` (an hour; at most a day), `owner` | `job` |
 | `job_wait` | `job`, and optionally `owner`, `stdout_from`, `stderr_from`, `timeout_ms` (0; at most 10 minutes), `max_output_bytes` (64 KiB; at most 1 MiB) for each stream | `state` (`running` or `exited`), for an ended job what `exec` gives, `stdout_next`, `stderr_next`, `stdout_lost`, `stderr_lost`, `more` |
@@ -61,9 +63,9 @@ A job is a command that outlives the request that started it, run and cleaned up
 
 A path is relative to the work tree and at most 4,096 bytes. It is cleaned by its text first, so `a/../b` is `b`. A path that leads out of the tree, by its text or through a link, is refused. A relative link that stays inside is followed by `read`, `list` and `cwd`; an absolute link is refused wherever it points.
 
-`read` takes regular files of at most 64 MiB. A read by lines gives whole lines; a first line longer than the limit is given in part and marked `cut`. `write` replaces a whole file in one step, and only the file that the caller expects: `expect_hash` is the SHA-256 of the current content in hex, or `absent` to make a new file, with its directories. A file that is replaced keeps its mode. A link is not written through. The new content and then the new name are synced to disk before the answer. The new content is written before the check, and the check and the replacement are not one step against a command that writes the same file at that moment.
+`read` takes regular files of at most 64 MiB. A read by lines gives whole lines; a first line longer than the limit is given in part and marked `cut`. `write` replaces a whole file in one step, and only the file that the caller expects: `expect_hash` is the SHA-256 of the current content in hex, or `absent` to make a new file, with its directories. A file that is replaced keeps its mode bits, and its owner when the executor runs as root; extended attributes and other hard links to it are not kept. A link is not written through, and a path that ends in `/` is not a file. The new content and then the new name are synced to disk before the answer; a directory that cannot be synced once the file is replaced is logged, and the write still succeeds. `list` gives the first entries in name order, and counts names that are not UTF-8 in `skipped`. A staging file (`.wanda-*.tmp`) that a killed executor left is removed at start, within a time and size bound. The new content is written before the check, and the check and the replacement are not one step against a command that writes the same file at that moment.
 
-`search` matches RE2 expressions, which take linear time, against each line without its line end, in files in name order. It does not follow links or enter `.git`. A `glob` without a `/` is matched against a file's name, and one with a `/` against its path below `path`, where a part `**` takes any number of directories. It reads at most 20,000 files and 256 MiB, none over 8 MiB, skips files with a null byte early on, and gives lines of at most 2,000 bytes and 256 KiB of them in all.
+`search` matches RE2 expressions, which take linear time, against each line without its line end, in files in name order. It does not follow links, and enters `.git` only when `path` names it or is inside it. It stops after 200,000 entries and says `truncated`; `skipped` also counts names that are not UTF-8. A `glob` without a `/` is matched against a file's name, and one with a `/` against its path below `path`, where a part `**` takes any number of directories. It reads at most 20,000 files and 256 MiB, none over 8 MiB, skips files with a null byte early on, and gives lines of at most 2,000 bytes and 256 KiB of them in all.
 
 ## The host's tools
 

@@ -50,7 +50,7 @@ type job struct {
 	mu     sync.Mutex
 	stdout ring
 	stderr ring
-	// Closed and made anew when there is more output or the job has ended.
+	// Closed when there is more output or the job has ended. Nil while nobody watches.
 	changed chan struct{}
 	ended   bool
 	result  execResult
@@ -98,10 +98,21 @@ func (s jobStream) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// signal wakes those that wait. The job's lock is held.
+// watch gives the channel that the next signal closes. The job's lock is held.
+func (j *job) watch() <-chan struct{} {
+	if j.changed == nil {
+		j.changed = make(chan struct{})
+	}
+	return j.changed
+}
+
+// signal wakes those that wait. The job's lock is held. A job that nobody watches makes no channel,
+// however often it writes.
 func (j *job) signal() {
-	close(j.changed)
-	j.changed = make(chan struct{})
+	if j.changed != nil {
+		close(j.changed)
+		j.changed = nil
+	}
 }
 
 type jobStartRequest struct {
@@ -148,13 +159,17 @@ func (s *Server) jobStart(ctx context.Context, frame []byte) (any, *opError) {
 		release()
 		return nil, failure
 	}
-	started := &job{owner: request.Owner, changed: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
+	started := &job{owner: request.Owner, done: make(chan struct{}), cancel: cancel}
 	prepared.command.Stdout = jobStream{started, &started.stdout}
 	prepared.command.Stderr = jobStream{started, &started.stderr}
 
 	if failure := s.jobs.add(id, started, func() *opError {
-		if err := prepared.command.Start(); err != nil {
-			return fail("exec_failed", "the command could not be started: "+reason(err))
+		if err := prepared.start(); err != nil {
+			// The job's time ran out or the executor is ending: the command is not at fault.
+			if timed.Err() != nil {
+				return fail("killed", "the job was ended before it started")
+			}
+			return startFailed(err)
 		}
 		return nil
 	}); failure != nil {
@@ -210,7 +225,8 @@ func (js *jobs) end(id string) {
 	js.ended = append(js.ended, id)
 	if len(js.ended) > maxEndedJobs {
 		delete(js.byID, js.ended[0])
-		js.ended = js.ended[1:]
+		// Moved down, so that the list does not creep along its array.
+		js.ended = slices.Delete(js.ended, 0, 1)
 	}
 }
 
@@ -301,7 +317,7 @@ func (s *Server) jobWait(ctx context.Context, id string, frame []byte) (any, *op
 	}
 	for {
 		waited.mu.Lock()
-		changed, ended, result := waited.changed, waited.ended, waited.result
+		changed, ended, result := waited.watch(), waited.ended, waited.result
 		var frames []outputFrame
 		more, full := false, false
 		for index := range streams {
