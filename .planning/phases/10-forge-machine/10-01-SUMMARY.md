@@ -14,6 +14,7 @@ On the Forge server, 24 December 2026 (Sydney), Nomad 2.1.1 run as an ordinary u
 | Host pool restarted | The same guest is found again |
 | Discard | Tree emptied, guest ended; a later call gets a new, empty guest |
 | The host's token | Cannot register or stop a job |
+| Root filesystem | Read-only; only the work tree and `/tmp` can be written |
 
 ## Found on the way
 

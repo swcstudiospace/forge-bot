@@ -39,7 +39,7 @@ func main() {
 		executor.Hold(ctx)
 		return
 	}
-	if (*root == "" && !*end) || flag.NArg() != 0 || ((*wipe || *end) && !*alone) {
+	if (*root == "" && !*end) || flag.NArg() != 0 || ((*wipe || *end) && !*alone) || (*wipe && *end) {
 		log.Fatalf("usage: %s=... forge-executor [--sole] [--token-frame] --root DIR", tokenName)
 	}
 	if *alone {

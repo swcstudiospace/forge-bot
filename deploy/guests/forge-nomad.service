@@ -2,6 +2,7 @@
 [Unit]
 Description=Nomad, for Forge's guests
 After=network-online.target docker.service
+RequiresMountsFor=/var/lib/forge-nomad/alloc
 Wants=network-online.target
 Requires=docker.service
 

@@ -3,6 +3,9 @@ defmodule Forge.Guests.Keeper do
   @moduledoc false
   # One session's guest: finds or dispatches its job, holds the `Forge.Guest` attached to it, and
   # ends it. It stops when the attachment ends; the next caller starts another.
+  #
+  # One keeper for a session is what keeps one attachment to its guest, since each attachment ends
+  # the others. So one `Forge.Guests` of one host drives a Nomad namespace.
 
   use GenServer, restart: :temporary
 
@@ -66,6 +69,19 @@ defmodule Forge.Guests.Keeper do
 
   # The end of an attachment that failed to start is told here too, after its error.
   def handle_info({:EXIT, _other, _reason}, state), do: {:noreply, state}
+
+  # No attachment is left behind by a keeper that goes: its caller would be given another.
+  @impl true
+  def terminate(_reason, %{guest: guest}), do: detach(guest)
+
+  defp detach(nil), do: :ok
+
+  # One that has ended already is detached.
+  defp detach(guest) do
+    GenServer.stop(guest)
+  catch
+    :exit, _gone -> :ok
+  end
 
   defp discard({:ok, state}, _was),
     do: {:stop, :normal, end_guest(state), %{state | guest: nil}}
@@ -150,7 +166,7 @@ defmodule Forge.Guests.Keeper do
   # ended from inside: stopping an allocation makes Nomad start a replacement, and stopping the job
   # takes a token that could also change what a guest is.
   defp end_guest(%{config: config, guest: guest, allocation: allocation} = state) do
-    GenServer.stop(guest)
+    detach(guest)
     wiped = inside(config, allocation, ["--sole", "--wipe", "--root", @work])
     # Its first process goes and takes this command with it, so its own exit says nothing.
     _ = inside(config, allocation, ["--sole", "--end"])

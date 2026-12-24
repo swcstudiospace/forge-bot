@@ -17,16 +17,22 @@ defmodule Forge.Nomad do
           job: String.t()
         }
 
-  @local ["127.0.0.1", "::1", "localhost"]
+  # Addresses and no names, since what a name stands for is not for this module to say.
+  @local ["127.0.0.1", "::1"]
 
   @doc "Options: `token`, and optionally `address` (`http://127.0.0.1:4646`), `namespace`, `job`."
   @spec new(keyword()) :: t()
   def new(opts) do
     opts = Keyword.put_new(opts, :address, "http://127.0.0.1:4646")
-    %URI{scheme: scheme, host: host} = URI.parse(Keyword.fetch!(opts, :address))
 
-    unless scheme == "http" and host in @local,
-      do: raise(ArgumentError, "Nomad's address is not this machine's")
+    case URI.parse(Keyword.fetch!(opts, :address)) do
+      %URI{scheme: "http", host: host, userinfo: nil, path: nil, query: nil, fragment: nil}
+      when host in @local ->
+        :ok
+
+      _other ->
+        raise ArgumentError, "Nomad's address is not a plain address of this machine"
+    end
 
     {:ok, _apps} = Application.ensure_all_started(:inets)
     struct!(__MODULE__, opts)

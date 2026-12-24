@@ -19,8 +19,9 @@ The job fixes it, and the host cannot change it:
 - **No network.** `network_mode = "none"`: a guest has its loopback interface and nothing else. Nothing grants a network yet.
 - **A machine of its own.** The Docker runtime is `kata-asterinas` or `kata-linux`, and Nomad is set to allow only those two.
 - **Little power inside.** Every capability is dropped, no process may gain privileges, and there are at most 1,024 processes.
+- **A fixed image.** The root filesystem is read-only, so a session cannot replace what the next attachment starts. A session writes to its work tree and to `/tmp`, which is in memory.
 - **A fixed size.** 2,000 MHz and 2 GiB are set aside for it; the virtual machine is sized once, as it starts.
-- **One work tree,** the allocation's shared folder, at `/alloc/data`. It is not the next guest's: a guest that is lost is not made again in its place.
+- **One work tree,** the allocation's shared folder, at `/alloc/data`. It is not the next guest's: a guest that is lost is not made again in its place. All work trees share one filesystem of a fixed size, apart from the machine's: 100 GB in `/data/forge-guests` where there is a `/data`, unless `FORGE_WORK_SIZE` and `FORGE_WORK_DIR` say otherwise at install.
 
 Its first process is `forge-executor --hold`, which only keeps the guest up and collects ended processes.
 
@@ -36,7 +37,9 @@ Its first process is `forge-executor --hold`, which only keeps the guest up and 
  nomad: [address: "http://127.0.0.1:4646", token: token]}
 ```
 
-The guest kernel is that one word: `asterinas` or `linux`.
+The guest kernel is that one word: `asterinas` or `linux`. A guest keeps the kernel it was made with, so a change applies to guests made after it.
+
+One `Forge.Guests` of one host drives the namespace: each attachment ends the others to the same guest, and only one pool can see to it that there is one. A guest that has no room yet stays the session's, and runs once there is room.
 
 A guest is made when its session first needs a tool. Nomad knows it by a hash of the session's id, so a host that restarts finds it again. The executor in it is started with `nomad alloc exec`, whose input and output carry the [executor protocol](EXECUTOR.md): the guest needs no network and no port for this. The token for that start is the first frame.
 
@@ -48,7 +51,7 @@ A guest is made when its session first needs a tool. Nomad knows it by a hash of
 
 ## Access
 
-The host's token can list and read jobs in the namespace `forge`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, and it reads no other namespace. The install writes it to `/etc/forge/guests.env`, readable by the account that runs the host. The management token stays with root.
+The host's token can list and read jobs in the namespace `forge`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, so it cannot change what a guest is, and it reads no other namespace. It can do anything inside any guest, emptying and ending included: the host is what every session's work passes through, and the isolation is of sessions from each other, not from the host. The install writes it to `/etc/forge/guests.env`, readable by the account that runs the host. The management token stays with root.
 
 Nomad's API is plain HTTP on 127.0.0.1. `Forge.Nomad` refuses any other address, since the token would travel in the clear. Anyone on the server who can read the token file can run commands in every guest.
 
@@ -60,12 +63,18 @@ On the server, from a checkout:
 sudo deploy/guests/install.sh
 ```
 
-It installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image, starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/forge-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again and keeps the work trees.
+It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image, starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/forge-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state included, and keeps the file that holds the work trees.
+
+Then, from the account that runs the host, try it with both kernels:
+
+```sh
+bazel test //host:guests_live_test --test_output=streamed
+```
 
 ## Limits
 
 - **Not run with Kata yet.** The tests run the real executor behind a stand-in for Nomad, and the job was tried on a real Nomad with Docker's ordinary runtime. Nomad and Docker with the Kata runtime are untried until the install has run.
 - **Named pipes.** An Asterinas guest cannot make one in the work tree ([Phase 3](../.planning/phases/03-asterinas-guest-boot/03-01-SUMMARY.md)). Use the Linux kernel where a tool needs them.
-- **Disk.** Nothing limits how large a work tree grows.
+- **Disk.** The work trees have a filesystem of their own, but one guest can fill it for all.
 - **Ending guests.** A guest lasts until it is discarded. Nothing discards it yet when a session ends.
 - **Snapshots** of a work tree are not built.

@@ -60,6 +60,13 @@ job "forge-guest" {
 
         # No network. There is no way to ask for one.
         network_mode = "none"
+
+        # What the host starts in a guest is the image's own: nothing in a session can replace it.
+        readonly_rootfs = true
+        mount {
+          type   = "tmpfs"
+          target = "/tmp"
+        }
         cap_drop     = ["all"]
         security_opt = ["no-new-privileges"]
         pids_limit   = 1024

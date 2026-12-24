@@ -4,7 +4,7 @@
 # runtimes, and a single-node Nomad that listens on this machine only (docs/GUESTS.md).
 #
 #   sudo deploy/guests/install.sh              install, or bring an earlier install up to date
-#   sudo deploy/guests/install.sh --uninstall  take it out again; guest work trees are kept
+#   sudo deploy/guests/install.sh --uninstall  take it out again; the guests' work trees are kept
 #
 # It does not restart Docker (it reloads it), so running containers keep running. It refuses a
 # machine where Nomad or Kata were set up by something else.
@@ -23,6 +23,13 @@ state=/etc/forge
 marker=$state/guests.installed
 data=/var/lib/forge-nomad
 config=/etc/nomad.d/forge.hcl
+# All work trees together, so that a guest that fills its own cannot fill the machine. The image goes
+# on the data disk where there is one.
+work_dir=${FORGE_WORK_DIR:-/var/lib/forge-guests}
+[[ -n ${FORGE_WORK_DIR:-} || ! -d /data ]] || work_dir=/data/forge-guests
+work_image=$work_dir/work.img
+work_size=${FORGE_WORK_SIZE:-100G}
+work_unit=var-lib-forge\\x2dnomad-alloc.mount
 unit=/etc/systemd/system/forge-nomad.service
 daemon=/etc/docker/daemon.json
 log=/var/log/forge-guests-install.log
@@ -74,6 +81,7 @@ PY
 
 uninstall() {
   [[ -f $marker ]] || die "there is no install of this script to take out"
+  work_image=$(cat "$state/work-image" 2>/dev/null || echo "$work_image")
   step "stopping Nomad and its guests"
   systemctl disable --now forge-nomad 2>/dev/null || true
   for id in $(docker ps -aq --filter name=guest-); do
@@ -86,9 +94,15 @@ uninstall() {
     rm -f "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/forge-$kernel.toml"
   done
   systemctl daemon-reload
-  rm -rf /opt/kata
-  rm -rf "$state"
-  echo "Taken out. Guest work trees and Nomad's state are still in $data; remove them when you like."
+  # What Nomad mounted under its guests' folders goes first, then the work trees' own filesystem.
+  findmnt -rn -o TARGET | { grep "^$data/alloc/" || true; } | sort -r | while read -r at; do umount "$at"; done
+  systemctl disable --now "$work_unit" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$work_unit"
+  systemctl daemon-reload
+  ! mountpoint -q "$data/alloc" || die "$data/alloc is still in use; nothing under $data was removed"
+  # Nomad's own state goes, since its access control belongs to the tokens being removed here.
+  rm -rf "$data" /opt/kata "$state"
+  echo "Taken out. The work trees are still in $work_image; remove it when you like."
 }
 
 if [[ ${1:-} == --uninstall ]]; then
@@ -169,9 +183,30 @@ for kernel in "${kernels[@]}"; do
     die "Docker cannot start a $kernel guest; see journalctl -u containerd"
 done
 
+step "a filesystem of $work_size for the work trees"
+for tool in mkfs.ext4 systemd-escape; do command -v "$tool" >/dev/null || die "$tool is missing"; done
+install -d -m 0700 "$data"
+install -d -m 0755 "$data/alloc"
+work_image=$(cat "$state/work-image" 2>/dev/null || echo "$work_image")
+if [[ ! -f $work_image ]]; then
+  [[ -z $(ls -A "$data/alloc") ]] || die "$data/alloc holds files; move them away first"
+  # Made if it is not there, and otherwise left as it is.
+  [[ -d $(dirname "$work_image") ]] || install -d -m 0700 "$(dirname "$work_image")"
+  (($(numfmt --from=iec "$work_size") < $(df --output=avail -B1 "$(dirname "$work_image")" | tail -1))) ||
+    die "not $work_size free for the work trees; set FORGE_WORK_SIZE or FORGE_WORK_DIR"
+  truncate -s "$work_size" "$work_image.new"
+  chmod 0600 "$work_image.new"
+  mkfs.ext4 -q -F -m 0 "$work_image.new"
+  mv "$work_image.new" "$work_image"
+fi
+echo "$work_image" >"$state/work-image"
+printf '# Origin: forge\n[Unit]\nDescription=Forge guest work trees\nRequiresMountsFor=%s\n\n[Mount]\nWhat=%s\nWhere=%s\nType=ext4\nOptions=loop,nosuid,nodev\n\n[Install]\nWantedBy=multi-user.target\n' \
+  "$(dirname "$work_image")" "$work_image" "$data/alloc" >"/etc/systemd/system/$work_unit"
+systemctl daemon-reload
+systemctl enable --quiet --now "$work_unit"
+
 step "the Nomad service"
 install -d -m 0755 /etc/nomad.d
-install -d -m 0700 "$data"
 install -m 0644 "$here/nomad.hcl" "$config"
 install -m 0644 "$here/forge-nomad.service" "$unit"
 systemctl daemon-reload
@@ -186,7 +221,13 @@ done
 step "access"
 management=$state/nomad-management.token
 if [[ ! -s $management ]]; then
-  (umask 077; nomad acl bootstrap -json | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' >"$management")
+  # Nomad's first token goes to whoever asks first. If that was not this script, nothing here can be
+  # trusted, and it says so and stops.
+  answer=$(nomad acl bootstrap -json) || die "Nomad's access control was already set up by something \
+else: stop forge-nomad, look for who did it, move $data away and run this again"
+  (umask 077; python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' <<<"$answer" >"$management.new")
+  mv "$management.new" "$management"
+  unset answer
 fi
 NOMAD_TOKEN=$(cat "$management")
 export NOMAD_TOKEN

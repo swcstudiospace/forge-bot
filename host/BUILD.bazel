@@ -37,6 +37,19 @@ elixir_test(
     tests = ["test/guests_test.exs"],
 )
 
+# Against a Nomad that runs on this machine, so only when asked for by name.
+elixir_test(
+    name = "guests_live_test",
+    size = "large",
+    srcs = [":lib"],
+    tags = [
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+    tests = ["test/guests_live_test.exs"],
+)
+
 elixir_test(
     name = "journal_test",
     size = "small",
