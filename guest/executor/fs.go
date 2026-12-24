@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -66,6 +67,9 @@ func classify(err error) *opError {
 	}
 }
 
+// stopped answers a file request that was killed before it was done.
+func stopped() *opError { return fail("killed", "the request was killed") }
+
 // open gives a regular file. It does not wait on a pipe that has no writer.
 func (s *Server) open(path string) (*os.File, fs.FileInfo, *opError) {
 	file, err := s.root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -86,11 +90,14 @@ func (s *Server) open(path string) (*os.File, fs.FileInfo, *opError) {
 
 // scan reads a whole file, gives its hash and size, and passes each piece to keep with the offset
 // that the piece starts at.
-func scan(file io.Reader, keep func(offset int64, piece []byte)) (string, int64, *opError) {
+func scan(ctx context.Context, file io.Reader, keep func(offset int64, piece []byte)) (string, int64, *opError) {
 	hash := sha256.New()
 	buffer := make([]byte, 64<<10)
 	var size int64
 	for {
+		if ctx.Err() != nil {
+			return "", 0, stopped()
+		}
 		n, err := file.Read(buffer)
 		if n > 0 {
 			hash.Write(buffer[:n])
@@ -116,7 +123,7 @@ type readResult struct {
 	EOF  bool   `json:"eof"`
 }
 
-func (s *Server) read(frame []byte) (any, *opError) {
+func (s *Server) read(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
 		Path   string `json:"path"`
@@ -145,7 +152,7 @@ func (s *Server) read(frame []byte) (any, *opError) {
 
 	from, to := request.Offset, request.Offset+limit
 	data := []byte{}
-	hash, size, failure := scan(file, func(offset int64, piece []byte) {
+	hash, size, failure := scan(ctx, file, func(offset int64, piece []byte) {
 		low := max(from-offset, 0)
 		high := min(to-offset, int64(len(piece)))
 		if low < high {
@@ -167,7 +174,7 @@ type writeResult struct {
 // given hash, or no file at all. The new content is on disk before the check, so that little comes
 // between the check and the replacement. A command that runs at that moment can still change the file
 // between them.
-func (s *Server) write(frame []byte) (any, *opError) {
+func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
 		Path       string  `json:"path"`
@@ -196,7 +203,7 @@ func (s *Server) write(frame []byte) (any, *opError) {
 	defer s.writes.Unlock()
 
 	// A request that is bound to fail makes nothing, not even a directory.
-	if _, failure := s.expect(path, request.ExpectHash); failure != nil {
+	if _, failure := s.expect(ctx, path, request.ExpectHash); failure != nil {
 		return nil, failure
 	}
 	staged, temporary, failure := s.stage(filepath.Dir(path), data)
@@ -206,7 +213,7 @@ func (s *Server) write(frame []byte) (any, *opError) {
 	// After a rename there is nothing left under this name, and the removal does nothing.
 	defer func() { _ = s.root.Remove(temporary) }()
 
-	mode, failure := s.expect(path, request.ExpectHash)
+	mode, failure := s.expect(ctx, path, request.ExpectHash)
 	if failure != nil {
 		_ = staged.Close()
 		return nil, failure
@@ -216,6 +223,10 @@ func (s *Server) write(frame []byte) (any, *opError) {
 		return nil, classify(err)
 	}
 
+	// The last moment at which a kill leaves the file as it was.
+	if ctx.Err() != nil {
+		return nil, stopped()
+	}
 	// A link fails where a rename would replace a file that a command made just now.
 	var err error
 	if request.ExpectHash == absent {
@@ -231,7 +242,7 @@ func (s *Server) write(frame []byte) (any, *opError) {
 }
 
 // expect checks what is at path, and gives the mode that the new file takes.
-func (s *Server) expect(path, hash string) (fs.FileMode, *opError) {
+func (s *Server) expect(ctx context.Context, path, hash string) (fs.FileMode, *opError) {
 	info, err := s.root.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && hash == absent:
@@ -254,7 +265,7 @@ func (s *Server) expect(path, hash string) (fs.FileMode, *opError) {
 		return 0, failure
 	}
 	defer file.Close()
-	current, _, failure := scan(file, func(int64, []byte) {})
+	current, _, failure := scan(ctx, file, func(int64, []byte) {})
 	if failure != nil {
 		return 0, failure
 	}

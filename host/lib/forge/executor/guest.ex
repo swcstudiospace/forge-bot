@@ -23,7 +23,8 @@ defmodule Forge.Executor.Guest do
 
   @doc """
   The declarations of these tools for the core. A command asks for approval unless `shell` says
-  otherwise.
+  otherwise. An edit is allowed unless `edit` says otherwise: it stays in the work tree, but can
+  change what a command that was approved goes on to do.
   """
   @spec tools(keyword()) :: [map()]
   def tools(opts \\ []) do
@@ -32,7 +33,7 @@ defmodule Forge.Executor.Guest do
       %{
         "name" => "edit",
         "class" => "write",
-        "decision" => "allow",
+        "decision" => Keyword.get(opts, :edit, "allow"),
         "required" => ["path", "old", "new"]
       },
       %{

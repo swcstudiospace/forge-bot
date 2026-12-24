@@ -578,6 +578,24 @@ func TestRequestsPastThoseThatRunWaitTheirTurn(t *testing.T) {
 	}
 }
 
+func TestAKilledWriteLeavesTheFileAsItWas(t *testing.T) {
+	dir := t.TempDir()
+	server, err := New(dir, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	frame := []byte(`{"id":"1","op":"write","path":"a","data_b64":"eA==","expect_hash":"absent"}`)
+	if _, failure := server.write(ctx, frame); failure == nil || failure.Code != "killed" {
+		t.Fatalf("%v", failure)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("something was made: %v %v", entries, err)
+	}
+}
+
 func TestAnIdThatIsInUseEndsTheConnection(t *testing.T) {
 	h := greeted(t)
 	request := map[string]any{"id": "1", "op": "exec", "argv": []string{"sleep", "100"}}

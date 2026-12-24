@@ -73,6 +73,8 @@ type outputs struct {
 	seq uint64
 	id  string
 	out *frameWriter
+	// Set with the result, after which nothing may be sent for the request.
+	closed bool
 }
 
 // stream is one of a command's outputs. What is past its limit is read and dropped, so that the
@@ -88,6 +90,9 @@ func (s *stream) Write(data []byte) (int, error) {
 	written := len(data)
 	s.to.mu.Lock()
 	defer s.to.mu.Unlock()
+	if s.to.closed {
+		return written, nil
+	}
 	if len(data) > s.remaining {
 		data, s.truncated = data[:s.remaining], true
 	}
@@ -162,6 +167,7 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 		}
 		to.mu.Lock()
 		defer to.mu.Unlock()
+		to.closed = true
 		result.StdoutTruncated, result.StderrTruncated = stdout.truncated, stderr.truncated
 		return result, nil
 	}

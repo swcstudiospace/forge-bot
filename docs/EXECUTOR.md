@@ -16,7 +16,7 @@ The first frame from the host is `{"type":"hello","v":1,"token":...}`, answered 
 
 `{"id":...,"op":...}` and the fields of the op. An id is 1 to 128 bytes and names one request at a time. A field that the op does not name is refused.
 
-Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held; the others wait their turn, and past that a request is answered `busy`. `kill` is always answered. A request that is killed while it waits is answered with the error `killed`.
+Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held; the others wait their turn, and past that a request is answered `busy`. `kill` is always answered. A kill ends a command, and a `read` or a `write` that has not yet replaced its file. A request killed this way, or while it waits, is answered with the error `killed`; a command that was running is answered with its result.
 
 A frame that is not an object with an id, a frame over the limit, or an id that is in use ends the executor, which first kills what it runs. It does the same when its input ends.
 
@@ -45,7 +45,7 @@ A path is relative to the work tree and at most 4,096 bytes. It is cleaned by it
 
 ## The host's tools
 
-`Forge.Executor.Guest` offers the model three tools. `Forge.Executor.Guest.tools/1` declares them to the core; `shell` asks for approval unless the host says otherwise (SPEC section 7).
+`Forge.Executor.Guest` offers the model three tools. `Forge.Executor.Guest.tools/1` declares them to the core; `shell` asks for approval unless the host says otherwise (SPEC section 7). `edit` is allowed; a host that approves commands one by one can make it ask too, since an edit can change what an approved command does.
 
 | Tool | Arguments | What it does |
 |---|---|---|

@@ -281,9 +281,9 @@ func (s *Server) perform(ctx context.Context, head header, frame []byte) (result
 	case "exec":
 		return s.exec(ctx, head.ID, frame)
 	case "read":
-		return s.read(frame)
+		return s.read(ctx, frame)
 	case "write":
-		return s.write(frame)
+		return s.write(ctx, frame)
 	case "stat":
 		return s.stat(frame)
 	case "list":
