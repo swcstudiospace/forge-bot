@@ -216,7 +216,20 @@ defmodule Wanda.ConformanceTest do
         event["body"]["stop"] == "end" and event["body"]["calls"] != []
       end)
 
-    not is_nil(at) and effects(Enum.drop(steps, at), "tool.execute") != []
+    ids =
+      if at,
+        do: Enum.map(Enum.at(steps, at) |> elem(0) |> Map.get("body") |> Map.get("calls") || [], & &1["id"]),
+        else: []
+
+    ran =
+      for body <- effects(if(at, do: Enum.drop(steps, at), else: []), "tool.execute"),
+          call <- body["calls"],
+          do: call["id"]
+
+    settled =
+      for row <- rows(steps), row["id"] in ids and row["status"] in ["ok", "failed"], do: row["id"]
+
+    ids != [] and Enum.any?(ids, &(&1 in ran)) and Enum.any?(ids, &(&1 in settled))
   end
 
   # An acknowledgement that is not the one waited for starts nothing, and the step it delayed
@@ -224,7 +237,13 @@ defmodule Wanda.ConformanceTest do
   defp shows?(5, steps) do
     at = Enum.find_index(steps, fn {_event, out} -> has?(out, "error") and Enum.any?(out, &(&1["body"]["reason"] == "wrong_ack")) end)
 
-    not is_nil(at) and effects(Enum.drop(steps, at + 1), "tool.execute") != []
+    if is_nil(at) do
+      false
+    else
+      rest = Enum.drop(steps, at + 1)
+      boundary = Enum.find_index(rest, fn {event, _out} -> event["type"] == "model.done" end) || length(rest)
+      effects(Enum.take(rest, boundary), "tool.execute") != []
+    end
   end
 
   # An input came while a call ran, and its row was journalled after that call's result row.
@@ -242,17 +261,37 @@ defmodule Wanda.ConformanceTest do
   defp shows?(7, steps), do: Enum.any?(rows(steps), &(&1["row"] == "note"))
 
   defp shows?(8, steps) do
-    rewritten = for %{"body" => %{"args" => args}} <- events(steps), do: args
-    ran = for body <- effects(steps, "tool.execute"), call <- body["calls"], do: call["args"]
-    Enum.any?(rewritten, &(&1 in ran))
+    asked =
+      for event <- events(steps), event["type"] == "model.done", call <- event["body"]["calls"] || [],
+          into: %{} do
+        {call["id"], call["args"]}
+      end
+
+    ran =
+      for body <- effects(steps, "tool.execute"), call <- body["calls"], do: {call["id"], call["args"]}
+
+    Enum.any?(events(steps), fn event ->
+      body = event["body"]
+
+      event["type"] == "hook.result" and is_map(body["args"]) and
+        Map.get(asked, body["id"]) not in [nil, body["args"]] and
+        {body["id"], body["args"]} in ran
+    end)
   end
 
   defp shows?(9, steps), do: effects(steps, "tool.interrupt") != []
   defp shows?(10, steps), do: Enum.any?(effects(steps, "turn.end"), &(&1["unadmitted"] != []))
 
-  # The events after a delta are taken although nothing answered what was emitted.
-  defp shows?(11, steps),
-    do: effects(steps, "event.emit") != [] and effects(steps, "error") == []
+  # An emitted delta is left unanswered, and later events are still taken: the model
+  # finishes its reply after the emit and the turn ends, with no error on the way.
+  defp shows?(11, steps) do
+    at = Enum.find_index(steps, fn {_event, out} -> has?(out, "event.emit") end)
+    rest = if at, do: Enum.drop(steps, at + 1), else: []
+
+    not is_nil(at) and rest != [] and effects(rest, "error") == [] and
+      Enum.any?(events(rest), &(&1["type"] == "model.done")) and
+      effects(steps, "turn.end") != []
+  end
 
   defp shows?(12, steps),
     do:

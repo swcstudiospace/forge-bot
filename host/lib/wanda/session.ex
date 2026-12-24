@@ -273,11 +273,19 @@ defmodule Wanda.Session do
         refused(%{state | core: core}, type, body, reason, events)
 
       # A stray or late hook answer names no call the core is waiting for. The core changed
-      # nothing, so it is dropped rather than answered.
+      # nothing. If a hook is still pending, the core is in fact waiting for its answer, so it
+      # is sent again in the shape that point takes (pending is cleared first, so a second
+      # refusal drops rather than loops); with none pending, the answer is simply dropped.
       {:ok, [%{type: "error", body: %{"reason" => "unknown_call"}}], core}
       when type == "hook.result" ->
-        Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
-        drive(%{state | core: core}, events)
+        state = %{state | core: core}
+
+        if state.pending_hook do
+          drive(%{state | pending_hook: nil}, [{"hook.result", refused_stop(state, body)} | events])
+        else
+          Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
+          drive(state, events)
+        end
 
       {:ok, effects, core} ->
         {state, more} =
@@ -301,31 +309,34 @@ defmodule Wanda.Session do
   end
 
   defp refused(state, "hook.result", body, _reason, events) do
-    # The id is taken from the hook that is pending, never copied blindly from the refused
-    # body: a malformed id copied verbatim would be refused again and again. An id that no
-    # pending call claims, or that the core could not read as a name, is not sent.
-    pending =
+    Logger.warning("session #{state.id}: the core refused a hook answer, answering as stopped")
+    drive(%{state | pending_hook: nil}, [{"hook.result", refused_stop(state, body)} | events])
+  end
+
+  # A stop answer in the shape the pending point takes. The id is taken from the hook that
+  # is pending, and a body id is used only when that point expects one (`before_tool`): an
+  # id sent to `before_model` or `stop` is refused as unknown, and copied blindly from a
+  # refused body it may be refused again and again.
+  defp refused_stop(state, body) do
+    {point, pending_id} =
       case state.pending_hook do
-        {:before_tool, id} -> id
-        _other -> nil
+        {point, id} -> {point, id}
+        _other -> {nil, nil}
       end
 
     id =
-      cond do
-        valid_id?(pending) -> pending
-        state.pending_hook == nil and valid_id?(body["id"]) -> body["id"]
-        true -> nil
-      end
+      if point == :before_tool and valid_id?(pending_id),
+        do: pending_id,
+        else: if(point == :before_tool and valid_id?(body["id"]), do: body["id"], else: nil)
 
     stop = %{"stop" => true}
-    stop = if id, do: Map.put(stop, "id", id), else: stop
-    drive(state, [{"hook.result", stop} | events])
+    if id, do: Map.put(stop, "id", id), else: stop
   end
 
   defp valid_id?(id),
     do:
       is_binary(id) and String.valid?(id) and byte_size(id) in 1..@max_name and
-        not String.match?(id, ~r/["\\\x00-\x1F]/)
+        not String.match?(id, ~r/["\\\x00-\x1F\x7F]/)
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))
@@ -375,6 +386,7 @@ defmodule Wanda.Session do
     call = if point == "before_tool", do: request(body)
     point = Map.fetch!(@points, point)
     meta = {point, body["id"]}
+    state = %{state | pending_hook: meta}
     {start_task(state, :hook, meta, fn -> hooks.invoke(point, call, opts) end), []}
   end
 
@@ -543,8 +555,12 @@ defmodule Wanda.Session do
       end
 
     # The core takes an answer about a call only under that call's id.
-    body = if id, do: Map.put(body, "id", id), else: body
-    drive(%{state | pending_hook: {point, id}}, [{"hook.result", body}])
+    body = if point == :before_tool and id, do: Map.put(body, "id", id), else: body
+    sent = {point, id}
+    state = drive(%{state | pending_hook: sent}, [{"hook.result", body}])
+    # The answer is spent once the core has taken it, unless a newer hook has taken its
+    # place meanwhile: a stale pending id must never shape a later point's answer.
+    if state.pending_hook == sent, do: %{state | pending_hook: nil}, else: state
   end
 
   # A hook task started by any other shape of meta answers as the point it names, with no

@@ -111,7 +111,11 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Some(members)
+        // A key with no value after it is not a member: the object is malformed.
+        match name {
+            Some(_text) => None,
+            None => Some(members),
+        }
     }
 
     /// The members of an object that has no name outside `known`.

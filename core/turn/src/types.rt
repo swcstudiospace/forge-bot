@@ -193,6 +193,7 @@ pub enum Refusal {
     UnknownCall,
     WrongAck,
     QueueFull,
+    InvalidEvent,
 }
 
 #[derive(Drop)]

@@ -457,6 +457,22 @@ impl Machine {
     }
 
     fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
+        // One id, one call: a reply that names a call twice is refused whole, as the
+        // protocol refuses it, so a caller that builds the event itself is promised the same.
+        let mut at: usize = 0;
+        while at < calls.len() {
+            let mut seen: usize = 0;
+            while seen < at {
+                match (calls.get(seen), calls.get(at)) {
+                    (Some(other), Some(call)) if other.id == call.id => {
+                        return self.refuse(Refusal::InvalidEvent, Phase::Model);
+                    }
+                    _ => {}
+                }
+                seen = seen.saturating_add(1);
+            }
+            at = at.saturating_add(1);
+        }
         if calls.is_empty() {
             // With no calls to report as not run, a reply cut for length ends the turn.
             if cut {
