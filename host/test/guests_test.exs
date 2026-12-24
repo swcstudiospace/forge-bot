@@ -145,6 +145,7 @@ defmodule Forge.GuestsTest do
     *" --end "*) : > '#{base}'/"$allocation".ended; exit 137 ;;
     *" --wipe "*) exec find '#{base}'/"$allocation" -mindepth 1 -delete ;;
     esac
+    [ ! -e '#{base}/mute' ] || exit 1
     exec '#{Path.expand("guest/forge-executor")}' --token-frame --root '#{base}'/"$allocation"
     """)
 
@@ -237,6 +238,17 @@ defmodule Forge.GuestsTest do
     assert [_only] = dispatched(context)
     assert shell(context, "a", "ls -A") == ""
     assert [_first, _second] = dispatched(context)
+  end
+
+  test "a guest whose executor will not answer can still be discarded", context do
+    shell(context, "a", "echo gone > gone.txt")
+    [tree] = Path.wildcard(Path.join(context.base, "alloc-*/"))
+    stop_supervised!(:pool)
+    start_supervised!({Guests, context.options}, id: :pool)
+    File.write!(Path.join(context.base, "mute"), "")
+    assert Guests.discard(context.pool, "a") == :ok
+    assert File.ls!(tree) == []
+    assert File.exists?(tree <> ".ended")
   end
 
   test "discarding a session that has no guest makes none", context do

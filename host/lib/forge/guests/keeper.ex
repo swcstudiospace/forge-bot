@@ -55,7 +55,7 @@ defmodule Forge.Guests.Keeper do
   def handle_call(:discard, _from, %{guest: nil, config: config} = state) do
     case alive(config, state.allocation) do
       nil -> {:stop, :normal, :ok, state}
-      _job -> discard(attach(state), state)
+      job -> discard(located(state, job), state)
     end
   end
 
@@ -81,6 +81,13 @@ defmodule Forge.Guests.Keeper do
     GenServer.stop(guest)
   catch
     :exit, _gone -> :ok
+  end
+
+  # A guest is emptied and ended with no executor attached to it, so that one whose executor will
+  # not answer can still be discarded.
+  defp located(%{config: config} = state, job) do
+    with {:ok, allocation} <- running(config.nomad, job, now() + config.wait),
+         do: {:ok, %{state | job: job, allocation: allocation}}
   end
 
   defp discard({:ok, state}, _was),
