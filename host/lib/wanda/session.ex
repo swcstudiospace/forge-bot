@@ -610,7 +610,7 @@ defmodule Wanda.Session do
   defp finished(:approval, id, answer, state),
     do: drive(state, [{"approval.answer", %{"id" => id, "approved" => answer == true}}])
 
-  defp finished(:hook, {point, id, token}, answer, state) do
+  defp finished(:hook, {point, id, token}, answer, %{pending_hook: {^point, ^id, ^token}} = state) do
     body =
       case answer do
         :cont ->
@@ -632,6 +632,17 @@ defmodule Wanda.Session do
     # The answer is spent once the core has taken it, unless a newer hook has taken its
     # place meanwhile: a stale pending id must never shape a later point's answer.
     if state.pending_hook == sent, do: %{state | pending_hook: nil}, else: state
+  end
+
+  # A hook whose token is no longer the pending hook's finished late (for example after
+  # its turn was cancelled): its answer is not the pending hook's, so it is dropped and
+  # the pending hook, if any, keeps its own task's answer.
+  defp finished(:hook, {_point, _id, _token}, _answer, state) do
+    Logger.error(
+      "session #{state.id}: a hook finished late and its answer was not applied"
+    )
+
+    state
   end
 
   # A hook task started by any other shape of meta answers as the point it names, with no

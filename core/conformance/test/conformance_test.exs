@@ -181,11 +181,11 @@ defmodule Wanda.ConformanceTest do
 
   test "a transcript shows each invariant of SPEC 5.2" do
     for number <- 1..12 do
-      prefix = String.pad_leading("#{number}", 2, "0") <> "-"
+      prefix = String.pad_leading("#{number}", 2, "0")
 
       assert Enum.any?(
                @names,
-               &(String.starts_with?(&1, prefix) and shows?(number, steps(&1)))
+               &(Regex.match?(~r/^#{prefix}(-|[a-z]-)/, &1) and shows?(number, steps(&1)))
              ),
              "no transcript shows invariant #{number}"
     end

@@ -69,6 +69,23 @@ fn reads_up_to_the_limits_and_no_further()
 }
 
 #[test]
+fn refuses_a_frame_over_the_limit_but_not_one_at_it()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    let mut at_limit = Vec::new();
+    for _ in 0..MAX_FRAME {
+        at_limit.push(b'a');
+    }
+    assert!(matches!(session.handle(&at_limit), Answer::Reply(_)));
+    let mut over_limit = Vec::new();
+    for _ in 0..MAX_FRAME + 1 {
+        over_limit.push(b'a');
+    }
+    assert!(matches!(session.handle(&over_limit), Answer::TooLarge(_)));
+}
+
+#[test]
 fn answers_an_echo_and_refuses_another_version()
     panics_only_if { ⊤ }
 {
