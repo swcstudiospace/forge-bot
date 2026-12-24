@@ -26,6 +26,21 @@ acl {
   enabled = true
 }
 
+# Both sides show a certificate. Only what holds one signed by this machine's own authority can talk to
+# the API at all, so no other local process can take the first token, and none can pose as Nomad and
+# be handed the host's.
+tls {
+  http = true
+  rpc  = true
+
+  ca_file   = "/etc/forge/tls/nomad-agent-ca.pem"
+  cert_file = "/etc/forge/tls/global-server-nomad.pem"
+  key_file  = "/etc/forge/tls/global-server-nomad-key.pem"
+
+  verify_server_hostname = true
+  verify_https_client    = true
+}
+
 ui {
   enabled = false
 }

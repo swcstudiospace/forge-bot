@@ -148,7 +148,7 @@ defmodule Forge.Guests.Keeper do
     Guest.start_link(
       executor: config.cli,
       args: command(config, allocation, ["-i"], ["--token-frame", "--sole", "--root", @work]),
-      env: environment(config),
+      env: Nomad.environment(config.nomad),
       token_by: :frame
     )
   end
@@ -158,9 +158,6 @@ defmodule Forge.Guests.Keeper do
       input ++
       ["-t=false", "-e", "none", "-task", "guest", allocation, "forge-executor"] ++ flags
   end
-
-  defp environment(config),
-    do: [{"NOMAD_ADDR", config.nomad.address}, {"NOMAD_TOKEN", config.nomad.token}]
 
   # The executor ends first, so that nothing writes while the tree is emptied. The guest is then
   # ended from inside: stopping an allocation makes Nomad start a replacement, and stopping the job
@@ -201,7 +198,8 @@ defmodule Forge.Guests.Keeper do
 
     task =
       Task.async(fn ->
-        System.cmd(config.cli, args, env: unset ++ environment(config), stderr_to_stdout: true)
+        env = unset ++ Nomad.environment(config.nomad)
+        System.cmd(config.cli, args, env: env, stderr_to_stdout: true)
       end)
 
     case Task.yield(task, @command_within) || Task.shutdown(task, :brutal_kill) do

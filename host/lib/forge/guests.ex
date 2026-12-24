@@ -7,7 +7,7 @@ defmodule Forge.Guests do
   whose input and output carry the executor protocol. A guest is made when its session first needs
   one, is found again after the host has restarted, and lasts until it is discarded.
 
-  Options: `name`, `nomad` (the options of `Forge.Nomad.new/1`), `kernel` (the guest kernel, which
+  Options: `name`, `nomad` (the options of `Forge.Nomad.new/1`: a token and the certificates), `kernel` (the guest kernel, which
   the job file turns into a runtime), `cli` (the `nomad` program) and optionally `wait`, how many
   milliseconds a guest may take to start (60,000).
   """

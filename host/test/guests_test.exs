@@ -155,7 +155,7 @@ defmodule Forge.GuestsTest do
       name: name,
       kernel: context[:kernel] || "asterinas",
       cli: cli,
-      nomad: [address: address, token: token]
+      nomad: [address: address, token: token, plaintext: true]
     ]
 
     start_supervised!({Guests, options}, id: :pool)
@@ -248,7 +248,13 @@ defmodule Forge.GuestsTest do
     call = %{id: "c", name: "shell", args: %{"command" => "true"}}
     assert {:error, message} = Tools.run(call, fn _ -> :ok end, guests: context.pool)
     assert message =~ "no guest"
+    assert {:error, _no_guest} = run(context, nil, "shell", %{"command" => "true"})
     assert run(context, "a", "dance", %{}) == {:error, "there is no such tool"}
+    bare = %{id: "c", session: "a", name: "shell"}
+
+    assert Tools.run(bare, fn _ -> :ok end, guests: context.pool) ==
+             {:error, "there is no such tool"}
+
     assert dispatched(context) == []
   end
 
@@ -273,11 +279,28 @@ defmodule Forge.GuestsTest do
     refute Guests.key("a") == Guests.key("b")
   end
 
-  test "the token goes to this machine only" do
-    for address <- ["http://nomad.internal:4646", "https://127.0.0.1:4646", "http://example.org"] do
-      assert_raise ArgumentError, fn -> Nomad.new(address: address, token: "t") end
+  test "the token goes to this machine only, and only over TLS" do
+    files = [token: "t", cacert: "ca", cert: "cert", key: "key"]
+
+    for address <- [
+          "https://nomad.internal:4646",
+          "https://localhost:4646",
+          "https://user@127.0.0.1:4646",
+          "http://127.0.0.1:4646"
+        ] do
+      assert_raise ArgumentError, fn -> Nomad.new([address: address] ++ files) end
     end
 
-    assert %Nomad{address: "http://127.0.0.1:4646"} = Nomad.new(token: "t")
+    assert_raise ArgumentError, fn -> Nomad.new(token: "t") end
+    assert_raise ArgumentError, fn -> Nomad.new(token: "t", cacert: "ca", cert: "cert") end
+    assert %Nomad{address: "https://127.0.0.1:4646"} = nomad = Nomad.new(files)
+
+    assert Nomad.environment(nomad) == [
+             {"NOMAD_ADDR", "https://127.0.0.1:4646"},
+             {"NOMAD_TOKEN", "t"},
+             {"NOMAD_CACERT", "ca"},
+             {"NOMAD_CLIENT_CERT", "cert"},
+             {"NOMAD_CLIENT_KEY", "key"}
+           ]
   end
 end

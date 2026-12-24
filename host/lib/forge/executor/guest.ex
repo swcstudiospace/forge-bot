@@ -36,7 +36,7 @@ defmodule Forge.Executor.Guest do
   def run(%{args: args}, _emit, _opts) when not is_map(args),
     do: {:error, "the arguments are not an object"}
 
-  def run(%{name: name} = call, emit, opts) when name in @names do
+  def run(%{name: name, args: _} = call, emit, opts) when name in @names do
     case placed(call, opts) do
       {:ok, opts} -> tool(call, emit, opts)
       {:error, message} -> {:error, message}
@@ -48,13 +48,13 @@ defmodule Forge.Executor.Guest do
   # The guest of the call's session. It is made when a tool first needs it.
   defp placed(call, opts) do
     with {:ok, guests} <- Keyword.fetch(opts, :guests),
-         session when session != "" <- owner(call),
+         session when is_binary(session) and session != "" <- owner(call),
          {:ok, guest} <- Forge.Guests.ensure(guests, session) do
       {:ok, Keyword.put(opts, :guest, guest)}
     else
       :error -> {:ok, opts}
-      "" -> {:error, "a call without a session has no guest"}
       {:error, message} -> {:error, message}
+      _no_session -> {:error, "a call without a session has no guest"}
     end
   end
 

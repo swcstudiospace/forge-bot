@@ -20,7 +20,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 cache=/var/cache/forge-guests
 state=/etc/forge
-marker=$state/guests.installed
+# What this script made. Anything else at one of those places is left alone, and the install stops.
+owned=$state/guests.owned
 data=/var/lib/forge-nomad
 config=/etc/nomad.d/forge.hcl
 # All work trees together, so that a guest that fills its own cannot fill the machine. The image goes
@@ -34,6 +35,8 @@ unit=/etc/systemd/system/forge-nomad.service
 daemon=/etc/docker/daemon.json
 log=/var/log/forge-guests-install.log
 kernels=(asterinas linux)
+tls=$state/tls
+ca=$tls/nomad-agent-ca.pem
 
 die() { echo "install: $*" >&2; exit 1; }
 step() { echo "== $*"; }
@@ -79,8 +82,18 @@ PY
   systemctl reload docker
 }
 
+claim() { # claim PATH...: takes a place that is free or this script's already, and remembers it
+  local path
+  for path; do
+    if ! grep -qxF "$path" "$owned" 2>/dev/null; then
+      [[ ! -e $path ]] || die "$path exists and this script did not put it there"
+      echo "$path" >>"$owned"
+    fi
+  done
+}
+
 uninstall() {
-  [[ -f $marker ]] || die "there is no install of this script to take out"
+  [[ -f $owned ]] || die "there is no install of this script to take out"
   work_image=$(cat "$state/work-image" 2>/dev/null || echo "$work_image")
   step "stopping Nomad and its guests"
   systemctl disable --now forge-nomad 2>/dev/null || true
@@ -119,16 +132,19 @@ for tool in docker dockerd curl python3 zstd unzip systemctl; do
 done
 [[ -x /usr/bin/qemu-system-x86_64 ]] || die "install qemu-system-x86 first"
 systemctl is-active --quiet docker || die "Docker is not running"
-if [[ ! -f $marker ]]; then
-  [[ ! -e /opt/kata ]] || die "/opt/kata exists and this script did not put it there"
-  ! command -v nomad >/dev/null || die "a Nomad is already installed at $(command -v nomad)"
-  [[ ! -e /etc/nomad.d ]] || die "/etc/nomad.d exists"
-  [[ -z $(systemctl list-unit-files --no-legend 'nomad*') ]] || die "a Nomad service exists"
+! command -v nomad >/dev/null || [[ $(command -v nomad) == /usr/local/bin/nomad ]] ||
+  die "a Nomad is already installed at $(command -v nomad)"
+[[ -z $(systemctl list-unit-files --no-legend 'nomad*') ]] || die "a Nomad service exists"
+systemctl is-active --quiet forge-nomad ||
   [[ -z $(ss -Hltn 'sport >= :4646 and sport <= :4648') ]] || die "something listens on ports 4646 to 4648"
-  [[ ! -e $data ]] || echo "keeping what is already in $data"
-fi
-install -d -m 0755 "$cache" "$state"
-: >"$marker"
+[[ -f $owned || ! -e $state ]] || die "$state exists and this script did not put it there"
+install -d -m 0755 "$state"
+# Every place is taken before any is written, so that a refusal leaves the machine as it was.
+claim /usr/local/bin/nomad /opt/kata /etc/nomad.d "$unit" "/etc/systemd/system/$work_unit" "$data"
+for kernel in "${kernels[@]}"; do
+  claim "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/forge-$kernel.toml"
+done
+install -d -m 0755 "$cache"
 
 fetch() { # fetch FILE SHA256 URL
   if ! echo "$2  $cache/$1" | sha256sum -c --quiet >/dev/null 2>&1; then
@@ -205,6 +221,28 @@ printf '# Origin: forge\n[Unit]\nDescription=Forge guest work trees\nRequiresMou
 systemctl daemon-reload
 systemctl enable --quiet --now "$work_unit"
 
+# Nomad's own authority and the two certificates it signs. They are made before Nomad starts, and it
+# answers nobody who shows none, so the first token cannot be taken by another process.
+step "certificates"
+command -v openssl >/dev/null || die "openssl is missing"
+install -d -m 0755 "$tls"
+if [[ ! -f $ca ]]; then
+  (cd "$tls" && nomad tls ca create -days 3650)
+fi
+renew() { # renew NAME KIND: a certificate that is missing or ends within 90 days is made again
+  if ! openssl x509 -noout -checkend $((90 * 86400)) -in "$tls/global-$1-nomad.pem" >/dev/null 2>&1; then
+    rm -f "$tls/global-$1-nomad.pem" "$tls/global-$1-nomad-key.pem"
+    (cd "$tls" && nomad tls cert create "$2" -days 825 -ca="$ca" -key="$tls/nomad-agent-ca-key.pem")
+  fi
+}
+renew server -server
+renew cli -cli
+chmod 0600 "$tls/nomad-agent-ca-key.pem" "$tls/global-server-nomad-key.pem"
+chmod 0644 "$ca" "$tls/global-server-nomad.pem" "$tls/global-cli-nomad.pem"
+# The host shows the client certificate, so its account reads that key and no other.
+chgrp "$group" "$tls/global-cli-nomad-key.pem"
+chmod 0640 "$tls/global-cli-nomad-key.pem"
+
 step "the Nomad service"
 install -d -m 0755 /etc/nomad.d
 install -m 0644 "$here/nomad.hcl" "$config"
@@ -212,17 +250,19 @@ install -m 0644 "$here/forge-nomad.service" "$unit"
 systemctl daemon-reload
 systemctl enable --quiet forge-nomad
 systemctl restart forge-nomad
-export NOMAD_ADDR=http://127.0.0.1:4646
+export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=$ca
+export NOMAD_CLIENT_CERT=$tls/global-cli-nomad.pem NOMAD_CLIENT_KEY=$tls/global-cli-nomad-key.pem
+api() { curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" --key "$NOMAD_CLIENT_KEY" "$@"; }
 for _ in $(seq 150); do
-  [[ $(curl -fsS "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) != *4647* ]] || break
+  [[ $(api "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) != *4647* ]] || break
   sleep 0.2
 done
 
 step "access"
 management=$state/nomad-management.token
 if [[ ! -s $management ]]; then
-  # Nomad's first token goes to whoever asks first. If that was not this script, nothing here can be
-  # trusted, and it says so and stops.
+  # Only a holder of the certificates can have asked before this. If one did, nothing here can be
+  # trusted, and the script says so and stops.
   answer=$(nomad acl bootstrap -json) || die "Nomad's access control was already set up by something \
 else: stop forge-nomad, look for who did it, move $data away and run this again"
   (umask 077; python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' <<<"$answer" >"$management.new")
@@ -239,25 +279,30 @@ for _ in $(seq 150); do
 done
 nomad job run -detach "$here/forge-guest.nomad.hcl"
 token_file=$state/guests.env
-if [[ ! -s $token_file ]]; then
-  token=$(nomad acl token create -name=forge-host -policy=forge-host -json |
-    python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])')
-  (umask 027; printf 'FORGE_NOMAD_ADDR=%s\nFORGE_NOMAD_TOKEN=%s\n' "$NOMAD_ADDR" "$token" >"$token_file")
-  chgrp "$group" "$token_file"
-fi
+token=
+# shellcheck disable=SC1090
+[[ ! -s $token_file ]] || token=$(. "$token_file" && echo "$FORGE_NOMAD_TOKEN")
+[[ -n $token ]] || token=$(nomad acl token create -name=forge-host -policy=forge-host -json |
+  python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])')
+(
+  umask 027
+  printf 'FORGE_NOMAD_%s\n' "ADDR=$NOMAD_ADDR" "TOKEN=$token" "CACERT=$NOMAD_CACERT" \
+    "CLIENT_CERT=$NOMAD_CLIENT_CERT" "CLIENT_KEY=$NOMAD_CLIENT_KEY" >"$token_file.new"
+)
+chgrp "$group" "$token_file.new"
+mv "$token_file.new" "$token_file"
 
 step "a guest of each kernel, through Nomad"
-# shellcheck disable=SC1090
-NOMAD_TOKEN=$(. "$token_file" && echo "$FORGE_NOMAD_TOKEN")
+NOMAD_TOKEN=$token
 for kernel in "${kernels[@]}"; do
   key=install-$kernel-$RANDOM$RANDOM
-  job=$(curl -fsS -X POST -H "X-Nomad-Token: $NOMAD_TOKEN" \
+  job=$(api -X POST -H "X-Nomad-Token: $NOMAD_TOKEN" \
     "$NOMAD_ADDR/v1/job/forge-guest/dispatch?namespace=forge" \
     -d "{\"Meta\":{\"session\":\"$key\",\"kernel\":\"$kernel\"},\"IdPrefixTemplate\":\"$key\"}" |
     python3 -I -c 'import json,sys;print(json.load(sys.stdin)["DispatchedJobID"])')
   allocation=
   for _ in $(seq 300); do
-    allocation=$(curl -fsS -H "X-Nomad-Token: $NOMAD_TOKEN" \
+    allocation=$(api -H "X-Nomad-Token: $NOMAD_TOKEN" \
       "$NOMAD_ADDR/v1/job/${job//\//%2F}/allocations?namespace=forge" |
       python3 -I -c 'import json,sys;print(next((a["ID"] for a in json.load(sys.stdin) if a["ClientStatus"]=="running"),""))')
     [[ -z $allocation ]] || break
@@ -275,4 +320,4 @@ for kernel in "${kernels[@]}"; do
 done
 
 echo
-echo "Done. Forge's host reads Nomad's address and its token from $token_file."
+echo "Done. Forge's host reads Nomad's address, its token and its certificate from $token_file."

@@ -8,7 +8,7 @@ Each session's tools run in a machine of its own: a Kata guest, scheduled by a s
 |---|---|
 | `deploy/guests/forge-guest.nomad.hcl` | The one job: a parameterized batch job, dispatched once for a session |
 | `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor, pinned by digest and version |
-| `deploy/guests/nomad.hcl`, `forge-nomad.service` | Nomad, server and client in one, on 127.0.0.1 only, with access control on |
+| `deploy/guests/nomad.hcl`, `forge-nomad.service` | Nomad, server and client in one, on 127.0.0.1 only, with access control and TLS on |
 | `deploy/guests/host-policy.hcl` | What the host's token can do |
 | `deploy/guests/install.sh` | Puts all of it on a server, and takes it out again |
 
@@ -34,8 +34,10 @@ Its first process is `forge-executor --hold`, which only keeps the guest up and 
  name: Forge.Guests,
  kernel: "asterinas",
  cli: "/usr/local/bin/nomad",
- nomad: [address: "http://127.0.0.1:4646", token: token]}
+ nomad: [token: token, cacert: cacert, cert: cert, key: key]}
 ```
+
+The token and the three files are what `/etc/forge/guests.env` names.
 
 The guest kernel is that one word: `asterinas` or `linux`. A guest keeps the kernel it was made with, so a change applies to guests made after it.
 
@@ -53,7 +55,7 @@ A guest is made when its session first needs a tool. Nomad knows it by a hash of
 
 The host's token can list and read jobs in the namespace `forge`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, so it cannot change what a guest is, and it reads no other namespace. It can do anything inside any guest, emptying and ending included: the host is what every session's work passes through, and the isolation is of sessions from each other, not from the host. The install writes it to `/etc/forge/guests.env`, readable by the account that runs the host. The management token stays with root.
 
-Nomad's API is plain HTTP on 127.0.0.1. `Forge.Nomad` refuses any other address, since the token would travel in the clear. Anyone on the server who can read the token file can run commands in every guest.
+Nomad's API speaks TLS on 127.0.0.1 and asks every caller for a certificate that the install's own authority signed. So another process on the server can neither take Nomad's first token nor, by listening on its port while it is down, be handed the host's: `Forge.Nomad` sends the token only to a server with a certificate of that authority. The host's account reads the client certificate's key and the token; anyone who can read both can run commands in every guest. The certificates last 825 days and the authority ten years; running the install again renews a certificate within 90 days of its end.
 
 ## Installing
 

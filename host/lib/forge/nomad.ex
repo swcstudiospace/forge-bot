@@ -4,38 +4,68 @@ defmodule Forge.Nomad do
   The few calls of Nomad's HTTP API that make and find a session's guest (docs/GUESTS.md). A guest
   is ended from inside it, so none here stops anything.
 
-  The API is spoken in plain HTTP with a token, so it must be this machine's own.
+  The API is Nomad's on this machine, spoken over TLS with a certificate on both sides: the host
+  takes an answer only from the server its authority signed, and only then sends its token.
   """
 
   @enforce_keys [:address, :token]
-  defstruct [:address, :token, namespace: "forge", job: "forge-guest"]
+  defstruct [:address, :token, :cacert, :cert, :key, namespace: "forge", job: "forge-guest"]
 
   @type t :: %__MODULE__{
           address: String.t(),
           token: String.t(),
+          cacert: String.t() | nil,
+          cert: String.t() | nil,
+          key: String.t() | nil,
           namespace: String.t(),
           job: String.t()
         }
 
   # Addresses and no names, since what a name stands for is not for this module to say.
   @local ["127.0.0.1", "::1"]
+  # The name in the certificate of a Nomad server.
+  @server ~c"server.global.nomad"
 
-  @doc "Options: `token`, and optionally `address` (`http://127.0.0.1:4646`), `namespace`, `job`."
+  @doc """
+  Options: `token`; `cacert`, `cert` and `key`, the files that `nomad tls` makes; and optionally
+  `address` (`https://127.0.0.1:4646`), `namespace`, `job`. `plaintext: true` speaks plain HTTP,
+  which gives the token to whatever answers: it is for a Nomad that stands in for one in tests.
+  """
   @spec new(keyword()) :: t()
   def new(opts) do
-    opts = Keyword.put_new(opts, :address, "http://127.0.0.1:4646")
+    {plaintext, opts} = Keyword.pop(opts, :plaintext, false)
+    scheme = if plaintext, do: "http", else: "https"
+    opts = Keyword.put_new(opts, :address, "#{scheme}://127.0.0.1:4646")
 
     case URI.parse(Keyword.fetch!(opts, :address)) do
-      %URI{scheme: "http", host: host, userinfo: nil, path: nil, query: nil, fragment: nil}
+      %URI{scheme: ^scheme, host: host, userinfo: nil, path: nil, query: nil, fragment: nil}
       when host in @local ->
         :ok
 
       _other ->
-        raise ArgumentError, "Nomad's address is not a plain address of this machine"
+        raise ArgumentError, "Nomad's address is not an #{scheme} address of this machine"
     end
 
+    unless plaintext or Enum.all?([:cacert, :cert, :key], &is_binary(opts[&1])),
+      do: raise(ArgumentError, "Nomad is reached with `cacert`, `cert` and `key`")
+
     {:ok, _apps} = Application.ensure_all_started(:inets)
+    {:ok, _apps} = Application.ensure_all_started(:ssl)
     struct!(__MODULE__, opts)
+  end
+
+  @doc "What the `nomad` program is given to reach the same Nomad."
+  @spec environment(t()) :: [{String.t(), String.t()}]
+  def environment(nomad) do
+    for {name, value} <- [
+          {"NOMAD_ADDR", nomad.address},
+          {"NOMAD_TOKEN", nomad.token},
+          {"NOMAD_CACERT", nomad.cacert},
+          {"NOMAD_CLIENT_CERT", nomad.cert},
+          {"NOMAD_CLIENT_KEY", nomad.key}
+        ],
+        value != nil,
+        do: {name, value}
   end
 
   @doc "The dispatched jobs of `key` that have not ended, newest first."
@@ -94,6 +124,20 @@ defmodule Forge.Nomad do
     }
   end
 
+  defp secured(%{cacert: nil}), do: []
+
+  defp secured(nomad) do
+    [
+      ssl: [
+        verify: :verify_peer,
+        cacertfile: nomad.cacert,
+        certfile: nomad.cert,
+        keyfile: nomad.key,
+        server_name_indication: @server
+      ]
+    ]
+  end
+
   defp shaped({:ok, _value} = answer), do: answer
   defp shaped({:error, _message} = answer), do: answer
   defp shaped(_other), do: {:error, "Nomad's answer cannot be read"}
@@ -108,7 +152,8 @@ defmodule Forge.Nomad do
         do: {url, headers},
         else: {url, headers, ~c"application/json", JSON.encode!(body)}
 
-    options = [timeout: 10_000, connect_timeout: 2_000, autoredirect: false]
+    options =
+      [timeout: 10_000, connect_timeout: 2_000, autoredirect: false] ++ secured(nomad)
 
     case :httpc.request(method, request, options, body_format: :binary) do
       {:ok, {{_version, 200, _reason}, _headers, answer}} ->

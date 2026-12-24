@@ -5,7 +5,7 @@ defmodule Forge.GuestsLiveTest do
 
       bazel test //host:guests_live_test --test_output=streamed
 
-  It reads Nomad's address and token from `FORGE_GUESTS_ENV` (`/etc/forge/guests.env`), runs the
+  It reads Nomad's address, token and certificates from `FORGE_GUESTS_ENV` (`/etc/forge/guests.env`), runs the
   `nomad` at `FORGE_NOMAD_CLI`, and tries each kernel of `FORGE_GUEST_KERNELS` (`asterinas linux`).
   """
   use ExUnit.Case, async: false
@@ -25,7 +25,10 @@ defmodule Forge.GuestsLiveTest do
     %{
       nomad: [
         address: Map.fetch!(settings, "FORGE_NOMAD_ADDR"),
-        token: Map.fetch!(settings, "FORGE_NOMAD_TOKEN")
+        token: Map.fetch!(settings, "FORGE_NOMAD_TOKEN"),
+        cacert: Map.fetch!(settings, "FORGE_NOMAD_CACERT"),
+        cert: Map.fetch!(settings, "FORGE_NOMAD_CLIENT_CERT"),
+        key: Map.fetch!(settings, "FORGE_NOMAD_CLIENT_KEY")
       ],
       cli: System.get_env("FORGE_NOMAD_CLI", "/usr/local/bin/nomad")
     }
