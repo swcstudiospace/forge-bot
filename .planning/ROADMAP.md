@@ -2,7 +2,7 @@
 
 ## Overview
 
-Wanda starts as a walking skeleton with its two biggest unknowns tested first: can Muse be asked for work through the Session Provider, and does an Asterinas guest run on this server. It then runs a first real session, takes on the full merged agent logic, hosts the owner's plugins, takes over the Omega Prime Space, and is hardened on a Nomad cluster.
+Wanda starts as a walking skeleton with its biggest unknown tested first: does an Asterinas guest run on this server. (A second spike, a Muse round trip through a Session Provider, was dropped when the owner chose Claude Duet to drive the loop.) It then runs a first real session, takes on the full merged agent logic, hosts the owner's plugins, takes over the Omega Prime Space, and is hardened on a Nomad cluster.
 
 ## Milestones
 
@@ -16,7 +16,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 ## Phases
 
 - [x] **Phase 1: Repository, Bazel and merge gates** - A repo where nothing merges unchecked
-- [ ] **Phase 2: Session Provider round trip** - Prove one prompt and reply through Muse
+- [x] **Phase 2: Session Provider round trip** - Dropped: Claude Duet drives the loop (SPEC section 13)
 - [x] **Phase 3: Asterinas guest boot** - Prove the guest on this server
 - [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
 - [x] **Phase 5: Turn state machine** - The merged loop and its invariants
@@ -25,7 +25,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [x] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
 - [x] **Phase 10: Wanda's own machine** - Kata guest per session under Nomad
-- [ ] **Phase 11: Session Provider adapter** - First real task from KanbanOS or the Space
+- [ ] **Phase 11: MCP tool server** - First real task from KanbanOS or the Space, driven by Claude Duet
 - [ ] **Phase 12: Context and compaction** - Sessions longer than the window
 - [ ] **Phase 13: Memory and skills** - Curated memory, session search, safe skills
 - [ ] **Phase 14: Learning review and curator** - Wanda improves its skills
@@ -58,16 +58,9 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 **Plans**: 1 plan (01-01), merged as #2
 
 #### Phase 2: Session Provider round trip
-**Goal**: A recorded, repeatable way for a program to get one Muse reply through the Session Provider or the Space
+**Status**: Dropped by the owner on 24 December 2026. Claude Duet drives the loop and Wanda serves its tools over MCP, so no model provider is needed (SPEC section 13).
 **Depends on**: Phase 1
 **Requirements**: [SPK-01]
-**Success Criteria** (what must be TRUE):
-  1. The reply to a test prompt is received by a program outside Muse
-  2. The steps, limits, latency and usage charged are written down
-  3. The loop mode ("Wanda drives" or "Muse drives") is decided from that evidence
-  4. The provider's source is under version control
-**Plans**: TBD
-**Needs from owner**: access to the provider's source on the Muse machine
 
 #### Phase 3: Asterinas guest boot
 **Goal**: Evidence whether an Asterinas Kata guest works on this server
@@ -151,14 +144,14 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
   3. A guest has no network unless granted
 **Plans**: 1 plan (10-01)
 
-#### Phase 11: Session Provider adapter
-**Goal**: Real model work through the Muse path, behind `Wanda.SessionProvider`
-**Depends on**: Phase 2, Phase 9, Phase 10
+#### Phase 11: MCP tool server
+**Goal**: Claude Duet runs a real task with Wanda's guest and tools over MCP
+**Depends on**: Phase 9, Phase 10
 **Requirements**: [SP-01, SP-02]
 **Success Criteria** (what must be TRUE):
   1. A session created from KanbanOS or the Space completes a small coding task
-  2. Dropping the connection mid-turn resumes without a lost or doubled turn
-  3. The scripted fake adapter passes the same tests
+  2. Dropping the connection mid-call resumes without a lost or doubled tool call
+  3. A scripted MCP client passes the same tests
 **Plans**: TBD
 
 ### 📋 v3.0 Full agent logic (Planned)
@@ -266,7 +259,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 
 #### Phase 22: Space experience
 **Goal**: Phoenix API and Channels, LiveView status page, React server actions calling Wanda
-**Depends on**: Phase 2, Phase 11
+**Depends on**: Phase 11
 **Requirements**: [SP-03]
 **Success Criteria** (what must be TRUE):
   1. The Space shows a running session's progress
@@ -310,7 +303,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 1. Repository, Bazel and merge gates | v1.0 | 1/1 | Complete | 2026-12-23 |
-| 2. Session Provider round trip | v1.0 | 0/TBD | Not started | - |
+| 2. Session Provider round trip | v1.0 | 0/0 | Dropped | 2026-12-24 |
 | 3. Asterinas guest boot | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 4. Core protocol | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 5. Turn state machine | v1.0 | 1/1 | Complete | 2026-12-24 |
@@ -319,7 +312,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 10. Wanda's own machine | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
+| 11. MCP tool server | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |
 | 14. Learning review and curator | v3.0 | 0/TBD | Not started | - |
