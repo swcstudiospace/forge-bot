@@ -224,13 +224,19 @@ fn outbox_path(data_dir: &Path) -> PathBuf {
 }
 
 /// F-46: quarantine corrupt lines instead of bricking the whole outbox.
-fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) {
+/// F-5: a failed quarantine write is an error, never reported as
+/// success — callers must not drop the corrupt lines (the next
+/// `write_entries` would overwrite the only copy) until they are
+/// preserved here.
+fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) -> Result<()> {
     if lines.is_empty() {
-        return;
+        return Ok(());
     }
     let p = data_dir.join(format!("{name}.corrupt.{}", lock_token()));
-    let _ = std::fs::write(&p, lines.join("\n"));
+    std::fs::write(&p, lines.join("\n"))
+        .with_context(|| format!("quarantine {} corrupt line(s) to {}", lines.len(), p.display()))?;
     eprintln!("outbox: quarantined {} corrupt line(s) to {}", lines.len(), p.display());
+    Ok(())
 }
 
 /// F-59: split raw bytes into lossy lines, so one non-UTF-8 corrupt line
@@ -243,7 +249,7 @@ fn lossy_lines(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Vec<OutboxEntry> {
+fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Vec<OutboxEntry>> {
     let mut out = Vec::new();
     let mut bad: Vec<String> = Vec::new();
     for line in lossy_lines(bytes) {
@@ -256,14 +262,14 @@ fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Vec<OutboxE
         }
     }
     let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
-    quarantine(data_dir, name, &refs);
-    out
+    quarantine(data_dir, name, &refs)?;
+    Ok(out)
 }
 
 fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
     let path = outbox_path(data_dir);
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(parse_entries_lossy(data_dir, "outbox.jsonl", &bytes)),
+        Ok(bytes) => parse_entries_lossy(data_dir, "outbox.jsonl", &bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -583,11 +589,7 @@ fn spill_path(data_dir: &Path) -> PathBuf {
 
 fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
     match std::fs::read(spill_path(data_dir)) {
-        Ok(bytes) => Ok(parse_entries_lossy(
-            data_dir,
-            "outbox-spill.jsonl",
-            &bytes,
-        )),
+        Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -756,10 +758,29 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     }
     let bytes = std::fs::read(claim)?;
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(spill)?;
+    // F-4: terminate a partial final line in the existing spill (and
+    // the restored tail below) with a newline boundary, so the next
+    // append cannot splice two entries into one corrupt JSON line.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let len = f.metadata()?.len();
+        if len > 0 {
+            f.seek(SeekFrom::Start(len - 1))?;
+            let mut last = [0u8; 1];
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                f.write_all(b"\n")?;
+            }
+        }
+    }
     f.write_all(&bytes)?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        f.write_all(b"\n")?;
+    }
     f.sync_all()?;
     let _ = std::fs::remove_file(claim);
     Ok(())
@@ -791,16 +812,17 @@ fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_claim_entries(data_dir: &Path, claim: &Path) -> Vec<OutboxEntry> {
+fn read_claim_entries(data_dir: &Path, claim: &Path) -> Result<Vec<OutboxEntry>> {
     match std::fs::read(claim) {
         Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
     }
 }
 
 /// F-87: entries stranded in orphan claims, excluding any already
 /// merged into `entries` (crash after persist, before claim unlink).
-fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Vec<OutboxEntry> {
+fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<Vec<OutboxEntry>> {
     // F-105/F-106: multiset dedup on verdict+status+log_index+attempts
     // (seq differs after merge: claims carry spill seq=0). Each known
     // entry absorbs at most one claim copy, so legitimate duplicate
@@ -820,7 +842,7 @@ fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Vec<OutboxE
     }
     let mut out = Vec::new();
     for claim in orphan_claim_files(data_dir) {
-        for e in read_claim_entries(data_dir, &claim) {
+        for e in read_claim_entries(data_dir, &claim)? {
             let k = key_of(&e);
             match known.get_mut(&k) {
                 Some(c) if *c > 0 => *c -= 1,
@@ -828,7 +850,7 @@ fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Vec<OutboxE
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// F-87 startup sweep: fold orphan claims into `entries`, persist under
@@ -843,7 +865,7 @@ fn sweep_orphan_claims(
     if claims.is_empty() {
         return Ok(());
     }
-    let mut fresh = orphan_claim_entries(data_dir, entries);
+    let mut fresh = orphan_claim_entries(data_dir, entries)?;
     if !fresh.is_empty() {
         for e in fresh.iter_mut() {
             e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
@@ -878,7 +900,13 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
             Err(e) => return Err(e.into()),
         }
         match std::fs::read(&claim) {
-            Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
+            Ok(bytes) => match parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = restore_claim_locked(&claim, &spill);
+                    return Err(e);
+                }
+            },
             Err(e) => {
                 // F-59: restore the claim on any merge error.
                 let _ = restore_claim_locked(&claim, &spill);
@@ -1102,7 +1130,7 @@ async fn main() -> Result<()> {
             let mut entries = read_entries(&data_dir)?;
             entries.extend(read_spill_entries(&data_dir)?);
             // F-87: count orphan-claim entries recovered on next flush.
-            entries.extend(orphan_claim_entries(&data_dir, &entries));
+            entries.extend(orphan_claim_entries(&data_dir, &entries)?);
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())
@@ -1308,7 +1336,36 @@ async fn main() -> Result<()> {
                         };
                         certified_full && verify_chain(&agent, &canister, index).await?
                     } else {
-                        verify_chain(&agent, &canister, index).await?
+                        // F-1: bind findings_hash inside consensus for
+                        // the first window (`verify_attestation_bounded`),
+                        // not only against the uncertified readback above;
+                        // range windows then chain to the tip root.
+                        let (cnt, snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
+                        let certified_bounded = if index >= cnt {
+                            false
+                        } else {
+                            let end = (index + 100).min(cnt);
+                            let end_root = if end == cnt {
+                                snap_root.clone()
+                            } else {
+                                let b = agent
+                                    .query(&canister, "get_attestation")
+                                    .with_arg(Encode!(&(end - 1))?)
+                                    .call()
+                                    .await?;
+                                match Decode!(b.as_slice(), Option<Attestation>)? {
+                                    Some(x) => x.entry_hash,
+                                    None => String::new(),
+                                }
+                            };
+                            let b = agent
+                                .update(&canister, "verify_attestation_bounded")
+                                .with_arg(Encode!(&index, &findings_hash, &end, &end_root)?)
+                                .call_and_wait()
+                                .await?;
+                            Decode!(b.as_slice(), bool)?
+                        };
+                        certified_bounded && verify_chain(&agent, &canister, index).await?
                     };
                     println!("verify_attestation (certified update call): {ok}");
                     if !ok {

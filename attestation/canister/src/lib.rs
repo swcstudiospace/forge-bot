@@ -306,6 +306,23 @@ fn dedup_key(input: &AttestationInput, attested_by: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// True iff `entry` is the stored form of the submission `key` names.
+fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
+    entry.log_index != u64::MAX && dedup_key(&entry_input(entry), &entry.attested_by) == key
+}
+
+/// Index of the tip entry if it is an orphaned duplicate of `key`: a
+/// prior `attest` trapped after LOG/ROOT/COUNT but before DEDUP and
+/// REVIEWER_COUNTS, so a retry dedup-misses yet must converge to the
+/// orphan instead of appending the same verdict again.
+fn orphan_tip_index(key: &str) -> Option<u64> {
+    LOG.with(|l| {
+        l.borrow().iter().next_back().and_then(|(k, v)| {
+            (is_valid_stored_entry(k, &v) && entry_matches_dedup_key(&v, key)).then_some(k)
+        })
+    })
+}
+
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 thread_local! {
@@ -379,33 +396,61 @@ fn publish_root() {
 /// index is never reused over a surviving entry; ROOT re-derives from
 /// the tip `entry_hash` so a short/corrupt ROOT cannot permanently
 /// diverge `log_root` from the chain tip.
+fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
+    entry.log_index == idx
+}
+
+/// Last valid entry, scanning down from the tip. A corrupt tip record
+/// (the `u64::MAX` sentinel) must not hide earlier valid entries.
+fn last_valid_entry() -> Option<(u64, Attestation)> {
+    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k))?;
+    let mut idx = tip;
+    loop {
+        if let Some(e) = LOG.with(|l| l.borrow().get(&idx)) {
+            if is_valid_stored_entry(idx, &e) {
+                return Some((idx, e));
+            }
+        }
+        if idx == 0 {
+            return None;
+        }
+        idx -= 1;
+    }
+}
+
+/// COUNT/ROOT derived from the last valid entry; the genesis reset
+/// applies only to a truly empty log (no valid entry at all).
+fn reconcile_target(
+    last_valid: Option<&(u64, Attestation)>,
+    current: [u8; 32],
+) -> (u64, [u8; 32]) {
+    match last_valid {
+        Some((idx, entry)) => {
+            let root = hex::decode(&entry.entry_hash)
+                .ok()
+                .filter(|b| b.len() == 32)
+                .map(|b| {
+                    let mut a = [0u8; 32];
+                    a.copy_from_slice(&b);
+                    a
+                })
+                .unwrap_or(current);
+            (idx.saturating_add(1), root)
+        }
+        None => (0, genesis_root()),
+    }
+}
+
 fn reconcile_state() {
-    let tip: Option<(u64, Attestation)> =
-        LOG.with(|l| l.borrow().iter().next_back().map(|(k, v)| (k, v)));
-    match tip {
-        Some((idx, entry)) if entry.log_index != u64::MAX => {
-            let want_count = idx.saturating_add(1);
-            if COUNT.with(|c| *c.borrow().get()) != want_count {
-                COUNT.with(|c| {
-                    c.borrow_mut().set(want_count).expect("reconcile count");
-                });
-            }
-            if let Ok(bytes) = hex::decode(&entry.entry_hash) {
-                if bytes.len() == 32 && current_root().as_slice() != bytes.as_slice() {
-                    ROOT.with(|r| {
-                        r.borrow_mut().set(bytes).expect("reconcile root");
-                    });
-                }
-            }
-        }
-        _ => {
-            if COUNT.with(|c| *c.borrow().get()) != 0 {
-                COUNT.with(|c| c.borrow_mut().set(0).expect("reconcile count"));
-            }
-            if current_root() != genesis_root() {
-                let _ = ROOT.with(|r| r.borrow_mut().set(genesis_root().to_vec()));
-            }
-        }
+    let last_valid = last_valid_entry();
+    let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
+    if COUNT.with(|c| *c.borrow().get()) != want_count {
+        COUNT.with(|c| {
+            c.borrow_mut().set(want_count).expect("reconcile count");
+        });
+    }
+    if current_root() != want_root {
+        let _ = ROOT.with(|r| r.borrow_mut().set(want_root.to_vec()));
     }
 }
 
@@ -456,6 +501,28 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
         publish_root();
         return existing;
+    }
+    // F-116 follow-up: a prior attempt may have trapped after LOG/ROOT/
+    // COUNT but before DEDUP/REVIEWER_COUNTS, leaving an orphaned tip
+    // entry this retry cannot dedup-hit. Adopt it (healing DEDUP and
+    // the reviewer quota, neither of which ran for the orphan) instead
+    // of appending the identical verdict again.
+    reconcile_state();
+    if let Some(orphan_idx) = orphan_tip_index(&key) {
+        let orphan_reviewer_count =
+            REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
+        DEDUP.with(|d| {
+            d.borrow_mut()
+                .insert(key, orphan_idx)
+                .expect("persist dedup index");
+        });
+        REVIEWER_COUNTS.with(|m| {
+            m.borrow_mut()
+                .insert(attested_by.clone(), orphan_reviewer_count + 1)
+                .expect("persist reviewer count");
+        });
+        publish_root();
+        return orphan_idx;
     }
     if global_cap_exceeded(COUNT.with(|c| *c.borrow().get())) {
         panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
@@ -1091,5 +1158,38 @@ mod tests {
         let forged = Attestation::from_input(&input, 0, 100, "aaaaa-aa".to_string(), prev_hash, hex::encode(h));
         assert!(recompute_entry(&forged, &genesis_root()).is_none());
         assert!(!suffix_reaches_root(&[forged.clone()], genesis_root(), &forged.entry_hash));
+    }
+
+    #[test]
+    fn corrupt_tip_reconciles_to_last_valid_not_genesis() {
+        // F-2: a corrupt tip (u64::MAX sentinel) is not a valid entry;
+        // COUNT/ROOT derive from the last valid entry, genesis only
+        // when no valid entry exists at all.
+        let e0 = record_at(0, 100, genesis_root());
+        let e1 = record_at(1, 200, root_of(&e0));
+        let mut sentinel = e1.clone();
+        sentinel.log_index = u64::MAX;
+        assert!(!is_valid_stored_entry(2, &sentinel));
+        assert!(is_valid_stored_entry(1, &e1));
+        let (count, root) = reconcile_target(Some(&(1, e1.clone())), genesis_root());
+        assert_eq!(count, 2);
+        assert_eq!(root, root_of(&e1));
+        let (count0, root0) = reconcile_target(None, root_of(&e1));
+        assert_eq!((count0, root0), (0, genesis_root()));
+    }
+
+    #[test]
+    fn orphan_tip_entry_matches_dedup_key() {
+        // F-3: the retry of a trapped-after-LOG attempt must recognize
+        // the orphaned tip entry by its dedup key, not re-append it.
+        let e0 = record_at(0, 100, genesis_root());
+        let key = dedup_key(&sample(), &sample().reviewer_principal);
+        assert!(entry_matches_dedup_key(&e0, &key));
+        let mut tampered = e0.clone();
+        tampered.score = "5/5".to_string();
+        assert!(!entry_matches_dedup_key(&tampered, &key));
+        let mut sentinel = e0.clone();
+        sentinel.log_index = u64::MAX;
+        assert!(!entry_matches_dedup_key(&sentinel, &key));
     }
 }
