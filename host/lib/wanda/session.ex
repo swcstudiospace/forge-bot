@@ -279,9 +279,12 @@ defmodule Wanda.Session do
       {:ok, [%{type: "error", body: %{"reason" => "unknown_call"}}], core}
       when type == "hook.result" ->
         state = %{state | core: core}
+        retry = refused_stop(state, body)
 
-        if state.pending_hook do
-          drive(%{state | pending_hook: nil}, [{"hook.result", refused_stop(state, body)} | events])
+        # The pending hook is kept for the retry, so its id survives a second refusal; a
+        # retry that is already the canonical stop shape would only be refused again.
+        if retry != body do
+          drive(state, [{"hook.result", retry} | events])
         else
           Logger.warning("session #{state.id}: a hook answer came too late and was dropped")
           drive(state, events)
@@ -310,24 +313,29 @@ defmodule Wanda.Session do
 
   defp refused(state, "hook.result", body, _reason, events) do
     Logger.warning("session #{state.id}: the core refused a hook answer, answering as stopped")
-    drive(%{state | pending_hook: nil}, [{"hook.result", refused_stop(state, body)} | events])
+    retry = refused_stop(state, body)
+    if retry == body, do: drive(state, events), else: drive(state, [{"hook.result", retry} | events])
   end
 
-  # A stop answer in the shape the pending point takes. The id is taken from the hook that
-  # is pending, and a body id is used only when that point expects one (`before_tool`): an
-  # id sent to `before_model` or `stop` is refused as unknown, and copied blindly from a
-  # refused body it may be refused again and again.
+  # A stop answer in the shape the pending point takes. The id is the pending hook's own,
+  # carried through the retry by keeping `pending_hook` set; the refused event body supplies
+  # it only when no hook is pending. An id is sent only where the point expects one
+  # (`before_tool`): one sent to `before_model` or `stop` is refused as unknown.
   defp refused_stop(state, body) do
     {point, pending_id} =
       case state.pending_hook do
+        {point, id, _token} -> {point, id}
         {point, id} -> {point, id}
         _other -> {nil, nil}
       end
 
     id =
-      if point == :before_tool and valid_id?(pending_id),
-        do: pending_id,
-        else: if(point == :before_tool and valid_id?(body["id"]), do: body["id"], else: nil)
+      cond do
+        point == :before_tool and valid_id?(pending_id) -> pending_id
+        point == :before_tool and valid_id?(body["id"]) -> body["id"]
+        is_nil(point) and valid_id?(body["id"]) -> body["id"]
+        true -> nil
+      end
 
     stop = %{"stop" => true}
     if id, do: Map.put(stop, "id", id), else: stop
@@ -385,7 +393,7 @@ defmodule Wanda.Session do
     %{hooks: {hooks, opts}} = state.config
     call = if point == "before_tool", do: request(body)
     point = Map.fetch!(@points, point)
-    meta = {point, body["id"]}
+    meta = {point, body["id"], make_ref()}
     state = %{state | pending_hook: meta}
     {start_task(state, :hook, meta, fn -> hooks.invoke(point, call, opts) end), []}
   end
@@ -539,7 +547,7 @@ defmodule Wanda.Session do
   defp finished(:approval, id, answer, state),
     do: drive(state, [{"approval.answer", %{"id" => id, "approved" => answer == true}}])
 
-  defp finished(:hook, {point, id}, answer, state) do
+  defp finished(:hook, {point, id, token}, answer, state) do
     body =
       case answer do
         :cont ->
@@ -556,7 +564,7 @@ defmodule Wanda.Session do
 
     # The core takes an answer about a call only under that call's id.
     body = if point == :before_tool and id, do: Map.put(body, "id", id), else: body
-    sent = {point, id}
+    sent = {point, id, token}
     state = drive(%{state | pending_hook: sent}, [{"hook.result", body}])
     # The answer is spent once the core has taken it, unless a newer hook has taken its
     # place meanwhile: a stale pending id must never shape a later point's answer.
@@ -565,6 +573,9 @@ defmodule Wanda.Session do
 
   # A hook task started by any other shape of meta answers as the point it names, with no
   # call id unless the meta is the id itself.
+  defp finished(:hook, {point, id}, answer, state),
+    do: finished(:hook, {point, id, make_ref()}, answer, state)
+
   defp finished(:hook, id, answer, state) when is_binary(id),
     do: finished(:hook, {:before_tool, id}, answer, state)
 

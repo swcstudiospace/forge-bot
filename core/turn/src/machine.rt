@@ -607,7 +607,6 @@ impl Machine {
         let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
-                // `plan` settled every call of a tool that is not configured.
                 if let Some(tool) = self.tool(&slot.call.name) {
                     if repeated {
                         slot.state = State::Done(Status::NotExecuted(Why::Repeated));
@@ -616,6 +615,8 @@ impl Machine {
                     } else if matches!(self.verdict(tool), Decision::Deny) {
                         slot.state = State::Done(Status::NotExecuted(Why::Denied));
                     }
+                } else {
+                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
                 }
             }
         }
@@ -695,7 +696,9 @@ impl Machine {
                     }
                     None => None,
                 };
-                if let Some((read, verdict, ends)) = judged {
+                if judged.is_none() {
+                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
+                } else if let Some((read, verdict, ends)) = judged {
                     if matches!(verdict, Decision::Deny) {
                         // The mode changed after the batch was judged.
                         slot.state = State::Done(Status::NotExecuted(Why::Denied));
