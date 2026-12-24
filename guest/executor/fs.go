@@ -404,33 +404,20 @@ func (s *Server) expect(ctx context.Context, path, hash string) (fs.FileInfo, *o
 	return info, nil
 }
 
-// keep gives staged the mode of the file that it replaces, and its owner when running as root. old is
-// nil for a new file. The mode is set whatever the process's mask takes from a new one.
+// keep gives staged the permissions of the file that it replaces, and its owner when running as root.
+// old is nil for a new file. The set-id bits are never kept: the content is new, and a set-id program
+// must not run what the model wrote. The mode is set whatever the process's mask takes from a new one.
 func keep(staged *os.File, old fs.FileInfo) error {
 	if old == nil {
 		return staged.Chmod(0o644)
 	}
-	mode := old.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
-	was := old.Sys().(*syscall.Stat_t)
-	// Before the mode, as a change of owner clears the set-id bits.
 	if os.Geteuid() == 0 {
+		was := old.Sys().(*syscall.Stat_t)
 		if err := staged.Chown(int(was.Uid), int(was.Gid)); err != nil {
 			log.Printf("the owner of a file was not kept: %v", err)
 		}
 	}
-	info, err := staged.Stat()
-	if err != nil {
-		return err
-	}
-	// A set-id bit must not pass to a user or group that did not have it.
-	now := info.Sys().(*syscall.Stat_t)
-	if now.Uid != was.Uid {
-		mode &^= fs.ModeSetuid
-	}
-	if now.Gid != was.Gid {
-		mode &^= fs.ModeSetgid
-	}
-	return staged.Chmod(mode)
+	return staged.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSticky))
 }
 
 // sweep removes the staging files that an executor which was killed in a write left in the tree. It

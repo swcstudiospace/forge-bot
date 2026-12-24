@@ -217,19 +217,19 @@ func TestAWriteThatHappenedIsAnsweredThoughItsDirectoryIsNotSynced(t *testing.T)
 	}
 }
 
-func TestAReplacedFileKeepsItsModeBits(t *testing.T) {
+func TestAReplacedFileKeepsItsModeButNoSetIDBit(t *testing.T) {
 	h := greeted(t)
 	file(t, h.dir, "a", "old")
 	path := filepath.Join(h.dir, "a")
-	mode := 0o750 | fs.ModeSetgid | fs.ModeSticky
-	if err := os.Chmod(path, mode); err != nil {
+	kept := 0o750 | fs.ModeSticky
+	if err := os.Chmod(path, kept|fs.ModeSetuid|fs.ModeSetgid); err != nil {
 		t.Fatal(err)
 	}
 	r, _, _ := h.ask("w", "write", map[string]any{
 		"path": "a", "expect_hash": hashOf("old"), "data_b64": base64.StdEncoding.EncodeToString([]byte("new")),
 	})
 	result[writeResult](t, r)
-	if info, err := os.Stat(path); err != nil || info.Mode() != mode {
+	if info, err := os.Stat(path); err != nil || info.Mode() != kept {
 		t.Fatalf("%v %v", info.Mode(), err)
 	}
 }
