@@ -95,7 +95,11 @@ def load_off_corpus(path=None) -> list:
             raise RuntimeError(
                 f"off corpus {corpus_path} exists but is not a file")
         return []
-    data = json.loads(corpus_path.read_text())
+    try:
+        text = corpus_path.read_text()
+    except UnicodeDecodeError as e:
+        raise RuntimeError(f"off corpus {corpus_path} is not valid UTF-8: {e}") from e
+    data = json.loads(text)
     if not isinstance(data, list):
         raise RuntimeError(f"off corpus {corpus_path} must contain a JSON list")
     return data

@@ -182,7 +182,7 @@ fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     }
 }
 
-async fn connect(db_path: &str) -> Result<(CognitiveNexus, HostWriterLock)> {
+async fn connect(db_path: &str) -> Result<(HostWriterLock, CognitiveNexus)> {
     // Atomically acquire the single-writer lock BEFORE opening and
     // return its guard so the caller holds it for the whole command;
     // a check-then-open with no lock held across the open would let
@@ -215,7 +215,10 @@ async fn connect(db_path: &str) -> Result<(CognitiveNexus, HostWriterLock)> {
         },
     )
     .await?;
-    Ok((CognitiveNexus::connect(Arc::new(db)).await?, lock_guard))
+    // Lock guard first in the tuple so callers bind it first and it
+    // drops last (reverse-declaration drop order): nexus/DB close
+    // before the writer lockfile is removed.
+    Ok((lock_guard, CognitiveNexus::connect(Arc::new(db)).await?))
 }
 
 fn arg(args: &[String], name: &str) -> Result<String> {
@@ -248,7 +251,7 @@ async fn main() -> Result<()> {
     match cmd {
         "bootstrap" => {
             let db = arg(&args, "--db")?;
-            let (nexus, _host_lock) = connect(&db).await?;
+            let (_host_lock, nexus) = connect(&db).await?;
             nexus
                 .install_and_activate(
                     &[("bundled", COGNITIVE_MEMORY), ("bundled", GENERAL_DOMAIN)],
@@ -314,7 +317,7 @@ async fn main() -> Result<()> {
             let short = arg(&args, "--principal")?;
             validate_principal(&short, &["forge", "cosmo", "ove"], "--principal")?;
             let actor = arg(&args, "--actor")?;
-            let (nexus, _host_lock) = connect(&db).await?;
+            let (_host_lock, nexus) = connect(&db).await?;
             let binding = nexus
                 .governance()
                 .create_binding(
@@ -346,7 +349,7 @@ async fn main() -> Result<()> {
             validate_principal(&as_who, &["system", "forge", "cosmo", "ove"], "--as")?;
             let file = arg(&args, "--file")?;
             let statement = std::fs::read_to_string(&file)?;
-            let (nexus, _host_lock) = connect(&db).await?;
+            let (_host_lock, nexus) = connect(&db).await?;
             let session = if as_who == "system" {
                 nexus.system_session()
             } else {
