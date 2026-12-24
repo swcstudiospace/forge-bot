@@ -2,7 +2,7 @@
 
 One bot that rebuilds Omega Prime from the ground up and merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. Rattle core, Erlang/OTP and Elixir host, Bazel, and a guest machine of its own for tool calls.
 
-**Status:** Phase 9 of 25. A scripted session reads, searches and edits a tree and runs commands and background jobs through the Rattle core, the Elixir host and its journal, and the Go executor, and survives being killed. The core decides what each call may do: external actions ask or are refused, plan mode only reads, and the operator can be asked a question. There is no real model yet, and no guest machine: commands run on the host's own.
+**Status:** Phase 9 of 25. A scripted session reads, searches and edits a tree and runs commands and background jobs through the Rattle core, the Elixir host and its journal, and the Go executor, and survives being killed. The core decides what each call may do: external actions ask or are refused, plan mode only reads, and the operator can be asked a question. There is no real model yet. Asterinas and Linux guests run under Kata on the target server in a spike, but Forge does not use a guest yet: commands run on the host's own machine.
 
 ## Build and test
 

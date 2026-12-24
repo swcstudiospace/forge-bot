@@ -17,7 +17,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 
 - [x] **Phase 1: Repository, Bazel and merge gates** - A repo where nothing merges unchecked
 - [ ] **Phase 2: Session Provider round trip** - Prove one prompt and reply through Muse
-- [ ] **Phase 3: Asterinas guest boot** - Prove the guest on this server
+- [x] **Phase 3: Asterinas guest boot** - Prove the guest on this server
 - [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
 - [x] **Phase 5: Turn state machine** - The merged loop and its invariants
 - [x] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
@@ -77,8 +77,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. A pinned Asterinas Kata release boots and runs shell, Git and Python, or the failure is recorded
   2. The same test passes with the Linux guest kernel
   3. Start, stop, exec and two guests at once are tried and recorded
-**Plans**: TBD
-**Needs from owner**: permission to install Kata on the server
+**Plans**: 1 plan (03-01)
 
 #### Phase 4: Core protocol
 **Goal**: The Rattle core reads and writes versioned frames
@@ -313,7 +312,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 |-------|-----------|----------------|--------|-----------|
 | 1. Repository, Bazel and merge gates | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 2. Session Provider round trip | v1.0 | 0/TBD | Not started | - |
-| 3. Asterinas guest boot | v1.0 | 0/TBD | Not started | - |
+| 3. Asterinas guest boot | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 4. Core protocol | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 5. Turn state machine | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 6. OTP host and journal | v1.0 | 1/1 | Complete | 2026-12-24 |
