@@ -65,6 +65,8 @@ type outputFrame struct {
 	Type string `json:"type"`
 	Seq  uint64 `json:"seq"`
 	Data []byte `json:"data_b64"`
+	// Where Data starts in its stream. Only the output of a job has it.
+	Offset int64 `json:"offset,omitempty"`
 }
 
 // outputs numbers the frames of one request in the order they are written.
@@ -120,7 +122,51 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 		return nil, failure
 	}
 
-	cwd := request.Cwd
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, errTimeout)
+	defer cancel()
+	prepared, failure := s.prepare(ctx, request.Argv, request.Cwd, request.Env)
+	if failure != nil {
+		return nil, failure
+	}
+	defer prepared.release()
+	command := prepared.command
+
+	to := &outputs{id: id, out: s.out}
+	stdout := &stream{to: to, name: "stdout", remaining: limit}
+	stderr := &stream{to: to, name: "stderr", remaining: limit}
+	command.Stdout, command.Stderr = stdout, stderr
+
+	ended := func(result execResult) (any, *opError) {
+		to.mu.Lock()
+		defer to.mu.Unlock()
+		to.closed = true
+		result.StdoutTruncated, result.StderrTruncated = stdout.truncated, stderr.truncated
+		return result, nil
+	}
+
+	if err := command.Start(); err != nil {
+		if ctx.Err() != nil {
+			return ended(cut(ctx, execResult{ExitCode: -1}))
+		}
+		return nil, fail("exec_failed", "the command could not be started: "+reason(err))
+	}
+	result, failure := prepared.wait(ctx)
+	if failure != nil {
+		return nil, failure
+	}
+	return ended(result)
+}
+
+// prepared is a command that is ready to be started, and what has to be let go afterwards.
+type prepared struct {
+	command *exec.Cmd
+	mark    string
+	release func()
+}
+
+// prepare sets a command up to run in a session of its own, in a directory of the tree, with an
+// environment built for it. When ctx ends, every process that it started is killed.
+func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map[string]string) (*prepared, *opError) {
 	if cwd == "" {
 		cwd = "."
 	}
@@ -132,19 +178,16 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 	if err != nil {
 		return nil, classify(err)
 	}
-	defer directory.Close()
-
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, errTimeout)
-	defer cancel()
-
-	command := exec.CommandContext(ctx, request.Argv[0], request.Argv[1:]...)
-	// The directory that was checked, whatever its name leads to by now.
-	command.Dir = fmt.Sprintf("/proc/self/fd/%d", directory.Fd())
 	mark, err := requestMark()
 	if err != nil {
+		directory.Close()
 		return nil, fail("internal", "no random bytes")
 	}
-	command.Env = append(s.environment(request.Env), mark)
+
+	command := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// The directory that was checked, whatever its name leads to by now.
+	command.Dir = fmt.Sprintf("/proc/self/fd/%d", directory.Fd())
+	command.Env = append(s.environment(env), mark)
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	command.WaitDelay = outputGrace
 	command.Cancel = func() error {
@@ -153,69 +196,64 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 		}
 		return killAll(command.Process.Pid, mark)
 	}
+	return &prepared{command: command, mark: mark, release: func() { directory.Close() }}, nil
+}
 
-	to := &outputs{id: id, out: s.out}
-	stdout := &stream{to: to, name: "stdout", remaining: limit}
-	stderr := &stream{to: to, name: "stderr", remaining: limit}
-	command.Stdout, command.Stderr = stdout, stderr
+// wait waits for a started command, ends what it left running and says how it ended.
+func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
+	err := p.command.Wait()
+	_ = killAll(p.command.Process.Pid, p.mark)
 
-	ended := func(result execResult) (any, *opError) {
-		// A command that exited by itself was neither: a kill leaves no exit code.
-		if result.ExitCode < 0 && ctx.Err() != nil {
-			result.TimedOut = errors.Is(context.Cause(ctx), errTimeout)
-			result.Killed = !result.TimedOut
-		}
-		to.mu.Lock()
-		defer to.mu.Unlock()
-		to.closed = true
-		result.StdoutTruncated, result.StderrTruncated = stdout.truncated, stderr.truncated
-		return result, nil
-	}
-
-	if err := command.Start(); err != nil {
-		if ctx.Err() != nil {
-			return ended(execResult{ExitCode: -1})
-		}
-		return nil, fail("exec_failed", "the command could not be started: "+reason(err))
-	}
-	err = command.Wait()
-	// What the command left running is ended with it.
-	_ = killAll(command.Process.Pid, mark)
-
-	state := command.ProcessState
+	state := p.command.ProcessState
 	if state == nil {
-		return nil, fail("internal", "the command's end was lost: "+reason(err))
+		return execResult{}, fail("internal", "the command's end was lost: "+reason(err))
 	}
 	result := execResult{ExitCode: state.ExitCode()}
 	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		result.Signal = status.Signal().String()
 	}
-	return ended(result)
+	return cut(ctx, result), nil
 }
 
-func (r *execRequest) check() (time.Duration, int, *opError) {
+// cut marks a command that ran out of time or was killed. One that exited by itself was neither: a
+// kill leaves no exit code.
+func cut(ctx context.Context, result execResult) execResult {
+	if result.ExitCode < 0 && ctx.Err() != nil {
+		result.TimedOut = errors.Is(context.Cause(ctx), errTimeout)
+		result.Killed = !result.TimedOut
+	}
+	return result
+}
+
+func checkCommand(argv []string, env map[string]string) *opError {
 	size := 0
-	for _, argument := range r.Argv {
+	for _, argument := range argv {
 		if strings.ContainsRune(argument, 0) {
-			return 0, 0, fail("bad_request", "an argument holds a null byte")
+			return fail("bad_request", "an argument holds a null byte")
 		}
 		size += len(argument) + 1
 	}
-	if len(r.Argv) == 0 || r.Argv[0] == "" || len(r.Argv) > maxArgs || size > maxArgvBytes {
-		return 0, 0, fail("bad_request", "argv is empty or too long")
+	if len(argv) == 0 || argv[0] == "" || len(argv) > maxArgs || size > maxArgvBytes {
+		return fail("bad_request", "argv is empty or too long")
 	}
 
 	size = 0
-	for name, value := range r.Env {
+	for name, value := range env {
 		if !envName.MatchString(name) || strings.ContainsRune(value, 0) {
-			return 0, 0, fail("bad_request", "env holds a name or a value that cannot be set")
+			return fail("bad_request", "env holds a name or a value that cannot be set")
 		}
 		size += len(name) + len(value) + 2
 	}
-	if len(r.Env) > maxEnv || size > maxEnvBytes {
-		return 0, 0, fail("bad_request", "env is too large")
+	if len(env) > maxEnv || size > maxEnvBytes {
+		return fail("bad_request", "env is too large")
 	}
+	return nil
+}
 
+func (r *execRequest) check() (time.Duration, int, *opError) {
+	if failure := checkCommand(r.Argv, r.Env); failure != nil {
+		return 0, 0, failure
+	}
 	if r.TimeoutMS < 0 || r.TimeoutMS > maxTimeout.Milliseconds() {
 		return 0, 0, fail("bad_request", "timeout_ms is out of range")
 	}

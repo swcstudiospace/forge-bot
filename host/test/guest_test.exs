@@ -65,39 +65,23 @@ defmodule Forge.GuestTest do
     end)
   end
 
-  test "a file is made, read and edited, only where the text is there once", context do
-    assert run(context, "edit", %{"path" => "a/b.txt", "old" => "", "new" => "one two one"}) ==
-             {:ok, %{"path" => "a/b.txt", "size" => 11}}
+  test "a file is made and read, and a read is cut at whole lines", context do
+    assert {:ok, %{"path" => "a/b.txt", "total_lines" => 1, "shown" => [[1, 1]]}} =
+             run(context, "edit", %{"path" => "a/b.txt", "old" => "", "new" => "one two one"})
 
     assert {:error, "conflict: " <> _} =
              run(context, "edit", %{"path" => "a/b.txt", "old" => "", "new" => "over"})
 
-    assert {:ok, %{"content" => "one two one", "size" => 11, "truncated" => false}} =
+    assert {:ok, %{"content" => "1:one two one\n", "truncated" => false}} =
              run(context, "read", %{"path" => "a/b.txt"})
 
-    assert run(context, "edit", %{"path" => "a/b.txt", "old" => "one", "new" => "1"}) ==
-             {:error, "old is in the file more than once"}
+    line = String.duplicate("é", 500) <> "\n"
+    File.write!(Path.join(context.tree, "long"), String.duplicate(line, 1_000))
 
-    assert run(context, "edit", %{"path" => "a/b.txt", "old" => "three", "new" => "3"}) ==
-             {:error, "old is not in the file"}
-
-    assert {:ok, _} = run(context, "edit", %{"path" => "a/b.txt", "old" => "two", "new" => "2"})
-    assert File.read!(Path.join(context.tree, "a/b.txt")) == "one 2 one"
-
-    File.write!(Path.join(context.tree, "overlap"), "aaa")
-
-    assert run(context, "edit", %{"path" => "overlap", "old" => "aa", "new" => "b"}) ==
-             {:error, "old is in the file more than once"}
-  end
-
-  test "a read is cut at a whole character, and a file that is not text is refused", context do
-    File.write!(Path.join(context.tree, "long"), ["a", String.duplicate("é", 200_000)])
-
-    assert {:ok, %{"content" => content, "truncated" => true}} =
+    assert {:ok, %{"total_lines" => 1_000, "truncated" => true, "shown" => [[1, last]]}} =
              run(context, "read", %{"path" => "long"})
 
-    assert String.valid?(content)
-    assert byte_size(content) == 262_143
+    assert last == div(262_144, byte_size(line))
 
     File.write!(Path.join(context.tree, "bytes"), <<0, 159, 146, 150>>)
     assert run(context, "read", %{"path" => "bytes"}) == {:error, "the file is not text"}
@@ -168,6 +152,31 @@ defmodule Forge.GuestTest do
     assert {:ok, _} = run(context, "shell", %{"command" => "true"})
   end
 
+  test "a job started for a caller that has gone is ended", context do
+    command = "echo $$ > pid; exec sleep 100"
+    fields = %{"argv" => ["/bin/sh", "-c", command]}
+
+    # The caller is gone before its request reaches the guest, so nobody can learn the job's id.
+    :sys.suspend(context.guest)
+    {caller, monitor} = spawn_monitor(fn -> Guest.request(context.guest, "job_start", fields) end)
+
+    eventually(fn ->
+      match?({:messages, [_ | _]}, Process.info(context.guest, :messages))
+    end)
+
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}
+    :sys.resume(context.guest)
+
+    # Nothing is left of it, whether the kill came before the command started or after.
+    assert {:ok, _} = run(context, "shell", %{"command" => "sleep 0.5"})
+
+    case File.read(Path.join(context.tree, "pid")) do
+      {:ok, pid} -> eventually(fn -> not running?(String.trim(pid)) end)
+      {:error, :enoent} -> :ok
+    end
+  end
+
   @tag :capture_log
   test "when the executor dies, its callers are told and the guest stops", context do
     {:os_pid, executor} = Port.info(:sys.get_state(context.guest).port, :os_pid)
@@ -198,7 +207,7 @@ defmodule Forge.GuestTest do
       )
       |> Enum.map(fn {:ok, answer} -> answer end)
 
-    assert Enum.all?(answers, &match?({:ok, %{"size" => 200_000}}, &1))
+    assert Enum.all?(answers, &match?({:ok, %{"total_lines" => 1}}, &1))
   end
 
   test "arguments that are not as a tool takes them are refused", context do

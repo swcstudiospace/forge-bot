@@ -47,6 +47,9 @@ type Server struct {
 	held  map[string]context.CancelCauseFunc
 	slots chan struct{}
 	work  sync.WaitGroup
+	// The jobs, which outlive the requests that start them and end with the server.
+	jobs    jobs
+	serving context.Context
 	// One write at a time, so that the hash a write expects is the hash it replaces.
 	writes sync.Mutex
 }
@@ -70,6 +73,7 @@ func New(dir, token string) (*Server, error) {
 		token: token,
 		held:  map[string]context.CancelCauseFunc{},
 		slots: make(chan struct{}, maxRunning),
+		jobs:  jobs{byID: map[string]*job{}},
 	}, nil
 }
 
@@ -113,6 +117,7 @@ type greeting struct {
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	s.out = &frameWriter{w: w, onError: func() { cancel(errors.New("the host is gone")) }}
+	s.serving = ctx
 	defer func() {
 		cancel(errKilled)
 		s.drain()
@@ -258,10 +263,13 @@ func (s *Server) answer(id string, result any, failure *opError) error {
 
 // inTurn waits for one of the places of the requests that run, and then does the request.
 func (s *Server) inTurn(ctx context.Context, head header, frame []byte) (any, *opError) {
-	select {
-	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
-	case <-ctx.Done():
+	// A wait for a job does nothing but wait, so it takes no place from the requests that work.
+	if head.Op != "job_wait" {
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+		case <-ctx.Done():
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, fail("killed", "the request was killed before it ran")
@@ -285,9 +293,17 @@ func (s *Server) perform(ctx context.Context, head header, frame []byte) (result
 	case "write":
 		return s.write(ctx, frame)
 	case "stat":
-		return s.stat(frame)
+		return s.stat(ctx, frame)
 	case "list":
-		return s.list(frame)
+		return s.list(ctx, frame)
+	case "search":
+		return s.search(ctx, frame)
+	case "job_start":
+		return s.jobStart(ctx, frame)
+	case "job_wait":
+		return s.jobWait(ctx, head.ID, frame)
+	case "job_kill":
+		return s.jobKill(ctx, frame)
 	default:
 		return nil, fail("bad_request", "no such op")
 	}

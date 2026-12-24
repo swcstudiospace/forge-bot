@@ -5,6 +5,7 @@
 
 use crate::envelope;
 use crate::json::{Kind, Node};
+use forge_edit::{MAX_EDITS, MAX_SHOWN, Span};
 use forge_turn::machine::MAX_ARGS;
 use forge_turn::types::{
     Args, Call, Class, Config, Decision, Event, Input, Lane, Source, Tool, Unfinished,
@@ -18,6 +19,15 @@ pub const MAX_CALLS: usize = 128;
 pub const MAX_LIST: usize = 256;
 /// The longest delta, which leaves room for the frame that passes it on.
 pub const MAX_DELTA: usize = 1_044_480;
+
+/// An `edit.check` body: how many lines the file has, the runs of them that were shown and the
+/// parts of the edit.
+#[derive(Drop)]
+pub struct EditCheck {
+    pub lines: u64,
+    pub shown: Vec<Span>,
+    pub edits: Vec<Span>,
+}
 
 #[derive(Drop)]
 pub enum Body<'a> {
@@ -209,6 +219,26 @@ impl<'a> Reader<'a> {
             None => None,
         };
         Some(Args { json: copy(json), keys })
+    }
+
+    /// A list of `[start, end]` pairs.
+    fn spans(self, at: usize, most: usize) -> Option<Vec<Span>> {
+        let mut spans = Vec::new();
+        for item in self.items(at, most)? {
+            let pair = self.items(item, 2)?;
+            let start = self.number(*pair.get(0)?)?;
+            let end = self.number(*pair.get(1)?)?;
+            spans.push(Span { start, end });
+        }
+        Some(spans)
+    }
+
+    fn edit_check(self, at: usize) -> Option<EditCheck> {
+        let members = self.object(at, &[b"lines", b"shown", b"edits"])?;
+        let lines = self.number(find(&members, b"lines")?)?;
+        let shown = self.spans(find(&members, b"shown")?, MAX_SHOWN)?;
+        let edits = self.spans(find(&members, b"edits")?, MAX_EDITS)?;
+        Some(EditCheck { lines, shown, edits })
     }
 
     fn call(self, at: usize) -> Option<Call> {
@@ -458,6 +488,11 @@ impl<'a> Reader<'a> {
         }
         Some(Event::ModelError)
     }
+}
+
+/// Reads the body of an `edit.check`, which is not an event of the turn: it changes nothing.
+pub fn read_edit(payload: &[u8], nodes: &[Node], at: usize) -> Option<EditCheck> {
+    Reader { payload, nodes }.edit_check(at)
 }
 
 /// Reads the body, which is the node `at`, of a frame of the type `kind`.

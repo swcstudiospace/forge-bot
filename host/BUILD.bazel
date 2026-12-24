@@ -8,6 +8,13 @@ filegroup(
 )
 
 elixir_test(
+    name = "coding_text_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/coding_text_test.exs"],
+)
+
+elixir_test(
     name = "core_port_test",
     size = "small",
     srcs = [":lib"],

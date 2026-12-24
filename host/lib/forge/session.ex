@@ -17,6 +17,7 @@ defmodule Forge.Session do
 
   require Logger
 
+  @tool_fields ~w(name class decision interruptible ends_turn required)
   # The core holds at most this many inputs. The rest wait here.
   @core_queue 256
   @max_calls 128
@@ -198,7 +199,8 @@ defmodule Forge.Session do
     {:ok, core} = Core.open(state.config.core, turn.run_id)
 
     open = %{
-      "tools" => state.config.tools,
+      # What the core takes of a tool. The rest is for the model.
+      "tools" => Enum.map(state.config.tools, &Map.take(&1, @tool_fields)),
       # A turn that is taken up again keeps its limit, but may always answer once.
       "max_model_calls" => max(state.config.max_model_calls - turn.replies, 1),
       "hooks" => state.config.hook_points,
@@ -298,7 +300,7 @@ defmodule Forge.Session do
 
     state =
       Enum.reduce(calls, state, fn call, state ->
-        request = request(call)
+        request = with_context(request(call), state)
         session = self()
 
         emit = fn output ->
@@ -344,6 +346,15 @@ defmodule Forge.Session do
   defp effect("event.emit", _body, state), do: {state, []}
 
   # The calls of a model reply, or of a hook, as the callbacks see them.
+  defp with_context(request, %{config: %{executor: {executor, opts}}} = state) do
+    if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3) do
+      context = executor.context(request, Projection.context(state.projection), opts)
+      Map.put(request, :context, context)
+    else
+      request
+    end
+  end
+
   defp request(%{"id" => id, "name" => name, "args" => args}),
     do: %{id: id, name: name, args: args}
 

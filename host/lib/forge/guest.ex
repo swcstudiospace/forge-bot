@@ -34,7 +34,9 @@ defmodule Forge.Guest do
 
   @doc """
   Makes one request and folds its output, as it arrives, into `acc` with `fun`. `timeout` is how
-  long to wait for the answer before giving up and killing the request.
+  long to wait for the answer before giving up and killing the request. With `interrupt`, the id of
+  a call, a `{:forge_interrupt, id}` message asks the guest to end the request, whose answer still
+  comes.
   """
   @spec stream(
           GenServer.server(),
@@ -58,7 +60,15 @@ defmodule Forge.Guest do
           case GenServer.call(pid, {:request, op, fields}, :infinity) do
             {:ok, id} ->
               deadline = now() + Keyword.get(opts, :timeout, @answer_within)
-              wait = %{pid: pid, id: id, monitor: monitor, deadline: deadline}
+
+              wait = %{
+                pid: pid,
+                id: id,
+                monitor: monitor,
+                deadline: deadline,
+                interrupt: Keyword.get(opts, :interrupt)
+              }
+
               await(wait, acc, fun)
 
             refused ->
@@ -84,8 +94,12 @@ defmodule Forge.Guest do
     end
   end
 
-  defp await(%{pid: pid, id: id, monitor: monitor} = wait, acc, fun) do
+  defp await(%{pid: pid, id: id, monitor: monitor, interrupt: interrupt} = wait, acc, fun) do
     receive do
+      {:forge_interrupt, ^interrupt} when is_binary(interrupt) ->
+        :ok = GenServer.call(pid, {:interrupt, id}, :infinity)
+        await(wait, acc, fun)
+
       {:forge_guest, ^pid, ^id, {:output, name, data}} ->
         await(wait, fun.(name, data, acc), fun)
 
@@ -169,7 +183,8 @@ defmodule Forge.Guest do
     case frame(Map.merge(fields, %{"id" => id, "op" => op})) do
       {:ok, frame} ->
         command(state, frame)
-        entry = %{caller: caller, monitor: Process.monitor(caller)}
+        monitor = Process.monitor(caller)
+        entry = %{caller: caller, monitor: monitor, seq: 0, op: op}
         state = %{state | next: state.next + 1, pending: Map.put(state.pending, id, entry)}
         {:reply, {:ok, id}, state}
 
@@ -180,19 +195,20 @@ defmodule Forge.Guest do
 
   def handle_call({:abandon, id}, _from, state), do: {:reply, :ok, abandon(state, id)}
 
+  def handle_call({:interrupt, id}, _from, state) do
+    state = if is_map_key(state.pending, id), do: kill(state, id), else: state
+    {:reply, :ok, state}
+  end
+
   @impl true
   def handle_info({port, {:data, frame}}, %{port: port} = state) do
     case JSON.decode(frame) do
       {:ok, %{"id" => id, "type" => "final"} = final} ->
         {:noreply, finish(state, id, final)}
 
-      {:ok, %{"id" => id, "type" => name, "data_b64" => data}}
+      {:ok, %{"id" => id, "type" => name, "seq" => seq, "data_b64" => data}}
       when name in ["stdout", "stderr"] and is_binary(data) ->
-        with %{caller: caller} <- state.pending[id],
-             {:ok, bytes} <- Base.decode64(data),
-             do: send(caller, {:forge_guest, self(), id, {:output, name, bytes}})
-
-        {:noreply, state}
+        output(state, id, name, seq, Base.decode64(data))
 
       _other ->
         {:stop, :protocol, state}
@@ -211,10 +227,31 @@ defmodule Forge.Guest do
 
   def handle_info(_message, state), do: {:noreply, state}
 
+  # The frames of one request are numbered from 1. One that is missing or cannot be read means
+  # that what the guest says can no longer be trusted.
+  defp output(state, id, name, seq, decoded) do
+    case {state.pending[id], decoded} do
+      # A request that nobody waits for any more.
+      {nil, _decoded} ->
+        {:noreply, state}
+
+      {%{seq: last} = entry, {:ok, bytes}} when seq == last + 1 ->
+        send(entry.caller, {:forge_guest, self(), id, {:output, name, bytes}})
+        {:noreply, put_in(state.pending[id].seq, seq)}
+
+      _broken ->
+        {:stop, :protocol, state}
+    end
+  end
+
   defp finish(state, id, final) do
     case Map.pop(state.pending, id) do
       {nil, _pending} ->
         state
+
+      # A job that was started for a caller that had gone: nobody will learn its id.
+      {%{caller: nil}, pending} ->
+        orphaned(%{state | pending: pending}, outcome(final))
 
       {entry, pending} ->
         Process.demonitor(entry.monitor, [:flush])
@@ -230,15 +267,32 @@ defmodule Forge.Guest do
 
   defp outcome(_final), do: {:error, "internal", "an answer that cannot be read"}
 
-  # Nobody waits for the request any more: what it runs is stopped and its answer is dropped.
+  defp orphaned(state, {:ok, %{"job" => job}}) do
+    {:ok, frame} = frame(%{"id" => "k#{state.next}", "op" => "job_kill", "job" => job})
+    command(state, frame)
+    %{state | next: state.next + 1}
+  end
+
+  defp orphaned(state, _outcome), do: state
+
+  # Nobody waits for the request any more: what it runs is stopped and its answer is dropped. The
+  # answer to a `job_start` is waited for, since a job outlives its request.
   defp abandon(state, id) do
-    case Map.pop(state.pending, id) do
-      {nil, _pending} ->
+    case state.pending[id] do
+      nil ->
         state
 
-      {entry, pending} ->
+      %{caller: nil} ->
+        state
+
+      %{op: "job_start"} = entry ->
         Process.demonitor(entry.monitor, [:flush])
-        kill(%{state | pending: pending}, id)
+        state = put_in(state.pending[id], %{entry | caller: nil, monitor: nil})
+        kill(state, id)
+
+      entry ->
+        Process.demonitor(entry.monitor, [:flush])
+        kill(%{state | pending: Map.delete(state.pending, id)}, id)
     end
   end
 

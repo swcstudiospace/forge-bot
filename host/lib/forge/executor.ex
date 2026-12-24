@@ -14,4 +14,13 @@ defmodule Forge.Executor do
               emit :: (term() -> :ok),
               opts :: term()
             ) :: {:ok, term()} | {:error, term()}
+
+  @doc """
+  What one call needs from the model's context, which is oldest first and ends with the reply that
+  asked for the call. It runs in the session before the call does, and what it gives is the call's
+  `:context`. It must only read.
+  """
+  @callback context(call :: map(), messages :: [map()], opts :: term()) :: term()
+
+  @optional_callbacks context: 3
 end

@@ -7,6 +7,8 @@ go_library(
         "exec.go",
         "frame.go",
         "fs.go",
+        "jobs.go",
+        "search.go",
         "server.go",
     ],
     importpath = "github.com/swcstudiospace/forge-bot/guest/executor",
@@ -19,6 +21,7 @@ go_test(
     srcs = [
         "format_test.go",
         "server_test.go",
+        "tools_test.go",
     ],
     data = glob(["*.go"]) + ["//guest:main.go"],
     embed = [":executor"],

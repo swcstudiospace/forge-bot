@@ -22,7 +22,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 5: Turn state machine** - The merged loop and its invariants
 - [x] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
 - [x] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
-- [ ] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
+- [x] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [ ] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
 - [ ] **Phase 10: Forge's own machine** - Kata guest per session under Nomad
 - [ ] **Phase 11: Session Provider adapter** - First real task from KanbanOS or the Space
@@ -131,7 +131,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. Forge can read, search and edit a repository in the guest
   2. A stale or unseen-line edit is rejected with a clear error
   3. A timed-out command leaves no process behind
-**Plans**: TBD
+**Plans**: 1 plan (08-01)
 
 #### Phase 9: Policy and approvals
 **Goal**: Effect classes, deny and ask defaults, plan mode, operator questions
@@ -317,8 +317,8 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 | 4. Core protocol | v1.0 | 1/1 | Complete | 2026-12-23 |
 | 5. Turn state machine | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 6. OTP host and journal | v1.0 | 1/1 | Complete | 2026-12-24 |
-| 7. Guest executor and end to end | v1.0 | 0/TBD | Not started | - |
-| 8. Coding tools | v2.0 | 0/TBD | Not started | - |
+| 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
+| 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 0/TBD | Not started | - |
 | 10. Forge's own machine | v2.0 | 0/TBD | Not started | - |
 | 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
