@@ -5,6 +5,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -99,10 +100,11 @@ func (s *stream) Write(data []byte) (int, error) {
 	return written, nil
 }
 
-// exec runs one command in a session of its own and streams its output. Every process of that
-// session is killed when the command ends, runs out of time or is killed, whichever process group it
-// moved to. A process that starts a session of its own with setsid outlives it until the machine
-// goes.
+// exec runs one command in a session of its own and streams its output. Every process that it
+// started is killed when the command ends, runs out of time or is killed: each one in that session,
+// whichever process group it moved to, and each one that still carries the request's mark in its
+// environment, whichever session it moved to. Only a process that does both, leaving the session and
+// clearing its environment, outlives the command until the machine goes.
 func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opError) {
 	var request execRequest
 	if err := decode(frame, &request); err != nil {
@@ -133,10 +135,19 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 	command := exec.CommandContext(ctx, request.Argv[0], request.Argv[1:]...)
 	// The directory that was checked, whatever its name leads to by now.
 	command.Dir = fmt.Sprintf("/proc/self/fd/%d", directory.Fd())
-	command.Env = s.environment(request.Env)
+	mark, err := requestMark()
+	if err != nil {
+		return nil, fail("internal", "no random bytes")
+	}
+	command.Env = append(s.environment(request.Env), mark)
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	command.WaitDelay = outputGrace
-	command.Cancel = func() error { return killSession(command.Process.Pid) }
+	command.Cancel = func() error {
+		if command.Process == nil {
+			return os.ErrProcessDone
+		}
+		return killAll(command.Process.Pid, mark)
+	}
 
 	to := &outputs{id: id, out: s.out}
 	stdout := &stream{to: to, name: "stdout", remaining: limit}
@@ -149,6 +160,8 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 			result.TimedOut = errors.Is(context.Cause(ctx), errTimeout)
 			result.Killed = !result.TimedOut
 		}
+		to.mu.Lock()
+		defer to.mu.Unlock()
 		result.StdoutTruncated, result.StderrTruncated = stdout.truncated, stderr.truncated
 		return result, nil
 	}
@@ -161,7 +174,7 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 	}
 	err = command.Wait()
 	// What the command left running is ended with it.
-	_ = killSession(command.Process.Pid)
+	_ = killAll(command.Process.Pid, mark)
 
 	state := command.ProcessState
 	if state == nil {
@@ -226,14 +239,23 @@ func (s *Server) environment(extra map[string]string) []string {
 	return environment
 }
 
-// killSession ends every process of the session that leader started: its own group at once, and
-// then whatever moved to another group, such as the command that timeout runs. It looks again until
-// it finds none, for those that were being made meanwhile.
-func killSession(leader int) error {
+// requestMark is an environment entry that the processes of one command inherit.
+func requestMark() (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("FORGE_REQUEST=%x", random), nil
+}
+
+// killAll ends every process of a command: the group of its leader at once, and then what moved to
+// another group or session. It looks again until it finds none, for those that were being made
+// meanwhile.
+func killAll(leader int, mark string) error {
 	group := syscall.Kill(-leader, syscall.SIGKILL)
 	found := false
 	for range killRounds {
-		members := sessionMembers(leader)
+		members := processesOf(leader, mark)
 		if len(members) == 0 {
 			break
 		}
@@ -253,17 +275,19 @@ func killSession(leader int) error {
 	}
 }
 
-// sessionMembers gives the processes of a session that have not ended.
-func sessionMembers(session int) []int {
+// processesOf gives the processes that have not ended and are in the leader's session or carry the
+// mark.
+func processesOf(leader int, mark string) []int {
 	processes, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
 	}
-	wanted := strconv.Itoa(session)
-	var members []int
+	session := strconv.Itoa(leader)
+	entry := []byte("\x00" + mark + "\x00")
+	var found []int
 	for _, process := range processes {
 		pid, err := strconv.Atoi(process.Name())
-		if err != nil {
+		if err != nil || pid == os.Getpid() {
 			continue
 		}
 		stat, err := os.ReadFile("/proc/" + process.Name() + "/stat")
@@ -272,11 +296,20 @@ func sessionMembers(session int) []int {
 		}
 		// After the name, which can hold anything: state, parent, group, session.
 		fields := bytes.Fields(stat[bytes.LastIndexByte(stat, ')')+1:])
-		if len(fields) > 3 && string(fields[0]) != "Z" && string(fields[3]) == wanted {
-			members = append(members, pid)
+		if len(fields) < 4 || string(fields[0]) == "Z" {
+			continue
+		}
+		if string(fields[3]) == session {
+			found = append(found, pid)
+			continue
+		}
+		// Another user's environment cannot be read, and none of this command's is another user's.
+		environment, err := os.ReadFile("/proc/" + process.Name() + "/environ")
+		if err == nil && bytes.Contains(append([]byte{0}, environment...), entry) {
+			found = append(found, pid)
 		}
 	}
-	return members
+	return found
 }
 
 // reason is what went wrong, without the paths of the machine.

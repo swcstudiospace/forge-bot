@@ -461,6 +461,13 @@ func TestNothingThatACommandStartedIsLeftBehind(t *testing.T) {
 	}
 	gone(t, pids(t, stdout)[0])
 
+	// In a session of its own, as a daemon is.
+	r, stdout, _ = h.ask("daemon", "exec", shell("setsid sleep 100 >/dev/null 2>&1 & echo $!"))
+	if ran := result[execResult](t, r); ran.ExitCode != 0 {
+		t.Fatalf("%+v", ran)
+	}
+	gone(t, pids(t, stdout)[0])
+
 	// Ended, with something still holding its output.
 	r, stdout, _ = h.ask("2", "exec", shell("sleep 100 & echo $!"))
 	if ran := result[execResult](t, r); ran.ExitCode != 0 || ran.TimedOut || ran.Killed {

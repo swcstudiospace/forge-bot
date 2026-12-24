@@ -35,13 +35,13 @@ Error codes: `bad_request`, `busy`, `conflict`, `exec_failed`, `internal`, `kill
 
 While a command runs, its output comes as `{"id","type":"stdout" or "stderr","seq","data_b64"}`, with `seq` counting both streams from 1, and all of it before the final frame. Output past a stream's limit is read and dropped, and the result says so.
 
-A command runs in a session of its own, with `/dev/null` as its input and an environment built for it: `PATH`, `HOME` (the work tree), `LANG`, `TMPDIR` and what `env` adds. Nothing of the host's is passed on. `argv[0]` is looked up in the executor's fixed `PATH`; there is no shell unless `argv` names one. Every process of the session is killed when the command ends, runs out of time or is killed, whichever process group it moved to, as the command that `timeout` runs does. Where something still holds the output after the command exits, this happens two seconds later. A process that starts a session of its own with `setsid` lives until the machine goes.
+A command runs in a session of its own, with `/dev/null` as its input and an environment built for it: `PATH`, `HOME` (the work tree), `LANG`, `TMPDIR` and what `env` adds. Nothing of the host's is passed on. `argv[0]` is looked up in the executor's fixed `PATH`; there is no shell unless `argv` names one. When the command ends, runs out of time or is killed, so is every process that it started: each one in the session, whichever process group it moved to, as the command that `timeout` runs does, and each one that still carries the request's `FORGE_REQUEST` variable, whichever session it moved to, as a daemon does. Where something still holds the output after the command exits, this happens two seconds later. Only a process that both starts a session of its own and clears its environment lives on until the machine goes.
 
 ## Files
 
 A path is relative to the work tree and at most 4,096 bytes. It is cleaned by its text first, so `a/../b` is `b`. A path that leads out of the tree, by its text or through a link, is refused. A relative link that stays inside is followed by `read`, `list` and `cwd`; an absolute link is refused wherever it points.
 
-`read` takes regular files of at most 64 MiB. `write` replaces a whole file in one step, and only the file that the caller expects: `expect_hash` is the SHA-256 of the current content in hex, or `absent` to make a new file, with its directories. A file that is replaced keeps its mode. A link is not written through. The check and the replacement are not one step against a command that writes the same file at the same moment.
+`read` takes regular files of at most 64 MiB. `write` replaces a whole file in one step, and only the file that the caller expects: `expect_hash` is the SHA-256 of the current content in hex, or `absent` to make a new file, with its directories. A file that is replaced keeps its mode. A link is not written through. The new content is written before the check, and the check and the replacement are not one step against a command that writes the same file at that moment.
 
 ## The host's tools
 

@@ -96,8 +96,18 @@ defmodule Forge.Guest do
         {unavailable(), acc}
     after
       max(wait.deadline - now(), 0) ->
-        GenServer.cast(pid, {:abandon, id})
+        # Once the guest has let the request go, it sends nothing more for it.
+        :ok = GenServer.call(pid, {:abandon, id}, :infinity)
+        flush(pid, id)
         {{:error, "timeout", "the guest did not answer"}, acc}
+    end
+  end
+
+  defp flush(pid, id) do
+    receive do
+      {:forge_guest, ^pid, ^id, _late} -> flush(pid, id)
+    after
+      0 -> :ok
     end
   end
 
@@ -111,6 +121,7 @@ defmodule Forge.Guest do
     token = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
     unset = for {name, _value} <- System.get_env(), do: {to_charlist(name), false}
 
+    # Standard error is not part of the port: what the executor logs goes to the host's own.
     options = [
       :binary,
       :exit_status,
@@ -167,8 +178,7 @@ defmodule Forge.Guest do
     end
   end
 
-  @impl true
-  def handle_cast({:abandon, id}, state), do: {:noreply, abandon(state, id)}
+  def handle_call({:abandon, id}, _from, state), do: {:reply, :ok, abandon(state, id)}
 
   @impl true
   def handle_info({port, {:data, frame}}, %{port: port} = state) do

@@ -164,8 +164,9 @@ type writeResult struct {
 }
 
 // write replaces a whole file in one step, only if it is what the caller expects: the file with the
-// given hash, or no file at all. A command that runs at the same time can still change the file
-// between the check and the replacement.
+// given hash, or no file at all. The new content is on disk before the check, so that little comes
+// between the check and the replacement. A command that runs at that moment can still change the file
+// between them.
 func (s *Server) write(frame []byte) (any, *opError) {
 	var request struct {
 		header
@@ -194,12 +195,36 @@ func (s *Server) write(frame []byte) (any, *opError) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 
-	mode, failure := s.expect(path, request.ExpectHash)
+	// A request that is bound to fail makes nothing, not even a directory.
+	if _, failure := s.expect(path, request.ExpectHash); failure != nil {
+		return nil, failure
+	}
+	staged, temporary, failure := s.stage(filepath.Dir(path), data)
 	if failure != nil {
 		return nil, failure
 	}
-	if failure := s.replace(path, data, mode, request.ExpectHash == absent); failure != nil {
+	// After a rename there is nothing left under this name, and the removal does nothing.
+	defer func() { _ = s.root.Remove(temporary) }()
+
+	mode, failure := s.expect(path, request.ExpectHash)
+	if failure != nil {
+		_ = staged.Close()
 		return nil, failure
+	}
+	// The mode that the file had, whatever the process's mask takes from a new one.
+	if err := errors.Join(staged.Chmod(mode), staged.Close()); err != nil {
+		return nil, classify(err)
+	}
+
+	// A link fails where a rename would replace a file that a command made just now.
+	var err error
+	if request.ExpectHash == absent {
+		err = s.root.Link(temporary, path)
+	} else {
+		err = s.root.Rename(temporary, path)
+	}
+	if err != nil {
+		return nil, classify(err)
 	}
 	sum := sha256.Sum256(data)
 	return writeResult{Hash: hex.EncodeToString(sum[:]), Size: len(data)}, nil
@@ -239,45 +264,28 @@ func (s *Server) expect(path, hash string) (fs.FileMode, *opError) {
 	return info.Mode().Perm(), nil
 }
 
-func (s *Server) replace(path string, data []byte, mode fs.FileMode, create bool) (failure *opError) {
-	directory := filepath.Dir(path)
+// stage writes data to a new file of its own in directory, which it makes if it has to.
+func (s *Server) stage(directory string, data []byte) (*os.File, string, *opError) {
 	if directory != "." {
 		if err := s.root.MkdirAll(directory, 0o755); err != nil {
-			return classify(err)
+			return nil, "", classify(err)
 		}
 	}
 	var random [12]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return fail("internal", "no random bytes")
+		return nil, "", fail("internal", "no random bytes")
 	}
 	temporary := filepath.Join(directory, fmt.Sprintf(".forge-%x.tmp", random))
-
-	file, err := s.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	file, err := s.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return classify(err)
+		return nil, "", classify(err)
 	}
-	// After a rename there is nothing left under this name, and the removal does nothing.
-	defer func() { _ = s.root.Remove(temporary) }()
-
-	_, err = file.Write(data)
-	if err == nil {
-		// The mode that was asked for, whatever the process's mask takes from it.
-		err = file.Chmod(mode)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		_ = s.root.Remove(temporary)
+		return nil, "", classify(err)
 	}
-	if err = errors.Join(err, file.Close()); err != nil {
-		return classify(err)
-	}
-
-	// A link fails where a rename would replace a file that a command made just now.
-	if create {
-		err = s.root.Link(temporary, path)
-	} else {
-		err = s.root.Rename(temporary, path)
-	}
-	if err != nil {
-		return classify(err)
-	}
-	return nil
+	return file, temporary, nil
 }
 
 type entry struct {

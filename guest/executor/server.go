@@ -239,13 +239,15 @@ func (s *Server) accept(ctx context.Context, frame []byte) error {
 	go func() {
 		defer s.work.Done()
 		defer cancel(nil)
-		result, err := s.inTurn(requestCtx, head, frame)
+		result, failure := s.inTurn(requestCtx, head, frame)
+		// The id is held until its answer is written, so that no two requests share it at a time, and
+		// free before the next frame that names it is looked at.
 		s.mu.Lock()
-		delete(s.held, head.ID)
-		s.mu.Unlock()
-		if err := s.answer(head.ID, result, err); err != nil {
+		defer s.mu.Unlock()
+		if err := s.answer(head.ID, result, failure); err != nil {
 			log.Printf("request %q: the answer was not sent: %v", head.ID, err)
 		}
+		delete(s.held, head.ID)
 	}()
 	return nil
 }
