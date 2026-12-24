@@ -15,8 +15,10 @@ provisioner ran `realm up` because the sandbox was `unbound` — self-report).
 ## Builds and tests (commands + exit codes)
 
 - `cargo test -p forge-attestation-canister` → **3 passed, 0 failed**,
-  TEST_EXIT=0. (chain_is_deterministic, chain_detects_field_tamper,
-  chain_detects_order_tamper.)
+  TEST_EXIT=0 at drill time. (chain_is_deterministic, chain_detects_field_tamper,
+  chain_detects_order_tamper.) Errata (F-92): the suite has since grown
+  to 12 canister tests at HEAD — the "3" above is the historical count,
+  not a current one; re-run the command on a fresh checkout.
 - `bash build-canister.sh` → WASM_EXIT=0; `forge-attestation.wasm` 907,735 bytes.
 - `cargo build --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
 
@@ -39,6 +41,12 @@ Fixtures (drill/): #246 re-issue (2/5, changes-requested, head
 14b3c15fc9e252b8214cb8c3e0dfa8807ce0d899), #245 re-issue (5/5, pass, head
 be540fa556401f70d274904bb1c4cb1fdae1b44b), #3 synthetic drill fixture (4/5).
 
+- Allowlist bootstrap (required at HEAD, fail-closed — added after the
+  drill): a canister controller must first call
+  `set_reviewer_allowed("7nnh4-i2ofs-jmnjh-mutdi-ualnq-ig6ki-7h7w3-cpnt7-dweze-ubzph-7q", true)`;
+  on an empty allowlist every `attest` traps "reviewer is not on the
+  allowlist". The drill below succeeded because the gate did not yet
+  exist; on a fresh canister, run this step before the first flush.
 - submit ×3 → `queued seq=0..2 (local outbox only)`; pending=3. No network touched.
 - flush → `seq=0 acked log_index=0`, `seq=1 acked log_index=1`,
   `seq=2 acked log_index=2`, delivered=3 failed=0, FLUSH_EXIT=0; pending=0.

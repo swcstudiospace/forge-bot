@@ -575,6 +575,13 @@ fn entry_input(a: &Attestation) -> AttestationInput {
 /// hashed verbatim, so legacy (pre-normalization) uppercase entries still
 /// recompute to the hash that was stored for them.
 fn recompute_entry(entry: &Attestation, prev_root: &[u8; 32]) -> Option<[u8; 32]> {
+    // F-90: bind the submitting identity on every verified entry, not
+    // only in the full-field check — a legacy/controller-forged entry
+    // with attested_by != reviewer_principal is chain-consistent but
+    // was never made by the named reviewer.
+    if canonical_principal(&entry.attested_by) != canonical_principal(&entry.reviewer_principal) {
+        return None;
+    }
     // F-53: legacy uppercase stored hashes compare case-insensitively
     // (hex digests are case-insensitive); the hash itself is recomputed
     // over the stored `prev_hash` verbatim above via chain_hash input.
@@ -707,6 +714,8 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
         || !target
             .findings_hash
             .eq_ignore_ascii_case(&expected_findings_hash)
+        // F-90: default verify binds attested_by == reviewer_principal.
+        || canonical_principal(&target.attested_by) != canonical_principal(&target.reviewer_principal)
     {
         return false;
     }
@@ -971,9 +980,10 @@ mod tests {
 
     fn record_at(idx: u64, ts: u64, prev_root: [u8; 32]) -> Attestation {
         let input = sample();
+        let attested_by = input.reviewer_principal.clone();
         let prev_hash = hex::encode(prev_root);
-        let h = chain_hash(&prev_root, &prev_hash, idx, &input, ts, "caller-x");
-        Attestation::from_input(&input, idx, ts, "caller-x".to_string(), prev_hash, hex::encode(h))
+        let h = chain_hash(&prev_root, &prev_hash, idx, &input, ts, &attested_by);
+        Attestation::from_input(&input, idx, ts, attested_by, prev_hash, hex::encode(h))
     }
 
     fn root_of(a: &Attestation) -> [u8; 32] {
@@ -998,5 +1008,16 @@ mod tests {
         // Broken link / truncated suffix also fail against the root.
         assert!(!suffix_reaches_root(&[e1], root_of(&e0), &root));
         assert!(!suffix_reaches_root(&[], genesis_root(), &root));
+    }
+
+    #[test]
+    fn attested_by_mismatch_fails_recompute() {
+        // F-90: self-consistent hash but forged submitter must not verify.
+        let input = sample();
+        let prev_hash = hex::encode(genesis_root());
+        let h = chain_hash(&genesis_root(), &prev_hash, 0, &input, 100, "aaaaa-aa");
+        let forged = Attestation::from_input(&input, 0, 100, "aaaaa-aa".to_string(), prev_hash, hex::encode(h));
+        assert!(recompute_entry(&forged, &genesis_root()).is_none());
+        assert!(!suffix_reaches_root(&[forged.clone()], genesis_root(), &forged.entry_hash));
     }
 }

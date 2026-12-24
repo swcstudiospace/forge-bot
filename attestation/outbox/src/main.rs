@@ -142,16 +142,44 @@ struct OutboxEntry {
 /// in the outbox, skipped by flush) rather than failing every flush.
 const MAX_DELIVERY_ATTEMPTS: u64 = 3;
 
-fn should_quarantine(attempts: u64) -> bool {
-    attempts >= MAX_DELIVERY_ATTEMPTS
+/// F-89: only permanent failures (a verdict that can never encode) may
+/// quarantine an entry. Transient failures — replica/network delivery
+/// errors, allowlist traps, decode errors, reviewer/identity mismatch —
+/// are fixable by retrying with the cause fixed, so they burn no
+/// attempts and never quarantine; flush stops to preserve seq order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FailureKind {
+    Transient,
+    Permanent,
 }
 
-/// F-76: record one failed delivery attempt; returns true iff the entry
-/// is now quarantined (skipped by later flushes, no longer blocking).
-fn record_delivery_failure(entry: &mut OutboxEntry) -> bool {
-    entry.attempts += 1;
-    if should_quarantine(entry.attempts) {
-        entry.status = "quarantined".to_string();
+fn classify_delivery_error(_msg: &str) -> FailureKind {
+    // Every delivery-path error (incl. the on-chain allowlist trap) is
+    // transient: the cause can be fixed and the entry retried.
+    FailureKind::Transient
+}
+
+/// F-76/F-89: record one failed delivery attempt; returns true iff the
+/// entry is now quarantined (skipped by later flushes, no longer
+/// blocking). Only permanent failures count toward quarantine.
+fn record_delivery_failure(entry: &mut OutboxEntry, kind: FailureKind) -> bool {
+    match kind {
+        FailureKind::Permanent => {
+            entry.attempts = MAX_DELIVERY_ATTEMPTS;
+            entry.status = "quarantined".to_string();
+            true
+        }
+        FailureKind::Transient => false,
+    }
+}
+
+/// F-89: un-quarantine an entry (the `reset` CLI): back to pending with
+/// a clean attempt count so a fixed cause can deliver it. Returns true
+/// iff the entry was quarantined.
+fn reset_entry(entry: &mut OutboxEntry) -> bool {
+    if entry.status == "quarantined" {
+        entry.status = "pending".to_string();
+        entry.attempts = 0;
         true
     } else {
         false
@@ -459,9 +487,52 @@ fn acquire_lock_deadline(
     }
 }
 
-fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
+/// F-88: kernel-held `flock` on a persistent (never renamed/unlinked)
+/// file, held across the `outbox.jsonl` rename itself. Unlike the
+/// mtime/token lock, `flock` on this stable inode serializes writers
+/// even after a lease reclaim, so a resumed stale holder cannot rename
+/// its snapshot over a successor's file: it must first take the fence,
+/// re-assert its lease, and only then rename.
+struct WriteFence {
+    file: std::fs::File,
+}
+
+impl WriteFence {
+    fn acquire(data_dir: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        std::fs::create_dir_all(data_dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(data_dir.join("outbox.write.lock"))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(WriteFence { file });
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("outbox write fence busy");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for WriteFence {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) -> Result<()> {
+    lock.assert_held()?;
     std::fs::create_dir_all(data_dir)?;
-    let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", std::process::id()));
+    let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", lock_token()));
     let mut text = String::new();
     for e in entries {
         text.push_str(&serde_json::to_string(e)?);
@@ -476,7 +547,14 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, outbox_path(data_dir))?;
+    // F-88: hold the write fence across assert+rename so the fencing
+    // check and the rename are atomic w.r.t. any other writer.
+    let _fence = WriteFence::acquire(data_dir)?;
+    lock.assert_held()?;
+    if let Err(e) = std::fs::rename(&tmp, outbox_path(data_dir)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     // Fsync the parent directory so the rename itself survives power loss.
     std::fs::File::open(data_dir)?.sync_all()?;
     Ok(())
@@ -680,11 +758,87 @@ fn restore_claim(data_dir: &Path, claim: &Path) -> Result<()> {
     restore_claim_locked(claim, &spill_path(data_dir))
 }
 
+/// F-87: orphan spill claims left by a crash/power loss between the
+/// rename-claim in `merge_spill` and the claim unlink. Sorted by name
+/// (token contains pid+timestamp) so recovery order is stable.
+fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(data_dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("outbox-spill.claim."))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    files
+}
+
+fn read_claim_entries(data_dir: &Path, claim: &Path) -> Vec<OutboxEntry> {
+    match std::fs::read(claim) {
+        Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// F-87: entries stranded in orphan claims, excluding any already
+/// merged into `entries` (crash after persist, before claim unlink).
+fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Vec<OutboxEntry> {
+    let known: Vec<String> = entries
+        .iter()
+        .map(|e| serde_json::to_string(&e.verdict).unwrap_or_default())
+        .collect();
+    let mut out = Vec::new();
+    for claim in orphan_claim_files(data_dir) {
+        for e in read_claim_entries(data_dir, &claim) {
+            let key = serde_json::to_string(&e.verdict).unwrap_or_default();
+            if !known.contains(&key) {
+                out.push(e);
+            }
+        }
+    }
+    out
+}
+
+/// F-87 startup sweep: fold orphan claims into `entries`, persist under
+/// the fenced write, then unlink the claims. On persist error the
+/// claims stay on disk for the next sweep — entries are never lost.
+fn sweep_orphan_claims(
+    data_dir: &Path,
+    entries: &mut Vec<OutboxEntry>,
+    lock: &OutboxLock,
+) -> Result<()> {
+    let claims = orphan_claim_files(data_dir);
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let mut fresh = orphan_claim_entries(data_dir, entries);
+    if !fresh.is_empty() {
+        for e in fresh.iter_mut() {
+            e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
+            entries.push(e.clone());
+        }
+        write_entries(data_dir, entries, lock)?;
+    }
+    for claim in &claims {
+        let _ = std::fs::remove_file(claim);
+    }
+    Ok(())
+}
+
 /// Fold spill entries into `entries` (in seq order), persist, then drop
 /// the claimed spill file. The spill is claimed by rename under the spill
 /// lock so no concurrent append is lost; on any error after the rename
 /// the claim is restored to the spill path, never stranded (F-59).
-fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>) -> Result<()> {
+/// F-87: first sweeps orphan claims from a crashed merge, so entries a
+/// submitter was told were queued are always recovered.
+fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLock) -> Result<()> {
+    sweep_orphan_claims(data_dir, entries, lock)?;
     let spill = spill_path(data_dir);
     if !spill.exists() {
         return Ok(());
@@ -710,7 +864,7 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>) -> Result<()> {
         e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
         entries.push(e);
     }
-    if let Err(e) = write_entries(data_dir, entries) {
+    if let Err(e) = write_entries(data_dir, entries, lock) {
         let _ = restore_claim(data_dir, &claim);
         return Err(e);
     }
@@ -798,41 +952,74 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// instead of one unbounded `verify_attestation[_full]` walk that traps
 /// on long logs. Intermediate window roots come from each window-end
 /// entry; the final window must end at the queried `log_root`.
-async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
-    let count_bytes = agent.query(canister, "count").call().await?;
-    let count: u64 = Decode!(count_bytes.as_slice(), u64)?;
-    if index >= count {
-        return Ok(false);
+/// F-91: consistent `(count, log_root)` snapshot: the count is re-read
+/// after the root, so an append between queries retries instead of
+/// pairing a stale count with a newer root (which spuriously fails).
+async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
+    for _ in 0..5 {
+        let count: u64 = Decode!(
+            agent.query(canister, "count").call().await?.as_slice(),
+            u64
+        )?;
+        let root: String = Decode!(
+            agent.query(canister, "log_root").call().await?.as_slice(),
+            String
+        )?;
+        let count2: u64 = Decode!(
+            agent.query(canister, "count").call().await?.as_slice(),
+            u64
+        )?;
+        if count == count2 {
+            return Ok((count, root));
+        }
     }
-    let root_bytes = agent.query(canister, "log_root").call().await?;
-    let root: String = Decode!(root_bytes.as_slice(), String)?;
-    let mut start = index;
-    while start < count {
-        let end = (start + 100).min(count);
-        let expected_end_root = if end == count {
-            root.clone()
-        } else {
-            let b = agent
-                .query(canister, "get_attestation")
-                .with_arg(Encode!(&(end - 1))?)
-                .call()
-                .await?;
-            match Decode!(b.as_slice(), Option<Attestation>)? {
-                Some(r) => r.entry_hash,
-                None => return Ok(false),
-            }
-        };
-        let bytes = agent
-            .update(canister, "verify_attestation_range")
-            .with_arg(Encode!(&start, &end, &expected_end_root)?)
-            .call_and_wait()
-            .await?;
-        if !Decode!(bytes.as_slice(), bool)? {
+    anyhow::bail!("attestation log changed during verify snapshot");
+}
+
+async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
+    // F-91: retry the whole walk when the log grew under the snapshot.
+    for _attempt in 0..5 {
+        let (count, root) = fetch_chain_snapshot(agent, canister).await?;
+        if index >= count {
             return Ok(false);
         }
-        start = end;
+        let mut start = index;
+        let mut ok = true;
+        while start < count {
+            let end = (start + 100).min(count);
+            let expected_end_root = if end == count {
+                root.clone()
+            } else {
+                let b = agent
+                    .query(canister, "get_attestation")
+                    .with_arg(Encode!(&(end - 1))?)
+                    .call()
+                    .await?;
+                match Decode!(b.as_slice(), Option<Attestation>)? {
+                    Some(r) => r.entry_hash,
+                    None => return Ok(false),
+                }
+            };
+            let bytes = agent
+                .update(canister, "verify_attestation_range")
+                .with_arg(Encode!(&start, &end, &expected_end_root)?)
+                .call_and_wait()
+                .await?;
+            if !Decode!(bytes.as_slice(), bool)? {
+                ok = false;
+                break;
+            }
+            start = end;
+        }
+        if ok {
+            return Ok(true);
+        }
+        // Genuine failure only if the snapshot is still current.
+        if fetch_chain_snapshot(agent, canister).await? == (count, root) {
+            return Ok(false);
+        }
     }
-    Ok(true)
+    Ok(false)
 }
 
 #[tokio::main]
@@ -870,11 +1057,10 @@ async fn main() -> Result<()> {
                     // F-58: merge any pending spill under this lock before
                     // assigning seq, so this entry can never queue ahead
                     // of an earlier spilled entry.
-                    merge_spill(&data_dir, &mut entries)?;
+                    merge_spill(&data_dir, &mut entries, &_lock)?;
                     let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
                     entries.push(OutboxEntry { seq, ..entry });
-                    _lock.assert_held()?;
-                    write_entries(&data_dir, &entries)?;
+                    write_entries(&data_dir, &entries, &_lock)?;
                     // Fire-and-forget: no network was touched.
                     println!("queued seq={seq} (local outbox only; run flush to deliver)");
                 }
@@ -889,6 +1075,8 @@ async fn main() -> Result<()> {
             let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
             let mut entries = read_entries(&data_dir)?;
             entries.extend(read_spill_entries(&data_dir)?);
+            // F-87: count orphan-claim entries recovered on next flush.
+            entries.extend(orphan_claim_entries(&data_dir, &entries));
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())
@@ -901,7 +1089,7 @@ async fn main() -> Result<()> {
             let allow_local_replica = has_flag(&args, "--allow-local-replica");
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
-            if let Err(e) = _lock.assert_held().and_then(|()| merge_spill(&data_dir, &mut entries)) {
+            if let Err(e) = merge_spill(&data_dir, &mut entries, &_lock) {
                 eprintln!("flush: spill merge unavailable ({e:#}); entries stay pending");
                 return Ok(());
             }
@@ -917,12 +1105,15 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             };
-            // F-76: delivery identity for the reviewer pre-check.
-            let identity_principal = agent
-                .get_principal()
-                .await
-                .map(|p| p.to_text())
-                .unwrap_or_default();
+            // F-76/F-89: delivery identity for the reviewer pre-check.
+            // A fetch failure is transient: bail without burning attempts.
+            let identity_principal = match agent.get_principal().await {
+                Ok(p) => p.to_text(),
+                Err(e) => {
+                    eprintln!("flush: delivery identity unavailable ({e:#}); entries stay pending (no attempt burned)");
+                    return Ok(());
+                }
+            };
             let mut delivered = 0usize;
             let mut failed = 0usize;
             let mut lock_lost = false;
@@ -946,20 +1137,18 @@ async fn main() -> Result<()> {
                 // can never attest on-chain, so count it as a failed attempt
                 // instead of trapping every flush at the head of the queue.
                 if !reviewer_matches_identity(&verdict.reviewer_principal, &identity_principal) {
+                    // F-89: fixable by flushing with the reviewer identity; burn no attempts.
                     failed += 1;
-                    let quarantined = record_delivery_failure(&mut entries[idx]);
-                    eprintln!("flush: seq={seq} reviewer != delivery identity; attempts={} quarantined={quarantined}", entries[idx].attempts);
-                    if quarantined {
-                        continue;
-                    }
+                    eprintln!("flush: seq={seq} reviewer != delivery identity; retry with the reviewer identity (no attempt burned)");
                     break;
                 }
                 let encoded = match Encode!(&verdict) {
                     Ok(b) => b,
                     Err(e) => {
+                        // F-89: an unencodable verdict is permanent.
                         failed += 1;
-                        let quarantined = record_delivery_failure(&mut entries[idx]);
-                        eprintln!("flush: seq={seq} encode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
+                        let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Permanent);
+                        eprintln!("flush: seq={seq} encode failed ({e}); attempts={} quarantined={quarantined}", entries[idx].attempts);
                         if quarantined {
                             continue;
                         }
@@ -973,15 +1162,16 @@ async fn main() -> Result<()> {
                             entries[idx].log_index = Some(log_index);
                             delivered += 1;
                             println!("flush: seq={seq} acked log_index={log_index}");
-                            if let Err(e) = _lock.assert_held().and_then(|()| write_entries(&data_dir, &entries)) {
+                            if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
                                 eprintln!("flush: seq={seq} ack persist failed ({e:#}); aborting (lock lost)");
                                 lock_lost = true;
                                 break;
                             }
                         }
                         Err(e) => {
+                            // F-89: transient — no attempt burned, but stop to preserve order.
                             failed += 1;
-                            let quarantined = record_delivery_failure(&mut entries[idx]);
+                            let quarantined = record_delivery_failure(&mut entries[idx], classify_delivery_error(&e.to_string()));
                             eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
                             if quarantined {
                                 continue;
@@ -990,8 +1180,9 @@ async fn main() -> Result<()> {
                         }
                     },
                     Err(e) => {
+                        // F-89: transient (incl. allowlist trap) — no attempt burned.
                         failed += 1;
-                        let quarantined = record_delivery_failure(&mut entries[idx]);
+                        let quarantined = record_delivery_failure(&mut entries[idx], classify_delivery_error(&e.to_string()));
                         eprintln!("flush: seq={seq} delivery failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
                         if quarantined {
                             continue;
@@ -1003,7 +1194,7 @@ async fn main() -> Result<()> {
             // Final persist is fenced exactly like per-ack writes: never
             // rename over a successor's outbox.jsonl from a stale snapshot.
             if !lock_lost {
-                if let Err(e) = _lock.assert_held().and_then(|()| write_entries(&data_dir, &entries)) {
+                if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
                     eprintln!("flush: final persist failed ({e:#}); acked seqs may resubmit and dedup on-chain");
                 }
             }
@@ -1041,6 +1232,11 @@ async fn main() -> Result<()> {
                         eprintln!("verify: FAIL readback index/findings_hash mismatch vs expected");
                         std::process::exit(1);
                     }
+                    // F-90: default path binds the submitting identity too.
+                    if canonical_principal(&r.attested_by) != canonical_principal(&r.reviewer_principal) {
+                        eprintln!("verify: FAIL attested_by != reviewer_principal");
+                        std::process::exit(1);
+                    }
                     // Optional --file <verdict.json>: binds every expected
                     // field via the certified full check (F-34).
                     let expected_file = args.windows(2).find(|w| w[0] == "--file").map(|w| w[1].clone());
@@ -1058,15 +1254,14 @@ async fn main() -> Result<()> {
                         // for the first window (`verify_attestation_full_bounded`
                         // incl. attested_by check), then bounded range windows
                         // chained to the tip root (F-61/F-78).
-                        let count_b = agent.query(&canister, "count").call().await?;
-                        let cnt: u64 = Decode!(count_b.as_slice(), u64)?;
+                        // F-91: consistent snapshot for count+root.
+                        let (cnt, snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
                         let certified_full = if index >= cnt {
                             false
                         } else {
                             let end = (index + 100).min(cnt);
                             let end_root = if end == cnt {
-                                let b = agent.query(&canister, "log_root").call().await?;
-                                Decode!(b.as_slice(), String)?
+                                snap_root.clone()
                             } else {
                                 let b = agent
                                     .query(&canister, "get_attestation")
@@ -1097,8 +1292,25 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        "reset" => {
+            // F-89: un-quarantine entries (all, or --seq <n>) after fixing the cause.
+            let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
+            let seq: Option<u64> = opt_arg(&args, "--seq").map(|s| s.parse()).transpose()?;
+            let _lock = acquire_lock(&data_dir)?;
+            let mut entries = read_entries(&data_dir)?;
+            merge_spill(&data_dir, &mut entries, &_lock)?;
+            let mut n = 0usize;
+            for e in entries.iter_mut() {
+                if seq.map(|s| s == e.seq).unwrap_or(true) && reset_entry(e) {
+                    n += 1;
+                }
+            }
+            write_entries(&data_dir, &entries, &_lock)?;
+            println!("reset: unquarantined={n}");
+            Ok(())
+        }
         _ => {
-            eprintln!("usage: submit|flush|verify|pending (see file header)");
+            eprintln!("usage: submit|flush|verify|pending|reset (see file header)");
             std::process::exit(2);
         }
     }
@@ -1239,12 +1451,45 @@ mod tests {
         drop(held);
         let lock = acquire_lock(&dir).unwrap();
         let mut entries = read_entries(&dir).unwrap();
-        merge_spill(&dir, &mut entries).unwrap();
+        merge_spill(&dir, &mut entries, &lock).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].seq, 0);
         assert!(!spill_path(&dir).exists());
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_claim_swept_on_merge() {
+        // F-87: crash left a claim; merge must recover its entries.
+        let dir = temp_data_dir("orphan");
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("outbox-spill.claim.999"), format!("{}\n", serde_json::to_string(&entry).unwrap())).unwrap();
+        let lock = acquire_lock(&dir).unwrap();
+        let mut entries = Vec::new();
+        merge_spill(&dir, &mut entries, &lock).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(orphan_claim_files(&dir).is_empty(), "claim must be consumed");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_failures_never_quarantine() {
+        // F-89: only permanent failures quarantine; delivery errors are transient.
+        assert_eq!(classify_delivery_error("attest: reviewer is not on the allowlist"), FailureKind::Transient);
+        let mut e = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        for _ in 0..5 {
+            assert!(!record_delivery_failure(&mut e, FailureKind::Transient));
+        }
+        assert_eq!(e.status, "pending");
+        assert_eq!(e.attempts, 0);
+        assert!(record_delivery_failure(&mut e, FailureKind::Permanent));
+        assert_eq!(e.status, "quarantined");
+        assert!(reset_entry(&mut e));
+        assert_eq!(e.status, "pending");
+        assert_eq!(e.attempts, 0);
     }
 
     #[test]
