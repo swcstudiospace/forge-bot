@@ -24,7 +24,11 @@ use candid::{CandidType, Decode, Encode, Principal};
 use ic_agent::identity::Secp256k1Identity;
 use ic_agent::Agent;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug)]
 pub struct AttestationInput {
@@ -36,6 +40,36 @@ pub struct AttestationInput {
     pub verdict: String,
     pub findings_hash: String,
     pub ci_run_id: String,
+}
+
+/// Mirrors `forge-attestation-canister::validate_input` exactly (same field
+/// limits and hex rules), so `submit` rejects verdicts the canister would
+/// trap on instead of queueing them as poison entries that fail every
+/// flush. Keep in sync with the canister's `validate_input`.
+fn check_field(name: &str, value: &str, max: usize) -> Result<(), String> {
+    if value.is_empty() || value.len() > max || value.chars().any(|c| c.is_control()) {
+        return Err(format!("{name} must be 1..={max} bytes without control chars"));
+    }
+    Ok(())
+}
+
+fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
+    lens.contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_input(input: &AttestationInput) -> Result<(), String> {
+    check_field("repo", &input.repo, 128)?;
+    check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    check_field("score", &input.score, 16)?;
+    check_field("verdict", &input.verdict, 32)?;
+    check_field("ci_run_id", &input.ci_run_id, 128)?;
+    if !is_hex_of_len(&input.commit_sha, &[40, 64]) {
+        return Err("commit_sha must be 40 or 64 hex chars".to_string());
+    }
+    if !is_hex_of_len(&input.findings_hash, &[64]) {
+        return Err("findings_hash must be 64 hex chars".to_string());
+    }
+    Ok(())
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -86,15 +120,73 @@ fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
 
 /// Advisory lockfile serializing submit/flush read-modify-write cycles
 /// across processes. `create_new` is the atomic claim; a lock older than
-/// 60s is treated as stale (holder died) and reclaimed. Removed on drop.
+/// 60s is treated as stale (holder died) and reclaimed. The holder writes
+/// an ownership token into the lock file and a heartbeat thread refreshes
+/// its mtime every 10s while held (flush holds the lock across network
+/// delivery, which can exceed 60s), so a live holder is never reclaimed
+/// as stale. On drop the file is removed only if it still carries this
+/// holder's token, never a successor's.
 struct OutboxLock {
     path: PathBuf,
+    token: String,
+    stop: Arc<AtomicBool>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for OutboxLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.heartbeat.take() {
+            let _ = h.join();
+        }
+        if let Ok(content) = std::fs::read_to_string(&self.path) {
+            if content.trim() == self.token {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
+}
+
+fn lock_token() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// Refresh the lock file's mtime every 10s until `stop` is set, but only
+/// while the file still carries `token` (a reclaimed lock belongs to its
+/// new holder and must not be touched again).
+fn spawn_heartbeat(
+    path: PathBuf,
+    token: String,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            for _ in 0..100 {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let ours = std::fs::read_to_string(&path)
+                .map(|c| c.trim() == token)
+                .unwrap_or(false);
+            if !ours {
+                return;
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                let _ = f.write_all(token.as_bytes());
+            }
+        }
+    })
 }
 
 fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
@@ -102,7 +194,19 @@ fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
     let path = data_dir.join("outbox.lock");
     for _ in 0..100 {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(OutboxLock { path }),
+            Ok(mut f) => {
+                let token = lock_token();
+                f.write_all(token.as_bytes())?;
+                drop(f);
+                let stop = Arc::new(AtomicBool::new(false));
+                let heartbeat = spawn_heartbeat(path.clone(), token.clone(), stop.clone());
+                return Ok(OutboxLock {
+                    path,
+                    token,
+                    stop,
+                    heartbeat: Some(heartbeat),
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Ok(m) = std::fs::metadata(&path) {
                     if m.modified().map(|t| t.elapsed().map(|d| d.as_secs() > 60).unwrap_or(false)).unwrap_or(false) {
@@ -151,27 +255,25 @@ async fn build_agent(url: &str, identity_pem: &Path) -> Result<Agent> {
     Ok(agent)
 }
 
-/// Host part of `url` (lowercased, port/userinfo/brackets stripped), so
-/// trust decisions compare the exact host, never a substring.
+/// Host part of `url`, parsed with the WHATWG URL parser (the same parsing
+/// ic-agent applies): the host is percent-decoded before comparison, so
+/// `attacker%2eexample` is seen as `attacker.example`, not as a dotless
+/// local name. Trust decisions compare this exact decoded host.
 fn url_host(url: &str) -> Option<String> {
-    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next()?;
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let end = rest.find(']')?;
-        return Some(rest[..end].to_ascii_lowercase());
-    }
-    let host = hostport.split(':').next()?;
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
     Some(host.trim_end_matches('.').to_ascii_lowercase())
 }
 
-/// Local replica iff the exact host is a loopback alias or a single-label
-/// container/intranet hostname — `localhost.evil.example` is not local.
+/// Local replica iff the exact decoded host is a loopback alias or a
+/// single-label container/intranet hostname — `localhost.evil.example`
+/// and percent-encoded lookalikes such as `attacker%2eexample` are not
+/// local. Unparseable URLs are not local (fail closed: no root-key fetch).
 fn is_local_url(url: &str) -> bool {
     match url_host(url) {
         Some(h) => {
             matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
-                || (!h.is_empty() && !h.contains('.'))
+                || (!h.is_empty() && !h.contains('.') && !h.contains(':'))
         }
         None => false,
     }
@@ -188,6 +290,11 @@ async fn main() -> Result<()> {
             let verdict: AttestationInput =
                 serde_json::from_str(&std::fs::read_to_string(&file)?)
                     .with_context(|| format!("parse verdict file {file}"))?;
+            // Reject verdicts the canister would trap on before queueing;
+            // otherwise they sit pending forever, failing every flush.
+            if let Err(e) = validate_input(&verdict) {
+                anyhow::bail!("invalid verdict file {file}: {e}");
+            }
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
             let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
@@ -316,5 +423,104 @@ async fn main() -> Result<()> {
             eprintln!("usage: submit|flush|verify|pending (see file header)");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> AttestationInput {
+        AttestationInput {
+            repo: "local/forge-icp-drill".to_string(),
+            pr: 3,
+            commit_sha: "a".repeat(40),
+            reviewer_principal: "7nnh4-i2ofs-jmnjh-mutdi-ualnq-ig6ki-7h7w3-cpnt7-dweze-ubzph-7q"
+                .to_string(),
+            score: "4/5".to_string(),
+            verdict: "changes-requested".to_string(),
+            findings_hash: "a".repeat(64),
+            ci_run_id: "phase0-drill".to_string(),
+        }
+    }
+
+    #[test]
+    fn validate_input_accepts_sample_and_rejects_each_rule() {
+        assert!(validate_input(&sample()).is_ok());
+        assert!(validate_input(&AttestationInput {
+            commit_sha: "b".repeat(64),
+            ..sample()
+        })
+        .is_ok());
+        let cases: Vec<Box<dyn Fn(&mut AttestationInput)>> = vec![
+            Box::new(|i| i.repo = String::new()),
+            Box::new(|i| i.repo = "x".repeat(129)),
+            Box::new(|i| i.repo = "bad\u{1}repo".to_string()),
+            Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.reviewer_principal = "x".repeat(129)),
+            Box::new(|i| i.score = String::new()),
+            Box::new(|i| i.score = "x".repeat(17)),
+            Box::new(|i| i.score = "4/5\n".to_string()),
+            Box::new(|i| i.verdict = String::new()),
+            Box::new(|i| i.verdict = "x".repeat(33)),
+            Box::new(|i| i.ci_run_id = String::new()),
+            Box::new(|i| i.ci_run_id = "x".repeat(129)),
+            Box::new(|i| i.commit_sha = "drill-fixture-0003".to_string()),
+            Box::new(|i| i.commit_sha = "g".repeat(40)),
+            Box::new(|i| i.commit_sha = "a".repeat(41)),
+            Box::new(|i| i.findings_hash = "a".repeat(63)),
+            Box::new(|i| i.findings_hash = "z".repeat(64)),
+        ];
+        for mutate in cases {
+            let mut bad = sample();
+            mutate(&mut bad);
+            assert!(validate_input(&bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn is_local_url_uses_decoded_exact_host() {
+        for u in [
+            "http://127.0.0.1:8000/",
+            "http://[::1]:8000/",
+            "http://LOCALHOST:8000/",
+            "http://replica:8000/",
+        ] {
+            assert!(is_local_url(u), "must be local: {u}");
+        }
+        for u in [
+            "http://localhost.evil.example/",
+            "http://attacker%2eexample/",
+            "http://attacker%2Eexample:8000/",
+            "https://ic0.app/",
+            "http://[fd00::1]:8000/",
+            "not a url",
+        ] {
+            assert!(!is_local_url(u), "must not be local: {u}");
+        }
+        assert_eq!(
+            url_host("http://attacker%2eexample:8000/").as_deref(),
+            Some("attacker.example")
+        );
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("forge-outbox-{tag}-{}", lock_token()))
+    }
+
+    #[test]
+    fn lock_drop_removes_only_own_token() {
+        let dir = temp_data_dir("own");
+        let lock = acquire_lock(&dir).unwrap();
+        drop(lock);
+        assert!(!dir.join("outbox.lock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_data_dir("other");
+        let lock = acquire_lock(&dir).unwrap();
+        std::fs::write(dir.join("outbox.lock"), "other-token").unwrap();
+        drop(lock);
+        assert!(dir.join("outbox.lock").exists(), "successor lock must survive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
