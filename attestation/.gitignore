@@ -1,6 +1,8 @@
+# Principals are public identifiers, not secrets (F-49); identities/keys are.
 /target
 /forge-attestation.wasm
 /.icp
 /outbox-data
 /identity
 *.pem
+*.corrupt.*

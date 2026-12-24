@@ -1,13 +1,13 @@
-# Origin: forge
-defmodule Forge.CodingToolsTest do
+# Origin: wanda
+defmodule Wanda.CodingToolsTest do
   @moduledoc """
   The coding tools against a guest and the core that decides edits (roadmap, Phase 8), each called
   as a session calls it.
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{Core, EditCheck, Guest}
-  alias Forge.Executor.Guest, as: Tools
+  alias Wanda.{Core, EditCheck, Guest}
+  alias Wanda.Executor.Guest, as: Tools
 
   @moduletag timeout: 280_000
   @moduletag :capture_log
@@ -21,9 +21,9 @@ defmodule Forge.CodingToolsTest do
 
     File.mkdir_p!(tree)
     on_exit(fn -> File.rm_rf!(tree) end)
-    executor = Path.expand("guest/forge-executor")
+    executor = Path.expand("guest/wanda-executor")
     guest = start_supervised!({Guest, executor: executor, root: tree})
-    opts = [guest: guest, core: Core.command(Path.expand("core/main/forge_core"))]
+    opts = [guest: guest, core: Core.command(Path.expand("core/main/wanda_core"))]
     %{tree: tree, opts: opts}
   end
 

@@ -1,9 +1,9 @@
-# Origin: forge
-defmodule Forge.PortTest do
+# Origin: wanda
+defmodule Wanda.PortTest do
   @moduledoc "The host against the core binary: echo, refusals, exits and fuzzing."
   use ExUnit.Case, async: true
 
-  alias Forge.{CorePort, Envelope}
+  alias Wanda.{CorePort, Envelope}
 
   @max CorePort.max_frame()
   @exit_truncated 2
@@ -14,7 +14,7 @@ defmodule Forge.PortTest do
 
   # A Rattle binary needs AVX2. Without it, it runs under QEMU's processor.
   defp command do
-    core = Path.expand("core/main/forge_core")
+    core = Path.expand("core/main/wanda_core")
 
     if File.read!("/proc/cpuinfo") =~ ~r/\bavx2\b/,
       do: {core, []},

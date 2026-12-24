@@ -23,11 +23,21 @@ type AttestationInput = record {
   score : text;
   verdict : text;
 };
-service : {
+service : (vec principal) -> {
   attest : (AttestationInput) -> (nat64);
+  chain_snapshot : () -> (nat64, text) query;
   count : () -> (nat64) query;
   find_by_pr : (text, nat64) -> (vec Attestation) query;
+  find_by_pr_page : (text, nat64, nat64, nat64) -> (vec Attestation) query;
   get_attestation : (nat64) -> (opt Attestation) query;
+  is_corrupt_attestation : (nat64) -> (bool) query;
   log_root : () -> (text) query;
+  is_reviewer_allowed : (text) -> (bool) query;
+  set_controller : (text, bool) -> (bool);
+  set_reviewer_allowed : (text, bool) -> (bool);
   verify_attestation : (nat64, text) -> (bool);
+  verify_attestation_bounded : (nat64, text, nat64, text) -> (bool);
+  verify_attestation_full : (nat64, AttestationInput) -> (bool);
+  verify_attestation_full_bounded : (nat64, AttestationInput, nat64, text) -> (bool);
+  verify_attestation_range : (nat64, nat64, text) -> (bool);
 }

@@ -1,5 +1,12 @@
 canisters:
   - name: forge-attestation
+    # F-25: init takes an explicit (vec principal) of app-level
+    # controllers (see forge-attestation.did: service (vec principal)
+    # -> and canister derive_init_controllers). Install must pass it:
+    #   icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm --argument '(vec principal "<controller-principal>")'
+    # A plain install with no --argument traps on candid decode (or
+    # empty controllers); that controller then calls
+    # set_reviewer_allowed before the first attest (fail-closed allowlist).
     build:
       steps:
         - type: script

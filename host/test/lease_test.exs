@@ -1,8 +1,8 @@
-# Origin: forge
-defmodule Forge.LeaseTest do
+# Origin: wanda
+defmodule Wanda.LeaseTest do
   use ExUnit.Case, async: true
 
-  alias Forge.Lease
+  alias Wanda.Lease
 
   setup do
     dir =
