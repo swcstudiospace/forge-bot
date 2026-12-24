@@ -15,7 +15,9 @@ drill on three sample verdicts receipted, cargo tests green.
 against pre-fix code; a fresh-install re-drill at HEAD (install ->
 `set_reviewer_allowed` -> submit -> flush -> verify) has not been
 executed or receipted, including in the round-5 review-fix session
-(no replica run). Do not cite this spike as W1-complete, and do not
+(no replica run). Round-6 (F-50): still not executed or receipted
+in the round-6 review-fix session (no replica run available there).
+Do not cite this spike as W1-complete, and do not
 merge as Phase-0/W1 proof until that re-drill is executed and receipted.
 
 Components live under `attestation/` in this repo (branch

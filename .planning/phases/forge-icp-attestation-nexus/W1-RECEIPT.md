@@ -20,6 +20,12 @@
 > (no replica run); this file therefore still does NOT receipt W1
 > exit, and merging as Phase-0/W1 proof remains blocked until that
 > re-drill is executed and receipted here.
+>
+> **Round-6 (F-50):** still NOT executed or receipted in the round-6
+> review-fix session (no replica run available there); W1 exit proof
+> remains **NOT receipted** and this PR remains merge-blocked as
+> Phase-0/W1 proof until the fresh-install re-drill at reviewed HEAD
+> is executed and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

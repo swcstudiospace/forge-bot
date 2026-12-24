@@ -1965,6 +1965,23 @@ fn bounded_window_tied(
 /// F-68: recompute one bounded window `[log_index, end)` and require it
 /// to end exactly at caller-supplied `expected_end_root`.
 fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
+    // Standalone window proof: must tie to tip ROOT / checkpoint anchor.
+    chain_window_inner(log_index, end, expected_end_root, true)
+}
+
+/// F-51: composed window proof for client-side chaining to the tip.
+/// Non-tip windows prove only exact self-consistency (recompute-linked
+/// to `expected_end_root`); the tip window still requires the tie.
+/// Outbox `verify_chain`/`verify_first_window` compose contiguous
+/// windows under a stable snapshot ending in that tip window, so a
+/// valid entry >200 behind the tip verifies; a standalone non-tip
+/// `true` from this helper/`verify_attestation_range` is NOT by itself
+/// canonical-membership proof.
+fn chain_window_composed(log_index: u64, end: u64, expected_end_root: &str) -> bool {
+    chain_window_inner(log_index, end, expected_end_root, false)
+}
+
+fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require_tie: bool) -> bool {
     // F-32: bound by the effective tip, not the lagging COUNT cell.
     if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > effective_count() {
         return false;
@@ -2007,6 +2024,13 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
             .eq_ignore_ascii_case(&effective_end_root(end, expected_end_root))
     {
         return false;
+    }
+    // F-51: composed (non-tip) windows need only the exact-root
+    // self-consistency enforced above; membership is proven by the
+    // client chaining contiguous windows to a tip window, which
+    // still requires the tie below. An empty root proves nothing here.
+    if !require_tie && end != effective_count() {
+        return !expected_end_root.is_empty();
     }
     // F-31/F-41: caller-supplied end root alone proves only window
     // self-consistency; require a canonical tie: tip ROOT cell,
@@ -2160,7 +2184,9 @@ pub fn verify_attestation_bounded(
     {
         return false;
     }
-    chain_window(log_index, end_index, &expected_end_root)
+    // F-51: composed window — non-tip end is exact-root self-consistency
+    // chained by the caller to a tip-tied final window; tip end ties.
+    chain_window_composed(log_index, end_index, &expected_end_root)
 }
 
 /// F-34+F-35: certified check of *all* caller-supplied expected fields
@@ -2220,14 +2246,18 @@ pub fn verify_attestation_full_bounded(
         None => return false,
     };
     expected_matches(&target, log_index, &expected)
-        && chain_window(log_index, end_index, &expected_end_root)
+        // F-51: composed window (see verify_attestation_bounded).
+        && chain_window_composed(log_index, end_index, &expected_end_root)
 }
 
 /// Bounded window: `[start,end)` must link consecutively and end at
 /// `expected_end_root`. Chain windows per call (<=MAX_SCAN_PER_CALL, F-51).
 #[ic_cdk::update]
 pub fn verify_attestation_range(start: u64, end: u64, expected_end_root: String) -> bool {
-    chain_window(start, end, &expected_end_root)
+    // F-51: intermediate windows are exact-root self-consistency only;
+    // tip windows tie to ROOT. Membership requires composing contiguous
+    // windows to the tip (outbox verify_chain under a stable snapshot).
+    chain_window_composed(start, end, &expected_end_root)
 }
 
 ic_cdk::export_candid!();
@@ -3197,6 +3227,13 @@ mod tests {
         assert!(!chain_window(0, 100, &entries[99].1.entry_hash), "F-39: deep window >1 walk behind anchor/tip fails closed untied");
         assert!(chain_window(100, 200, &entries[199].1.entry_hash), "forward-walk ties to anchor within one window");
         assert!(chain_window(200, 251, ""));
+        // F-51: composed windows verify a >200-behind-tip entry end-to-end:
+        // intermediate exact-root windows chained to the tip-tied final one.
+        assert!(verify_attestation_range(0, 100, entries[99].1.entry_hash.clone()), "F-51: composed intermediate window");
+        assert!(verify_attestation_range(100, 200, entries[199].1.entry_hash.clone()));
+        assert!(verify_attestation_range(200, 251, String::new()), "F-51: composed tip window ties to ROOT");
+        assert!(!verify_attestation_range(0, 100, "f".repeat(64)), "F-51: wrong end root fails composed window");
+        assert!(verify_attestation_bounded(0, entries[0].1.findings_hash.clone(), 100, entries[99].1.entry_hash.clone()), "F-51: deep bounded first window composes");
         // F-28: deep dedup >100 entries behind the anchor cannot be
         // revalidated within one bounded walk — fails closed instead
         // of an O(n) recompute (outbox retries near the tip still ack).

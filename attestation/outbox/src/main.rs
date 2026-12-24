@@ -1053,9 +1053,11 @@ fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
             (Some(_pid), Some(n)) => n.parse().ok(),
             _ => None,
         };
+        // F-52: token is `pid-nanos-counter-randhex`; the counter is
+        // the third field, not the last (which is the random suffix).
         let counter: u64 = token
-            .rsplit('-')
-            .next()
+            .split('-')
+            .nth(2)
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
         let created = nanos.unwrap_or_else(|| {
@@ -2315,6 +2317,34 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(mode(&q[0]), 0o600);
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_claims_order_by_counter_not_random_suffix() {
+        // F-52: same-nanos shards order by counter (3rd token field),
+        // not by pid or the trailing random hex suffix.
+        let dir = temp_data_dir("claimorder");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "outbox-spill.claim.999-1000-10-0000000000000000",
+            "outbox-spill.claim.111-1000-2-ffffffffffffffff",
+            "outbox-spill.claim.555-999-99-aaaaaaaaaaaaaaaa",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let order: Vec<String> = orphan_claim_files(&dir)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "outbox-spill.claim.555-999-99-aaaaaaaaaaaaaaaa",
+                "outbox-spill.claim.111-1000-2-ffffffffffffffff",
+                "outbox-spill.claim.999-1000-10-0000000000000000",
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

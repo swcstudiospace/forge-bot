@@ -27,11 +27,15 @@ visible via `get_attestation`/`find_by_pr*`; scans and verify bound by
 the effective LOG tip, and `chain_snapshot().0` reports that effective tip
 (may exceed `count()` for a not-yet-reconciled orphan; an orphan whose ROOT write also trapped
 still fails verify closed until the next `attest`/`post_upgrade`
-reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded` windows
-prove canonical membership only when tied to consensus state (tip ROOT
-or checkpoint anchor, F-31/F-39) — an explicit caller-supplied end root
-alone never certifies; untied windows (incl. >1 bounded walk behind
-anchor/tip) fail closed.
+reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded`/`verify_attestation_range`
+windows prove canonical membership only when tied to consensus state
+(tip ROOT or checkpoint anchor, F-31/F-39) — an explicit caller-supplied
+end root alone never certifies a standalone window. F-51: non-tip
+windows are exact-root self-consistency only and must be composed by
+the caller as contiguous windows to a tip-tied final window (outbox
+`verify_chain`/`verify_first_window` under a stable snapshot), which
+verifies valid entries >200 behind the tip on a checkpoint-at-tip log;
+standalone `chain_window` still fails untied windows closed.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
 
 ## Deployment & bootstrap (F-24)
@@ -82,6 +86,10 @@ before installing.
 > this review-fix session (no replica run); merge remains blocked as
 > Phase-0/W1 proof until a fresh-install re-drill is executed and
 > receipted — do not cite host unit tests as that proof.
+> Round-6 (F-50): still NOT executed or receipted at reviewed HEAD in
+> the round-6 review-fix session (no replica run available there);
+> merge remains blocked as Phase-0/W1 proof until that re-drill is
+> executed and receipted — do not cite host unit tests as that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow
