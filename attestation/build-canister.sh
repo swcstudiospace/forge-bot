@@ -73,42 +73,13 @@ finally:
         os.close(src_fd)
 PYEOF
 else
-  # F-35: never a fixed tmp name cp would follow through a pre-planted
-  # symlink. Pid-suffixed tmp, created with noclobber (O_EXCL-like: an
-  # existing path or symlink fails the create), re-checked for symlink
-  # before and after the copy, then atomically renamed over dest.
-  TMP="./forge-attestation.wasm.tmp.$$"
-  if [ -e "$TMP" ] || [ -L "$TMP" ]; then
-    echo "build-canister.sh: tmp path $TMP already exists; refusing" >&2
-    exit 1
-  fi
-  ( set -o noclobber; : > "$TMP" ) 2>/dev/null || {
-    echo "build-canister.sh: cannot create tmp $TMP exclusively; refusing" >&2
-    exit 1
-  }
-  PRE_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
-  if [ -L "$TMP" ]; then
-    echo "build-canister.sh: tmp $TMP became a symlink; refusing" >&2
-    rm -f -- "$TMP"
-    exit 1
-  fi
-  # F-49: copy through the FD opened at exclusive-create time inside
-  # the same noclobber subshell — if the pathname is swapped for a
-  # symlink afterwards, cat still writes to the created inode, never
-  # through the symlink to an arbitrary target file.
-  ( exec 3<>"$TMP"; cat -- "$WASM_SRC" >&3 ) || {
-    echo "build-canister.sh: cannot copy wasm to tmp $TMP; refusing" >&2
-    rm -f -- "$TMP"
-    exit 1
-  }
-  POST_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
-  DEST_DIGEST="$(sha256sum -- "$TMP" | awk '{print $1}')"
-  if [ -L "$WASM_SRC" ] || [ -L "$TMP" ] || [ "$PRE_DIGEST" != "$POST_DIGEST" ] || [ "$PRE_DIGEST" != "$DEST_DIGEST" ]; then
-    echo "build-canister.sh: wasm artifact changed or became a symlink during copy; refusing" >&2
-    rm -f -- "$TMP"
-    exit 1
-  fi
-  mv -- "$TMP" ./forge-attestation.wasm
-  sha256sum ./forge-attestation.wasm
+  # F-5: refuse to build without python3. A shell fallback would read
+  # the source by pathname (`cat -- "$WASM_SRC"` follows whatever
+  # symlink sits there at cat time) and pathname-based PRE/POST
+  # sha256sum checks can be swapped back between checks, so the
+  # O_NOFOLLOW guarantee cannot be upheld on the read side. Fail
+  # closed instead of silently downgrading.
+  echo "build-canister.sh: python3 is required (no unsafe fallback); refusing to build" >&2
+  exit 1
 fi
 ls -la ./forge-attestation.wasm

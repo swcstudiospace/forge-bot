@@ -30,6 +30,7 @@ service : () -> {
   find_by_pr : (text, nat64) -> (vec Attestation) query;
   find_by_pr_page : (text, nat64, nat64, nat64) -> (vec Attestation) query;
   get_attestation : (nat64) -> (opt Attestation) query;
+  is_corrupt_attestation : (nat64) -> (bool) query;
   log_root : () -> (text) query;
   is_reviewer_allowed : (text) -> (bool) query;
   set_reviewer_allowed : (text, bool) -> (bool);

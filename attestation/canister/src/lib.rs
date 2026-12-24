@@ -415,12 +415,15 @@ fn find_orphan_index(
 ) -> Option<u64> {
     // Cheap dedup-key match first: full chain validation runs only for
     // a matching candidate, never for every scanned entry.
-    // F-45: no take(MAX_SCAN) bound here. A buried orphan deeper than
-    // 100 entries would otherwise be missed and `attest` would append
-    // a duplicate for the identical verdict, breaking idempotency.
-    // The dedup-key match is cheap relative to chain validation, which
-    // still runs only for a matching candidate.
+    // Bounded to the newest `MAX_SCAN_PER_CALL` entries (F-1): an
+    // unbounded scan costs O(n) SHA-256 + principal parses per
+    // dedup-miss `attest` and traps as the log grows, bricking new
+    // attestations. An orphan buried deeper than the window is not
+    // adopted here; it becomes reachable again as the checkpoint
+    // anchor advances on later writes, and failing to adopt only
+    // risks a duplicate entry, never an unbounded trap.
     entries
+        .take(MAX_SCAN_PER_CALL as usize)
         .find(|(k, v)| entry_matches_dedup_key(v, key) && is_valid(*k, v))
         .map(|(k, _)| k)
 }
@@ -434,10 +437,10 @@ fn orphan_index(key: &str) -> Option<u64> {
     LOG.with(|l| {
         let log = l.borrow();
         find_orphan_index(log.iter().rev(), key, |k, v| {
-            // F-45/F-46: a matching orphan far from the anchor must be
-            // validated against an anchor advanced toward it, not
-            // rejected (and then duplicated) for distance alone.
-            advance_checkpoint_toward(k);
+            // One bounded checkpoint window toward a matching candidate
+            // (never an unbounded `advance_checkpoint_toward` loop over
+            // the whole log, F-1); validation stays anchor-based.
+            advance_checkpoint(k);
             is_valid_stored_entry(k, v)
         })
     })
@@ -802,12 +805,21 @@ fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
 /// scan (tip within one window of genesis) from an inconclusive one.
 /// F-21: LOG tip skipping sentinel/corrupt records (key or value
 /// `u64::MAX`), so a corrupt tip cannot poison reconcile/packing.
+/// F-9: a stored record is corrupt iff it decodes to the sentinel
+/// (`log_index == u64::MAX`) or its embedded index disagrees with its
+/// key. `get_attestation` hides such records (returns `None`, like a
+/// missing index), so this predicate backs the in-band
+/// `is_corrupt_attestation` signal distinguishing corruption from absence.
+fn is_corrupt_record(key: u64, entry: &Attestation) -> bool {
+    key == u64::MAX || entry.log_index == u64::MAX || entry.log_index != key
+}
+
 fn log_tip() -> Option<u64> {
     LOG.with(|l| {
         l.borrow()
             .iter()
             .rev()
-            .find(|(k, v)| *k != u64::MAX && v.log_index == *k)
+            .find(|(k, v)| !is_corrupt_record(*k, v))
             .map(|(k, _)| k)
     })
 }
@@ -907,6 +919,39 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     last_valid
 }
 
+/// F-4: a dedup hit may be re-acked only when the stored entry is
+/// tied to consensus state: valid against the persisted checkpoint
+/// anchor, or within one window of the effective tip with its
+/// successor chain recomputing exactly to the ROOT cell. Self-validity
+/// alone (recompute from its own `prev_hash`) is never sufficient —
+/// a tampered-but-self-consistent entry would otherwise be acked and
+/// dropped by the outbox while later verify fails.
+fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
+    if is_valid_stored_entry(idx, entry) {
+        return true;
+    }
+    let n = effective_count();
+    if idx >= n || n - idx > MAX_SCAN_PER_CALL {
+        return false;
+    }
+    let Some(mut root) = recomputed_entry_root(entry) else {
+        return false;
+    };
+    for i in (idx + 1)..n {
+        let Some(succ) = get_attestation(i) else {
+            return false;
+        };
+        if succ.log_index != i {
+            return false;
+        }
+        match recompute_entry(&succ, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    root == current_root()
+}
+
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
     reconcile_state();
@@ -976,16 +1021,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
             Some(entry)
                 if entry.log_index == dedup_idx
                     && entry_matches_dedup_key(entry, &key)
-                    && (is_valid_stored_entry(dedup_idx, entry)
-                        // F-46: a COUNTED dedup promise was written only
-                        // after LOG/ROOT/COUNT committed, so a self-valid
-                        // matching entry is re-ackable even when it sits
-                        // >100 from the checkpoint anchor (advance first
-                        // so the common case still validates via anchor).
-                        || (advance_checkpoint_toward(dedup_idx),
-                            dedup_is_counted(packed)
-                                && stored_entry_self_valid(dedup_idx, entry))
-                            .1) => {}
+                    && dedup_entry_trusted(dedup_idx, entry) => {}
             _ => panic!(
                 "attest: dedup entry {dedup_idx} failed revalidation; refusing to ack stale index"
             ),
@@ -1087,7 +1123,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         genesis_root()
     } else {
         // F-39: trap on a broken predecessor instead of forking from ROOT.
-        require_prev_root(log_index, prev_root_for(log_index))
+        require_prev_root(log_index, prev_root_for(log_index, true))
     };
     let prev_hash = hex::encode(prev_root);
     let entry_hash = chain_hash(&prev_root, &prev_hash, log_index, &input, timestamp, &attested_by);
@@ -1237,7 +1273,20 @@ pub fn get_attestation(log_index: u64) -> Option<Attestation> {
     // F-100: never surface the corrupt-record sentinel (log_index=MAX)
     // as if it were a real entry at the requested index.
     LOG.with(|l| l.borrow().get(&log_index))
-        .filter(|a| a.log_index != u64::MAX)
+        .filter(|a| !is_corrupt_record(log_index, a))
+}
+
+/// F-9: in-band corruption signal. True iff a record is stored at
+/// `log_index` but decodes corrupt (sentinel / index mismatch), so
+/// clients can distinguish a corrupt index — whose verify windows
+/// fail closed forever — from a merely absent one. Missing index: false.
+#[ic_cdk::query]
+pub fn is_corrupt_attestation(log_index: u64) -> bool {
+    LOG.with(|l| {
+        l.borrow()
+            .get(&log_index)
+            .is_some_and(|a| is_corrupt_record(log_index, &a))
+    })
 }
 
 /// F-90/F-96: the submitting identity must be the named reviewer.
@@ -1298,12 +1347,19 @@ pub fn log_root() -> String {
 /// first-read value under a different root. Both fields are read here
 /// within one execution, so no update/reconcile can interleave between
 /// them and the pair always describes one instant of the log.
-/// F-32: the count is the effective (LOG-tip) count, not the COUNT
-/// cell, so `chain_snapshot().0 > count()` visibly signals an
-/// unreconciled orphan tip while the pairing stays within one execution.
+/// F-2: pair the COUNT cell with the ROOT cell — both are read within
+/// this one execution, so the pair always coexisted on-chain. The
+/// effective (LOG-tip) count is deliberately NOT used here: after a
+/// trap between the LOG/ROOT and COUNT writes it can name an orphan
+/// tip while ROOT still lags (or vice versa), certifying a pair that
+/// never coexisted. Scans still use `effective_count()` so an orphan
+/// stays visible until the next update reconciles COUNT/ROOT;
+/// `chain_snapshot().0 != effective_count()` is not exposed, so
+/// clients must run an update (or accept the COUNT/ROOT pair) before
+/// trusting the tip — verify paths fail closed on an unreconciled orphan.
 #[ic_cdk::query]
 pub fn chain_snapshot() -> (u64, String) {
-    (effective_count(), log_root())
+    (count(), log_root())
 }
 
 /// F-39: a broken predecessor link must trap instead of falling back to
@@ -1408,7 +1464,7 @@ fn recomputed_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
     recompute_entry(entry, &prev_root)
 }
 
-fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
+fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 32]> {
     if log_index == 0 {
         return Some(genesis_root());
     }
@@ -1417,9 +1473,14 @@ fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
         return None;
     }
     // F-15/F-42/F-47: the predecessor must be checkpoint-anchored
-    // valid when reachable; advance the anchor toward it first so a
-    // lagging checkpoint does not fail every far-behind window.
-    advance_checkpoint_toward(log_index - 1);
+    // valid when reachable. Only the attest (write) path may advance
+    // the persisted checkpoint toward it; verify paths pass
+    // `advance_checkpoint_first=false` so a verify call is read-only
+    // w.r.t. CHECKPOINT (F-3) and can never turn a caller-supplied
+    // window into the anchor for later calls.
+    if advance_checkpoint_first {
+        advance_checkpoint_toward(log_index - 1);
+    }
     if !is_valid_stored_entry(log_index - 1, &prev) {
         // Fallback for a predecessor far *behind* the anchor (anchor
         // advanced past it): checkpoint distance alone must not reject
@@ -1514,15 +1575,15 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
     if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > effective_count() {
         return false;
     }
-    // F-40/F-41/F-42: advance the checkpoint toward the window end
-    // first (in bounded windows). Intermediate windows and windows
-    // straddling the anchor then tie via end==anchor_next /
-    // end_root==anchor_root instead of being rejected solely for
-    // not reaching the tip or sitting at genesis. A concurrent
-    // append only moves the tip, never this tie.
-    advance_checkpoint_toward(end.saturating_sub(1));
+    // F-3: verify is read-only w.r.t. CHECKPOINT. The persisted
+    // anchor (advanced only by attest/reconcile writes tied to ROOT)
+    // is the sole anchor a window may tie to; walking the checkpoint
+    // over this caller-supplied window and then accepting
+    // `end == anchor_next` would let one verify call permanently
+    // promote its own window to canonical. Windows ahead of a lagging
+    // anchor fail closed until a write advances the anchor past them.
     let (anchor_next, anchor_root) = checkpoint_anchor();
-    let mut prev_root = match prev_root_for(log_index) {
+    let mut prev_root = match prev_root_for(log_index, false) {
         Some(r) => r,
         None => return false,
     };
@@ -1586,7 +1647,7 @@ fn chain_certified(log_index: u64) -> bool {
             _ => return false,
         }
     }
-    match prev_root_for(log_index) {
+    match prev_root_for(log_index, false) {
         Some(prev) => suffix_reaches_root(&entries, prev, &log_root()),
         None => false,
     }
@@ -1994,6 +2055,30 @@ mod tests {
             find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, (*v).clone())), &key, |k, _| k != 0),
             None
         );
+        // F-1: scan is bounded to the newest MAX_SCAN_PER_CALL entries;
+        // an orphan deeper than the window is not found (no O(n) scan).
+        let mut deep: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=(MAX_SCAN_PER_CALL) {
+            let e = record_ci(i, 100 + i, prev, &format!("deep-{i}"));
+            prev = root_of(&e);
+            deep.push((i, e));
+        }
+        let mut deep_input = sample();
+        deep_input.ci_run_id = "deep-0".to_string();
+        let deep_key = dedup_key(&deep_input, &deep_input.reviewer_principal);
+        assert_eq!(
+            find_orphan_index(deep.iter().rev().map(|(k, v)| (*k, (*v).clone())), &deep_key, |_, _| true),
+            None,
+            "orphan at depth MAX_SCAN_PER_CALL+1 must be outside the bounded window"
+        );
+        let mut near_input = sample();
+        near_input.ci_run_id = "deep-1".to_string();
+        let near_key = dedup_key(&near_input, &near_input.reviewer_principal);
+        assert_eq!(
+            find_orphan_index(deep.iter().rev().map(|(k, v)| (*k, (*v).clone())), &near_key, |_, _| true),
+            Some(1)
+        );
     }
 
     #[test]
@@ -2293,6 +2378,39 @@ mod tests {
     }
 
     #[test]
+    fn attest_e2e_dedup_hit_traps_on_self_consistent_tamper() {
+        // F-4: timestamp is not in the dedup key, so tampering it and
+        // recomputing entry_hash yields a self-valid, key-matching
+        // entry — it must still trap (not tied to anchor/ROOT).
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
+        let mut bad = get_attestation(0).unwrap();
+        bad.timestamp = 999;
+        let h = chain_hash(&genesis_root(), &bad.prev_hash, 0, &entry_input(&bad), 999, &bad.attested_by);
+        bad.entry_hash = hex::encode(h);
+        assert!(stored_entry_self_valid(0, &bad), "tamper is self-consistent by construction");
+        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        assert_attest_panics(sample(), &reviewer, "failed revalidation");
+    }
+
+    #[test]
+    fn corrupt_attestation_is_distinguishable_from_absent() {
+        // F-9: sentinel at key 1 is hidden by get_attestation but
+        // reported by is_corrupt_attestation; absent index is neither.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "corr-a");
+        plant(&[(0, e0.clone())], root_of(&e0), 2);
+        let mut sentinel = e0.clone();
+        sentinel.log_index = u64::MAX;
+        LOG.with(|l| l.borrow_mut().insert(1, sentinel).expect("plant sentinel"));
+        assert!(get_attestation(1).is_none());
+        assert!(is_corrupt_attestation(1));
+        assert!(!is_corrupt_attestation(0));
+        assert!(!is_corrupt_attestation(99));
+    }
+
+    #[test]
     fn attest_e2e_quota_and_global_cap_trap() {
         reset_test_state();
         let reviewer = sample().reviewer_principal.clone();
@@ -2335,11 +2453,12 @@ mod tests {
         let e1 = record_ci(1, 200, root_of(&e0), "tw-b");
         let e2 = record_ci(2, 300, root_of(&e1), "tw-c");
         plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e2), 3);
-        // F-40: an intermediate genesis window now ties by advancing
-        // the checkpoint over its recomputed links (end==anchor), so
-        // the chained verify walk can certify it on the way to the tip;
-        // a wrong caller root still fails closed.
-        assert!(chain_window(0, 2, &e1.entry_hash));
+        // F-3: verify is read-only w.r.t. CHECKPOINT — an intermediate
+        // genesis window must NOT tie by walking the anchor over it
+        // (and must not persist that walk); it fails closed until a
+        // write advances the anchor.
+        assert!(!chain_window(0, 2, &e1.entry_hash));
+        assert_eq!(checkpoint_anchor(), (0, genesis_root()), "verify must not persist checkpoint");
         assert!(!chain_window(0, 2, &"f".repeat(64)));
         plant(&[], root_of(&e1), 2);
         assert!(chain_window(0, 2, &e1.entry_hash));
@@ -2357,7 +2476,10 @@ mod tests {
         plant(&[(0, e0), (1, e1.clone())], root_of(&e1), 1);
         assert_eq!(count(), 1);
         assert_eq!(effective_count(), 2);
-        assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
+        // F-2: snapshot pairs COUNT cell with ROOT cell (both read in
+        // one execution), never the effective count with a lagging root.
+        assert_eq!(chain_snapshot(), (1, e1.entry_hash.clone()));
+        assert_eq!(chain_snapshot(), (count(), log_root()));
         assert!(find_by_pr_page(e1.repo.clone(), e1.pr, 0, 100)
             .iter()
             .any(|a| a.log_index == 1));

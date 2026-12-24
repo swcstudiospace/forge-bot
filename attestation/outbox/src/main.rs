@@ -153,37 +153,18 @@ enum FailureKind {
     Permanent,
 }
 
-fn classify_delivery_error(msg: &str) -> FailureKind {
-    // F-112: classify by cause. Quota/global-cap/invalid-input traps can
-    // never succeed on retry for this verdict/pre-call state chain some
-    // can be fixed (allowlist) so they stay transient but still burn
-    // attempts below, quarantining after MAX_DELIVERY_ATTEMPTS.
-    let m = msg.to_ascii_lowercase();
-    // F-18: never quarantine on bare substrings — replica/network text
-    // can contain "quota"/"cap" transiently, and ic-agent wrapping can
-    // surround (but not rewrite) the canister trap text. Permanent only
-    // for the canister's own anchored `attest: <trap>` payloads, which
-    // survive wrapping verbatim in the canister-error message.
-    // F-11: identity mismatch / allowlist / broken-predecessor traps are
-    // transient and fixable by retrying with the cause fixed.
-    if m.contains("caller is not the reviewer")
-        || m.contains("reviewer is not on the allowlist")
-        || m.contains("predecessor chain broken")
-        || m.contains("dedup entry")
-    {
-        return FailureKind::Transient;
-    }
-    let permanent_traps = [
-        "attest: reviewer quota exceeded",
-        "attest: global attestation cap reached",
-        "attest: invalid input",
-        "attest: encoded record exceeds",
-    ];
-    if permanent_traps.iter().any(|p| m.contains(p)) {
-        FailureKind::Permanent
-    } else {
-        FailureKind::Transient
-    }
+fn classify_delivery_error(_msg: &str) -> FailureKind {
+    // F-7: never classify Permanent from an error string. The wrapped
+    // ic-agent error is untrusted text (a replica/network error page or
+    // a compromised response can contain "attest: reviewer quota
+    // exceeded" / "global attestation cap" / "invalid input" anywhere),
+    // and substring matching it would permanently quarantine a
+    // deliverable verdict. Permanent classification requires a locally
+    // verified cause — the only such path is the local encode failure
+    // in `flush`, which records Permanent directly. All delivery
+    // errors are therefore Transient here: no attempt burned, entry
+    // stays pending for a later flush.
+    FailureKind::Transient
 }
 
 /// F-76/F-89: record one failed delivery attempt; returns true iff the
@@ -1025,6 +1006,16 @@ fn force_pending(e: &mut OutboxEntry) {
 /// F-87 startup sweep: fold orphan claims into `entries`, persist under
 /// the fenced write, then unlink the claims. On persist error the
 /// claims stay on disk for the next sweep — entries are never lost.
+type ClaimFingerprint = (u64, Option<SystemTime>, u64, u64);
+fn claim_fingerprint(path: &Path) -> Option<ClaimFingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok(), m.dev(), m.ino()))
+}
+fn claim_unchanged(path: &Path, fp: &ClaimFingerprint) -> bool {
+    claim_fingerprint(path).as_ref() == Some(fp)
+}
+
 fn sweep_orphan_claims(
     data_dir: &Path,
     entries: &mut Vec<OutboxEntry>,
@@ -1034,6 +1025,11 @@ fn sweep_orphan_claims(
     if claims.is_empty() {
         return Ok(());
     }
+    // F-6/F-51: fingerprint every claim at enumeration, before reading.
+    let fps: Vec<(PathBuf, Option<ClaimFingerprint>)> = claims
+        .iter()
+        .map(|c| (c.clone(), claim_fingerprint(c)))
+        .collect();
     let mut fresh = orphan_claim_entries(data_dir, entries, true)?;
     if !fresh.is_empty() {
         for e in fresh.iter_mut() {
@@ -1043,11 +1039,16 @@ fn sweep_orphan_claims(
         }
         write_entries(data_dir, entries, lock)?;
     }
-    for claim in &claims {
-        // F-51: only unlink claims that were present in the snapshot
-        // above and whose size/mtime are unchanged since enumeration;
-        // a claim still changing is left for the next sweep.
-        let _ = std::fs::remove_file(claim);
+    for (claim, fp) in &fps {
+        // Only unlink a claim whose size/mtime/inode are unchanged
+        // since enumeration; a claim appended to in the meantime
+        // (concurrent submitter) is left for the next sweep, where
+        // multiset dedup absorbs any already-merged entries.
+        if let Some(fp) = fp {
+            if claim_unchanged(claim, fp) {
+                let _ = std::fs::remove_file(claim);
+            }
+        }
     }
     Ok(())
 }
@@ -1227,6 +1228,47 @@ fn chain_walk_outcome(walk_ok: bool, snapshot_stable: bool) -> ChainWalkOutcome 
         (false, true) => ChainWalkOutcome::Rejected,
         _ => ChainWalkOutcome::Retry,
     }
+}
+
+/// F-8: first-window certified check under snapshot stability, like
+/// `verify_chain`. A snapshot fetched before `fetch_entry_hash` may be
+/// stale by the bounded call (log grew), making the end root mismatch
+/// and falsely rejecting; retry while the snapshot keeps changing and
+/// only a stable snapshot yields a verdict. Exhaustion is Err
+/// (inconclusive), never a false rejection.
+async fn verify_first_window<F>(
+    agent: &Agent,
+    canister: &Principal,
+    index: u64,
+    method: &str,
+    make_arg: F,
+) -> Result<bool>
+where
+    F: Fn(u64, String) -> Result<Vec<u8>>,
+{
+    for _attempt in 0..5 {
+        let (cnt, root) = fetch_chain_snapshot(agent, canister).await?;
+        if index >= cnt {
+            if fetch_chain_snapshot(agent, canister).await? == (cnt, root) {
+                return Ok(false);
+            }
+            continue;
+        }
+        let end = (index + 100).min(cnt);
+        let end_root = fetch_entry_hash(agent, canister, end - 1).await?;
+        let arg = make_arg(end, end_root)?;
+        let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
+        let ok = Decode!(b.as_slice(), bool)?;
+        let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
+        match chain_walk_outcome(ok, stable) {
+            ChainWalkOutcome::Verified => return Ok(true),
+            ChainWalkOutcome::Rejected => return Ok(false),
+            ChainWalkOutcome::Retry => continue,
+        }
+    }
+    anyhow::bail!(
+        "verify: chain snapshot kept changing after 5 attempts (log growing or replica lagging); retry verify"
+    )
 }
 
 async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
@@ -1516,49 +1558,33 @@ async fn main() -> Result<()> {
                         // for the first window (`verify_attestation_full_bounded`
                         // incl. attested_by check), then bounded range windows
                         // chained to the tip root (F-61/F-78).
-                        // F-91: consistent snapshot for count+root.
-                        let (cnt, _snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
-                        let certified_full = if index >= cnt {
-                            false
-                        } else {
-                            let end = (index + 100).min(cnt);
-                            // F-17: "" anchors only at the tip; an
-                            // intermediate window needs its explicit end
-                            // root (verify_chain then chains to the tip).
-                            // F-37: always pass the explicit end root — "" only
-                            // anchors when end==current count, so a concurrent
-                            // append against this stale snapshot would fail.
-                            let end_root = fetch_entry_hash(&agent, &canister, end - 1).await?;
-                            let b = agent
-                                .update(&canister, "verify_attestation_full_bounded")
-                                .with_arg(Encode!(&index, &exp, &end, &end_root)?)
-                                .call_and_wait()
-                                .await?;
-                            Decode!(b.as_slice(), bool)?
-                        };
+                        // F-8: first window under snapshot stability
+                        // (explicit end root per F-37; retry on growth).
+                        let certified_full = verify_first_window(
+                            &agent,
+                            &canister,
+                            index,
+                            "verify_attestation_full_bounded",
+                            |end, end_root| Ok(Encode!(&index, &exp, &end, &end_root)?),
+                        )
+                        .await?;
                         certified_full && verify_chain(&agent, &canister, index).await?
                     } else {
                         // F-1: bind findings_hash inside consensus for
                         // the first window (`verify_attestation_bounded`),
                         // not only against the uncertified readback above;
                         // range windows then chain to the tip root.
-                        let (cnt, _snap_root) = fetch_chain_snapshot(&agent, &canister).await?;
-                        let certified_bounded = if index >= cnt {
-                            false
-                        } else {
-                            let end = (index + 100).min(cnt);
-                            // F-17: "" anchors only at the tip; an
-                            // intermediate window needs its explicit end
-                            // root (verify_chain then chains to the tip).
-                            // F-37: explicit end root (see full_bounded above).
-                            let end_root = fetch_entry_hash(&agent, &canister, end - 1).await?;
-                            let b = agent
-                                .update(&canister, "verify_attestation_bounded")
-                                .with_arg(Encode!(&index, &findings_hash, &end, &end_root)?)
-                                .call_and_wait()
-                                .await?;
-                            Decode!(b.as_slice(), bool)?
-                        };
+                        // F-8: first window under snapshot stability.
+                        let certified_bounded = verify_first_window(
+                            &agent,
+                            &canister,
+                            index,
+                            "verify_attestation_bounded",
+                            |end, end_root| {
+                                Ok(Encode!(&index, &findings_hash, &end, &end_root)?)
+                            },
+                        )
+                        .await?;
                         certified_bounded && verify_chain(&agent, &canister, index).await?
                     };
                     println!("verify_attestation (certified update call): {ok}");
@@ -1754,6 +1780,20 @@ mod tests {
     }
 
     #[test]
+    fn claim_fingerprint_detects_append() {
+        // F-6: sweep must not unlink a claim that changed since enumeration.
+        let dir = temp_data_dir("claimfp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let claim = dir.join("outbox-spill.claim.999");
+        std::fs::write(&claim, "{}\n").unwrap();
+        let fp = claim_fingerprint(&claim).unwrap();
+        assert!(claim_unchanged(&claim, &fp));
+        std::fs::write(&claim, "{}\n{}\n").unwrap();
+        assert!(!claim_unchanged(&claim, &fp), "appended claim must be left for next sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn orphan_claim_dedup_ignores_mutable_fields() {
         // F-12: claim copy (pending/seq=0/attempts=0, no log_index) must
         // match the merged entry even after it was acked (status,
@@ -1779,9 +1819,12 @@ mod tests {
         assert_eq!(classify_delivery_error("attest: reviewer is not on the allowlist"), FailureKind::Transient);
         // F-11: identity mismatch is transient/fixable, never quarantining.
         assert_eq!(classify_delivery_error("attest: caller is not the reviewer principal"), FailureKind::Transient);
-        // F-36: wrapped permanent traps still classify permanent.
-        assert_eq!(classify_delivery_error("attest: reviewer quota exceeded (10000 entries)"), FailureKind::Permanent);
-        assert_eq!(classify_delivery_error("attest: global attestation cap reached"), FailureKind::Permanent);
+        // F-7: quota/cap/invalid-input substrings in an untrusted error
+        // string never classify Permanent (would quarantine forever).
+        assert_eq!(classify_delivery_error("attest: reviewer quota exceeded (10000 entries)"), FailureKind::Transient);
+        assert_eq!(classify_delivery_error("attest: global attestation cap reached"), FailureKind::Transient);
+        assert_eq!(classify_delivery_error("attest: invalid input: x"), FailureKind::Transient);
+        assert_eq!(classify_delivery_error("replica error page: attest: reviewer quota exceeded"), FailureKind::Transient);
         // F-34: recovered spill/claim entries are forced pending.
         let mut recovered = OutboxEntry { seq: 9, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 };
         force_pending(&mut recovered);
