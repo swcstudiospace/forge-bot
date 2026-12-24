@@ -71,7 +71,9 @@ defmodule Forge.Guests do
         {:error, {:already_started, pid}} -> pid
       end
 
-    case GenServer.call(keeper, what, config.wait + 120_000) do
+    # A discard at its longest finds where the guest runs, empties it, ends it and waits for Nomad
+    # to see that: two waits and two commands of a minute each.
+    case GenServer.call(keeper, what, 2 * config.wait + 150_000) do
       :gone -> ask(guests, key, what, tries - 1)
       answer -> answer
     end
