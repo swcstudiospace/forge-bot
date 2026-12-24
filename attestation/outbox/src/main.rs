@@ -1,3 +1,4 @@
+// Origin: wanda
 //! Forge attestation outbox (Component A, runner side).
 //!
 //! Fire-and-forget by design (forge-icp-design/DESIGN-NOTE.md §3):

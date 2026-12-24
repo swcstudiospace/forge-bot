@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Origin: wanda
 # Build the attestation canister wasm. Run from the attestation/ directory.
 set -euo pipefail
 # F-48: never source an arbitrary host env file (/data/dev/env.sh was a

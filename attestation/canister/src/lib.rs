@@ -1,3 +1,4 @@
+// Origin: wanda
 //! Forge verdict-attestation canister (Component A, Phase 0 spike).
 //!
 //! Append-only attestation log on the Internet Computer. One entry per
