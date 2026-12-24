@@ -12,7 +12,7 @@ defmodule Wanda.Executor do
   """
   @callback run(
               call :: %{id: String.t(), name: String.t(), args: term()},
-              emit :: (term() -> :ok | {:error, :dropped}),
+              emit :: (term() -> :ok),
               opts :: term()
             ) :: {:ok, term()} | {:error, term()}
 

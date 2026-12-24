@@ -56,9 +56,9 @@ defmodule Wanda.Host do
   @sources ~w(operator runtime)
   @id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @max_content 1_048_576
-  # Overall bound for one Host.call (locate + deliver, across restarts). A core step takes at
-  # most 30 s, so this also bounds how long a caller can be held by a slow/busy session.
-  @wait_ms 30_000
+  @wait_ms 5_000
+  # Longer than the 30 s that a session may wait for one step of its core.
+  @call_ms 40_000
 
   defmodule Refuse do
     @moduledoc "The approver when none is configured: it refuses."
@@ -86,15 +86,7 @@ defmodule Wanda.Host do
   end
 
   @impl true
-  def init(opts_or_config) do
-    # Validation lives here so a direct init/1 or child-spec start cannot bypass it.
-    config =
-      case opts_or_config do
-        opts when is_list(opts) -> config(opts)
-        %{} = given -> config(pick_options(given))
-        _other -> refuse("options are a keyword list")
-      end
-
+  def init(config) do
     File.mkdir_p!(config.root)
 
     children = [
@@ -156,32 +148,9 @@ defmodule Wanda.Host do
          config = config!(host),
          :ok <- known(config, session),
          {:ok, warden} <- ensure(config, session) do
-      revive_call(warden)
+      GenServer.call(warden, :revive, @call_ms)
     end
   end
-
-  # A warden still starting a long journal must not crash the reviving caller.
-  defp revive_call(warden) do
-    GenServer.call(warden, :revive, @wait_ms)
-  catch
-    :exit, _reason -> {:error, :restarting}
-  end
-
-  @doc false
-  # Re-resolved at each turn (see Wanda.Session): true unless a JsonFile policy now
-  # resolves inside the work tree (or not at all).
-  def policy_allowed?(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
-    case Map.fetch(config, :work_tree) do
-      :error -> not guest_executor?(config.executor)
-      {:ok, tree} ->
-        resolved_path = resolve(path)
-        resolved_tree = resolve(tree)
-        resolved_path != :unresolved and resolved_tree != :unresolved and
-          not inside?(resolved_path, resolved_tree)
-    end
-  end
-
-  def policy_allowed?(_config), do: true
 
   # A session that could not be started may have a warden and no journal.
   defp known(config, session) do
@@ -235,19 +204,14 @@ defmodule Wanda.Host do
 
   # Waits out a restart. A session that dies with the request in hand may or may not have taken it,
   # which only the caller can decide what to do about.
-  defp call(config, session, request, deadline), do: call(config, session, request, deadline, nil)
-
-  # The warden is ensured once and reused across retries (F-90): only a dead
-  # warden is re-ensured, so retries cannot start a second warden/session race.
-  # An exhausted budget answers {:error, :restarting} to the caller.
-  defp call(config, session, request, deadline, warden) do
-    case attempt(config, session, request, deadline, warden) do
-      {:error, :restarting, warden} ->
+  defp call(config, session, request, deadline) do
+    case attempt(config, session, request) do
+      {:error, :restarting} = waiting ->
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(20)
-          call(config, session, request, deadline, warden)
+          call(config, session, request, deadline)
         else
-          {:error, :restarting}
+          waiting
         end
 
       done ->
@@ -255,84 +219,23 @@ defmodule Wanda.Host do
     end
   end
 
-  # Only @options are taken from a stored config map: internal keys (registry/events/
-  # sessions/ends_turn, atom or string) and any other extras are re-derived, not refused.
-  @internal [:registry, :events, :sessions, :ends_turn]
-
-  defp pick_options(given) do
-    allowed = Enum.map(@options ++ @internal, &Atom.to_string/1)
-
-    unknown =
-      given
-      |> Map.keys()
-      |> Enum.map(&to_string/1)
-      |> Enum.reject(&(&1 in allowed))
-
-    with [_ | _] <- unknown, do: refuse("unknown options: #{inspect(unknown)}")
-
-    # Prefer the atom key when both forms are present: yielding both would put a
-    # duplicate key in the keyword list and let Map.new/1 pick arbitrarily.
-    for key <- @options,
-        {:ok, value} <- [fetch_option(given, key)],
-        do: {key, value}
-  end
-
-  defp fetch_option(given, key) do
-    case Map.fetch(given, key) do
-      {:ok, _value} = ok -> ok
-      :error -> Map.fetch(given, Atom.to_string(key))
+  defp attempt(config, session, request) do
+    with {:ok, warden} <- ensure(config, session),
+         {:ok, pid} <- locate(warden) do
+      deliver(pid, request)
     end
   end
-
-  defp attempt(config, session, request, deadline, warden) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :restarting, warden}
-    else
-      warden =
-        if is_pid(warden) and Process.alive?(warden),
-          do: {:ok, warden},
-          else: ensure(config, session)
-
-      case warden do
-        {:ok, warden} ->
-          case locate(warden, remaining) do
-            {:ok, pid} ->
-              case deliver(pid, request, deadline - System.monotonic_time(:millisecond)) do
-                {:error, :restarting} -> {:error, :restarting, warden}
-                done -> done
-              end
-
-            {:error, :restarting} ->
-              {:error, :restarting, warden}
-
-            other ->
-              other
-          end
-
-        {:error, _reason} = error ->
-          {:error, :restarting, nil} |> tap_error(error)
-      end
-    end
-  end
-
-  # ensure/2 failure also waits out the budget as :restarting (nothing was sent).
-  defp tap_error(waiting, _error), do: waiting
 
   # Nothing has been sent yet, so a warden that is gone or still starting its session is waited for.
-  defp locate(warden, remaining) when remaining > 0 do
-    GenServer.call(warden, :session, remaining)
+  # Loading a long journal can take longer than a call's default wait.
+  defp locate(warden) do
+    GenServer.call(warden, :session, @call_ms)
   catch
     :exit, _reason -> {:error, :restarting}
   end
 
-  defp locate(_warden, _remaining), do: {:error, :restarting}
-
-  defp deliver(_pid, _request, remaining) when remaining <= 0, do: {:error, :restarting}
-
-  defp deliver(pid, request, remaining) do
-    GenServer.call(pid, request, remaining)
+  defp deliver(pid, request) do
+    GenServer.call(pid, request, @call_ms)
   catch
     # The process was already gone, so it took nothing.
     :exit, {:noproc, _call} -> {:error, :restarting}
@@ -366,25 +269,14 @@ defmodule Wanda.Host do
 
   defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)
 
-  # Only existence and the executable bit are checked here: an empty or ill-formed
-  # executable passes start and fails at Core.open when a session first tries to run it.
+  # A core that cannot be started would fail every session at its first turn.
   defp check_core({nil, _args}), do: refuse("the core needs qemu-x86_64, which is not found")
 
   defp check_core({executable, args}) when is_binary(executable) and is_list(args) do
     unless Enum.all?(args, &is_binary/1),
-      do: refuse("core arguments must be strings: #{inspect(args)}")
+      do: refuse("core arguments are strings: #{inspect(args)}")
 
     unless File.regular?(executable), do: refuse("no core at #{executable}")
-
-    unless executable?(executable),
-      do: refuse("no core at #{executable} (not executable)")
-  end
-
-  defp executable?(path) do
-    case File.stat(path) do
-      {:ok, %File.Stat{mode: mode}} -> Bitwise.band(mode, 0o111) != 0
-      _error -> false
-    end
   end
 
   defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
@@ -397,119 +289,33 @@ defmodule Wanda.Host do
 
     names = Enum.map(tools, & &1["name"])
 
-    twice =
-      names
-      |> Enum.frequencies()
-      |> Enum.flat_map(fn {name, count} -> if count > 1, do: [name], else: [] end)
-      |> Enum.sort()
-
-    with [_ | _] <- twice, do: refuse("tools named twice: #{inspect(twice)}")
+    with [_ | _] = twice <- names -- Enum.uniq(names),
+         do: refuse("tools named twice: #{inspect(twice)}")
   end
 
   defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do
-    # Extra keys are tolerated (forwarded/tolerated as before; not sent to the core, which
-    # receives only @tool_fields). Known fields are validated; description/parameters, when
-    # present, must be of the shape declarations use, else first turn would fail per-call.
-    json?(tool) and json_safe?(tool) and
-      (not Map.has_key?(tool, "description") or
-         (is_binary(tool["description"]) and String.valid?(tool["description"]))) and
-      (not Map.has_key?(tool, "parameters") or parameters?(tool["parameters"])) and
-      name?(name) and Map.get(tool, "decision", "ask") in @decisions and
+    name?(name) and Map.get(tool, "decision", "ask") in @decisions and
       is_boolean(Map.get(tool, "interruptible", false)) and
       is_boolean(Map.get(tool, "ends_turn", false)) and
-      names?(Map.get(tool, "required", [])) and
-      Map.get(tool, "required", []) ==
-        Enum.uniq(Map.get(tool, "required", [])) and
-      required_consistent?(tool)
-  end
-
-  # When parameters declare properties, the top-level required must name only those.
-  defp required_consistent?(tool) do
-    case Map.get(tool, "parameters") do
-      params when is_map(params) ->
-        case prop_keys(params) do
-          keys when is_list(keys) -> Enum.all?(Map.get(tool, "required", []), &(&1 in keys))
-          _other -> false
-        end
-
-      _other ->
-        true
-    end
-  end
-
-  # Property names as strings (atom and string keys both encode to the same JSON
-  # name), or nil when `properties` is present but not a map.
-  defp prop_keys(params) do
-    # String and atom spellings together are ambiguous (F-86): refuse rather
-    # than silently letting one win and encoding differently to the core.
-    if Map.has_key?(params, "properties") and Map.has_key?(params, :properties) do
-      nil
-    else
-      props = Map.get(params, "properties", Map.get(params, :properties, %{}))
-
-      if is_map(props),
-        do: Enum.map(Map.keys(props), &key_string/1),
-        else: nil
-    end
-  end
-
-  defp key_string(key) when is_binary(key), do: key
-  defp key_string(key) when is_atom(key), do: Atom.to_string(key)
-  defp key_string(_key), do: :__invalid_key__
-
-  defp json?(value) do
-    JSON.encode!(value)
-    true
-  rescue
-    _error -> false
+      names?(Map.get(tool, "required", []))
   end
 
   defp tool?(_other), do: false
 
   defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
 
-  # Deep JSON-safety: no key or value that JSON cannot encode (tuples, pids,
-  # functions, invalid UTF-8). Atom keys/values encode to their name as a string
-  # through JSON.encode!/1, so declaration helpers using atom keys are accepted.
-  defp json_safe?(value) when is_map(value),
-    do:
-      Enum.all?(value, fn {k, v} ->
-        (is_binary(k) and String.valid?(k) or is_atom(k)) and json_safe?(v)
-      end)
-
-  defp json_safe?(value) when is_list(value), do: Enum.all?(value, &json_safe?/1)
-  defp json_safe?(value) when is_binary(value), do: String.valid?(value)
-  defp json_safe?(value) when is_number(value) or is_boolean(value) or is_nil(value), do: true
-  defp json_safe?(value) when is_atom(value), do: true
-  defp json_safe?(_value), do: false
-
-  defp parameters?(params) when is_map(params) do
-    required = Map.get(params, "required", Map.get(params, :required, []))
-    keys = prop_keys(params)
-
-    not (Map.has_key?(params, "required") and Map.has_key?(params, :required)) and
-      json_safe?(params) and is_list(keys) and is_list(required) and
-      Enum.all?(required, &name?/1) and required == Enum.uniq(required) and
-      Enum.all?(required, &(&1 in keys))
-  end
-
-  defp parameters?(_other), do: false
-
   # A name or an id as the core takes it, counted in bytes.
   defp name?(name) do
     is_binary(name) and byte_size(name) in 1..128 and String.valid?(name) and
-      name == String.trim(name) and
-      not String.match?(name, ~r/["\\\s\x00-\x1F\x7F]/)
+      not String.match?(name, ~r/["\\\x00-\x1F]/)
   end
 
   defp timeouts(given) do
     unless is_map(given), do: refuse("timeouts is a map")
 
-    # Capped at one day: Process.send_after/3 behaviour is undefined past the
-    # timers' range, so an unbounded value must be refused here, not at task start.
     for {kind, within} <- given,
         not (is_map_key(@defaults.timeouts, kind) and
-               (within == :infinity or (is_integer(within) and within in 1..86_400_000))),
+               (within == :infinity or (is_integer(within) and within > 0))),
         do: refuse("not a timeout: #{inspect({kind, within})}")
 
     Map.merge(@defaults.timeouts, given)
@@ -519,110 +325,45 @@ defmodule Wanda.Host do
   defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
     case Map.fetch(config, :work_tree) do
       {:ok, tree} ->
-        resolved_path = resolve(path)
-        resolved_tree = resolve(tree)
-
-        cond do
-          # Fail closed: an unresolved (looped/over-long) link cannot be shown outside.
-          resolved_path == :unresolved or resolved_tree == :unresolved ->
-            refuse("cannot resolve the policy file #{path} or work tree #{tree} for symlink loops")
-
-          inside?(resolved_path, resolved_tree) ->
-            refuse("the policy file #{path} is inside the work tree #{tree}")
-
-          true ->
-            :ok
-        end
+        if inside?(Path.expand(path), Path.expand(tree)) or inside?(resolve(path), resolve(tree)),
+          do: refuse("the policy file #{path} is inside the work tree #{tree}")
 
       :error ->
-        # Fail closed for the on-machine guest however its opts are shaped (keyword, map,
-        # atom, ...): without work_tree the policy file cannot be shown outside it.
-        if guest_executor?(config.executor),
-          do: refuse("give work_tree, so that the policy file is known to be outside it")
+        with {Wanda.Executor.Guest, opts} <- config.executor,
+             true <- Keyword.has_key?(opts, :guest),
+             do: refuse("give work_tree, so that the policy file is known to be outside it")
     end
   end
 
   defp check_policy(_config), do: :ok
 
-  defp guest_executor?({Wanda.Executor.Guest, _opts}), do: true
-  defp guest_executor?(Wanda.Executor.Guest), do: true
-  defp guest_executor?(_other), do: false
-
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
 
-  # The path with its symbolic links followed, as far as it exists; :unresolved on a loop.
-  # Remaining components are kept after a link (its target may be relative, with ..).
-  defp resolve(path, links \\ 40) do
-    # An empty (or ~) path names nothing definite: refuse it rather than resolving to cwd.
-    # A "~" component anywhere (e.g. foo/~/baz) is likewise unresolved, never literal.
-    # A cwd failure (File.cwd!/0 raises) is :unresolved (fail closed, deny-all at
-    # turn time), never an exception that crashes the session process.
-    cond do
-      not is_binary(path) or path == "" ->
-        :unresolved
-
-      "~" in Path.split(path) or String.starts_with?(path, "~/") ->
-        :unresolved
-
-      true ->
-        try do
-          resolve_path(path, links)
-        rescue
-          _error -> :unresolved
-        end
-    end
+  # The path with its symbolic links followed, as far as it exists. `..` is taken after the links
+  # before it, as the kernel takes it, so `Path.expand/1` is not used here.
+  defp resolve(path) do
+    [top | parts] = path |> Path.absname() |> Path.split()
+    follow(top, parts, 40)
   end
 
-  defp resolve_path(path, links) do
-    # Made absolute without collapsing "." or "..": those are walked below, after any
-    # preceding symlink has been followed, as the kernel would walk them.
-    absolute =
-      if Path.type(path) == :absolute, do: path, else: Path.join(File.cwd!(), path)
+  # `dir` has had its links followed, so its parent is the real one.
+  defp follow(dir, [], _links), do: dir
+  defp follow(dir, ["." | rest], links), do: follow(dir, rest, links)
+  defp follow(dir, [".." | rest], links), do: follow(Path.dirname(dir), rest, links)
 
-    [top | parts] = Path.split(absolute)
-    resolve_parts(top, parts, links)
-  end
-
-  defp resolve_parts(dir, [], _links), do: dir
-  defp resolve_parts(dir, ["." | rest], links), do: resolve_parts(dir, rest, links)
-
-  # ".." climbs from the *kernel-resolved* dir, not the lexical one: if dir (or a
-  # component of it) is itself a symlink, dirname/1 of the lexical path would climb
-  # to the wrong parent. Re-resolving dir first restores kernel semantics.
-  defp resolve_parts(_dir, [".." | _rest], links) when links <= 0, do: :unresolved
-
-  defp resolve_parts(dir, [".." | rest], links) do
-    # The re-resolution consumes link budget too, so a loop through ".." cannot
-    # restart resolution forever at the same count.
-    case resolve_path(dir, links - 1) do
-      :unresolved -> :unresolved
-      resolved -> resolve_parts(Path.dirname(resolved), rest, links - 1)
-    end
-  end
-
-  defp resolve_parts(dir, [part | rest], links) do
+  defp follow(dir, [part | rest], links) do
     next = Path.join(dir, part)
 
     case File.read_link(next) do
       {:ok, target} when links > 0 ->
-        if Path.type(target) == :absolute do
-          [top | parts] = Path.split(target)
-          resolve_parts(top, parts ++ rest, links - 1)
-        else
-          # A relative target is resolved against the directory containing the
-          # symlink, kernel-resolved first (dir may itself contain a symlink).
-          case resolve_path(dir, links - 1) do
-            :unresolved -> :unresolved
-            resolved -> resolve_parts(resolved, Path.split(target) ++ rest, links - 1)
-          end
+        case Path.split(target) do
+          ["/" | parts] -> follow("/", parts ++ rest, links - 1)
+          parts -> follow(dir, parts ++ rest, links - 1)
         end
 
-      {:ok, _target} ->
-        :unresolved
-
       _no_link ->
-        resolve_parts(next, rest, links)
+        follow(next, rest, links)
     end
   end
 
@@ -631,13 +372,13 @@ defmodule Wanda.Host do
     config
   end
 
-  defp valid(session, input = %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
+  defp valid(session, %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
     with :ok <- valid_session(session) do
       cond do
         not name?(id) -> {:error, :invalid_id}
         lane not in @lanes -> {:error, :invalid_lane}
         source not in @sources -> {:error, :invalid_source}
-        true -> sized(input, content)
+        true -> sized(content)
       end
     end
   end
@@ -654,15 +395,10 @@ defmodule Wanda.Host do
   end
 
   # The size is worked out once: the session needs it to see whether its journal has room.
-  # It counts the whole accepted entry plus a fixed envelope allowance (commit frame,
-  # seq/at, braces), not the bare content, so the journal bound is not undercounted.
-  @entry_overhead 256
-
-  defp sized(input, content) do
-    if byte_size(JSON.encode!(content)) <= @max_content do
-      {:ok, byte_size(JSON.encode!(input)) + @entry_overhead}
-    else
-      {:error, :invalid_content}
+  defp sized(content) do
+    case byte_size(JSON.encode!(content)) do
+      size when size <= @max_content -> {:ok, size}
+      _larger -> {:error, :invalid_content}
     end
   rescue
     _error -> {:error, :invalid_content}

@@ -122,10 +122,10 @@ defmodule Wanda.ProjectionTest do
     assert state([busy, busy, %{"kind" => "stable"}]).failures == 0
   end
 
-  test "an admitted input is remembered by its id in the context, a queued one is not" do
+  test "an admitted input is remembered by its id" do
     state = state(turn([admitted("u1")]))
-    assert Enum.any?(state.messages, &(&1["role"] == "user" and &1["id"] == "u1"))
-    refute Enum.any?(state([accepted("a")]).messages, &(&1["id"] == "a"))
+    assert MapSet.member?(state.admitted, "u1")
+    refute MapSet.member?(state([accepted("a")]).admitted, "a")
   end
 
   test "an admitted input keeps lane/source from its row when accepted lacks them" do
@@ -160,29 +160,21 @@ defmodule Wanda.ProjectionTest do
     assert log =~ "does not add up to a session"
   end
 
-  test "every batch of a turn is kept by id, and the last turn's inputs until the next turn" do
-    entries =
-      turn([
-        admitted("u1"),
-        assistant([call("a", "read")]),
-        result("a", "ok"),
-        assistant([call("b", "write")])
-      ])
-
-    state = state(entries)
-    assert state.turn.calls == %{"a" => "read", "b" => "write"}
-
-    ended = state(turn([admitted("u1")]) ++ [%{"kind" => "turn_ended", "reason" => "interrupted"}])
-    assert [%{"id" => "u1"}] = ended.last_turn_inputs
-    assert ended.turn == nil
-
-    restarted = state(turn([admitted("u1")]) ++ [%{"kind" => "turn_ended", "reason" => "interrupted"}, %{"kind" => "turn_started", "run_id" => "s.2"}])
-    assert restarted.last_turn_inputs == []
+  test "an input stays remembered after later turns have started" do
+    ended = %{"kind" => "turn_ended", "reason" => "interrupted"}
+    next = %{"kind" => "turn_started", "run_id" => "s.2"}
+    state = state(turn([admitted("u1")]) ++ [ended, next])
+    assert MapSet.member?(state.admitted, "u1")
   end
 
+  @tag :capture_log
   test "a journal entry that fits no case is corrupt, not a crash" do
-    commits = [%{seq: 0, at: 1, entries: [%{"kind" => "turn_ended", "reason" => "x"}, %{"kind" => "result", "id" => "a", "status" => "ok"}]}]
-    assert {:error, :corrupt} = Projection.load(commits) |> elem(0) |> then(fn _ -> Projection.load(commits) end)
+    entries = [
+      %{"kind" => "turn_ended", "reason" => "x"},
+      %{"kind" => "result", "id" => "a", "status" => "ok"}
+    ]
+
+    assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
   end
 
   test "the mode and a resume hold as they were journalled" do

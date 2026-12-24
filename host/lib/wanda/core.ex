@@ -45,44 +45,13 @@ defmodule Wanda.Core do
 
   @spec step(t(), String.t(), map()) :: {:ok, [effect()], t()} | {:error, term()}
   def step(%__MODULE__{} = core, type, body) do
-    deadline = System.monotonic_time(:millisecond) + @timeout
-
     with {:ok, event} <- frame(core, core.seq, type, body),
          {:ok, probe} <- frame(core, core.seq + 1, "echo", %{"probe" => core.seq}),
-         :ok <- send_before(core.port, event, deadline),
-         :ok <- send_before(core.port, probe, deadline),
+         :ok <- CorePort.send_frame(core.port, event),
+         :ok <- CorePort.send_frame(core.port, probe),
+         deadline = System.monotonic_time(:millisecond) + @timeout,
          {:ok, effects} <- collect(core.port, probe, [], deadline) do
       {:ok, effects, %{core | seq: core.seq + 2}}
-    end
-  end
-
-  # The deadline bounds the sends themselves, not only the check before them:
-  # Port.command/2 can block on a full stdout buffer while the core is wedged,
-  # so each send runs in a helper killed when the remaining budget runs out.
-  defp send_before(port, frame, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      ref = make_ref()
-      parent = self()
-      pid = spawn(fn -> send(parent, {ref, CorePort.send_frame(port, frame)}) end)
-      monitor = Process.monitor(pid)
-
-      receive do
-        {^ref, result} ->
-          Process.demonitor(monitor, [:flush])
-          result
-
-        {:DOWN, ^monitor, :process, _pid, _reason} ->
-          {:error, :closed}
-      after
-        remaining ->
-          Process.exit(pid, :kill)
-          Process.demonitor(monitor, [:flush])
-          {:error, :timeout}
-      end
     end
   end
 
@@ -92,25 +61,25 @@ defmodule Wanda.Core do
   defp frame(core, seq, type, body),
     do: Envelope.encode(%{seq: seq, type: type, run_id: core.run_id, body: body})
 
-  # One deadline for the whole step: each frame does not get a fresh @timeout.
+  # One deadline for the whole answer: a core that keeps writing does not get longer for it.
   defp collect(port, probe, effects, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
+    case deadline - System.monotonic_time(:millisecond) do
+      remaining when remaining <= 0 ->
+        {:error, :timeout}
 
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      case CorePort.receive_frame(port, remaining) do
-        {:ok, ^probe} ->
-          {:ok, Enum.reverse(effects)}
+      remaining ->
+        case CorePort.receive_frame(port, remaining) do
+          {:ok, ^probe} ->
+            {:ok, Enum.reverse(effects)}
 
-        {:ok, payload} ->
-          with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
-            collect(port, probe, [%{type: type, body: body} | effects], deadline)
-          end
+          {:ok, payload} ->
+            with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
+              collect(port, probe, [%{type: type, body: body} | effects], deadline)
+            end
 
-        {:error, reason} ->
-          {:error, reason}
-      end
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 end

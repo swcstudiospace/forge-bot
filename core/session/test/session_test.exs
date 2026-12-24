@@ -447,14 +447,13 @@ defmodule Wanda.SessionTest do
 
     :ok = Host.suspend(host, @session)
     :ok = input(host, "u2")
-    # A retry of a queued (accepted, not yet admitted) input is :ok and not journalled again;
-    # the same id with different content is refused.
-    assert input(host, "u2") == :ok
-    assert length(of_kind(context, "accepted")) == 2
+    # A later input with a queued id takes its place.
     other = %{id: "u2", lane: :steering, source: :operator, content: "other"}
-    assert Host.input(host, @session, other) == {:error, :duplicate_id}
+    assert Host.input(host, @session, other) == :ok
     Process.sleep(100)
-    assert {:ok, %{turn: nil, queue: [%{"id" => "u2"}]}} = Host.status(host, @session)
+
+    assert {:ok, %{turn: nil, queue: [%{"id" => "u2", "content" => "other"}]}} =
+             Host.status(host, @session)
 
     :ok = Host.resume(host, @session)
     settled(host)
@@ -462,16 +461,17 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
-  test "a queued match does not mask a differing admitted entry with the same id", context do
+  test "a retry of an input that the open turn took before a crash is dropped", context do
     dir = Path.join(context.root, @session)
     File.mkdir_p!(dir)
     {:ok, lease} = Lease.acquire(dir)
     {:ok, journal, _commits} = Journal.open(dir, lease)
+    row = %{"id" => "u1", "lane" => "steering", "source" => "operator"}
 
     entries = [
+      Map.merge(row, %{"kind" => "accepted", "content" => "do u1"}),
       %{"kind" => "turn_started", "run_id" => "s1.1"},
-      %{"kind" => "input", "id" => "u1", "lane" => "steering", "source" => "operator"},
-      %{"kind" => "accepted", "id" => "u1", "lane" => "steering", "source" => "operator", "content" => "do u1"}
+      Map.put(row, "kind", "input")
     ]
 
     {:ok, journal, _commit} = Journal.commit(journal, entries)
@@ -479,7 +479,7 @@ defmodule Wanda.SessionTest do
     Lease.release(lease)
 
     {host, _pid} = host(context, provider: {Provider, block: true})
-    assert input(host, "u1") == {:error, :duplicate_id}
+    assert input(host, "u1") == :ok
     assert length(of_kind(context, "accepted")) == 1
   end
 
@@ -601,17 +601,16 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
-  test "an id a finished turn took may be reused in a new turn", context do
+  test "a retry of an input that a turn took is not delivered again", context do
     {host, _pid} = host(context)
     :ok = input(host, "u1")
     settled(host)
 
-    # Only the current turn's admitted inputs (and the queue) reserve an id: a
-    # stale admitted input from an earlier turn must not block a new turn's input.
     assert input(host, "u1") == :ok
+    Process.sleep(100)
     settled(host)
-    assert length(of_kind(context, "accepted")) == 2
-    assert length(runs(context)) == 2
+    assert length(of_kind(context, "accepted")) == 1
+    assert length(runs(context)) == 1
   end
 
   test "revive makes no session, and a suspend or resume that changes nothing writes nothing",
@@ -775,8 +774,6 @@ defmodule Wanda.SessionTest do
     File.mkdir_p!(context.root)
     core = Path.join(context.root, "not-a-program")
     File.write!(core, "")
-    # Executable, so accepted at start; starting it still fails (empty file).
-    File.chmod!(core, 0o755)
     {host, _pid} = host(context, core: {core, []})
 
     :ok = input(host, "u1")
@@ -795,12 +792,11 @@ defmodule Wanda.SessionTest do
     File.ln_s!(tree, Path.join(context.root, "link"))
     guest = {Wanda.Executor.Guest, guest: :none}
     inside = {Wanda.Policy.JsonFile, Path.join(context.root, "link/policy.json")}
-    non_exec = Path.join(context.root, "not-exec-core")
-    File.write!(non_exec, "")
 
     # Kernel path is tree/policy.json (link -> tree/sub, then ".."), though the
     # lexical path x/policy.json looks outside the tree.
-    File.mkdir_p!([Path.join(tree, "sub"), Path.join(context.root, "x")])
+    File.mkdir_p!(Path.join(tree, "sub"))
+    File.mkdir_p!(Path.join(context.root, "x"))
     File.ln_s!(Path.join(tree, "sub"), Path.join(context.root, "x/link"))
     via_dotdot = {Wanda.Policy.JsonFile, Path.join(context.root, "x/link/../policy.json")}
     # Same, through a relative symlink target containing "..".
@@ -812,36 +808,17 @@ defmodule Wanda.SessionTest do
     for {opts, message} <- [
           {[max_failure: 1], ~r/unknown options/},
           {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
-          {[core: {non_exec, []}], ~r/not executable/},
           {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
           {[core: {nil, []}], ~r/qemu/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
-          {[tools: tools(%{"name" => " write"})], ~r/not a tool/},
-          {[tools: tools(%{"name" => "a b"})], ~r/not a tool/},
-          {[tools: tools(%{"name" => "wri\x7Fte"})], ~r/not a tool/},
-          {[tools: tools(%{"parameters" => %{"x" => {1, 2}}})], ~r/not a tool/},
-          {[tools: tools(%{"required" => ["a", "a"]})], ~r/not a tool/},
-          {[tools: tools(%{"parameters" => %{"required" => ["a", "a"]}})], ~r/not a tool/},
-          {[tools: tools(%{"parameters" => %{"required" => ["a"]}})], ~r/not a tool/},
-          {[
-             tools:
-               tools(%{
-                 "required" => ["a"],
-                 "parameters" => %{"properties" => %{"b" => %{}}, "required" => ["b"]}
-               })
-           ], ~r/not a tool/},
           {[tools: [%{"name" => "x"}]], ~r/not a tool/},
           {[timeouts: %{models: 1}], ~r/not a timeout/},
           {[timeouts: %{model: 0}], ~r/not a timeout/},
-          {[timeouts: %{model: 86_400_001}], ~r/not a timeout/},
           {[timeouts: %{model: "soon"}], ~r/not a timeout/},
           {[policy: inside, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_rel_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: inside, executor: guest], ~r/give work_tree/},
-          {[policy: inside, executor: {Wanda.Executor.Guest, %{}}], ~r/give work_tree/},
-          {[policy: inside, executor: {Wanda.Executor.Guest, :guest_atom}], ~r/give work_tree/},
-          {[policy: {Wanda.Policy.JsonFile, ""}, work_tree: tree], ~r/cannot resolve/},
           {[tools: tools() ++ [hd(tools())]], ~r/tools named twice: \["write"\]/}
         ] do
       assert_raise ArgumentError, message, fn -> host(context, opts) end
@@ -859,7 +836,11 @@ defmodule Wanda.SessionTest do
     # Atom keys nested in parameters encode through JSON, so they are accepted.
     atom_params = %{
       "required" => ["path"],
-      "parameters" => %{type: "object", properties: %{path: %{"type" => "string"}}, required: ["path"]}
+      "parameters" => %{
+        type: "object",
+        properties: %{path: %{"type" => "string"}},
+        required: ["path"]
+      }
     }
 
     {atom_host, atom_pid} = host(context, tools: tools(atom_params))

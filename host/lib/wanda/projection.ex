@@ -18,6 +18,7 @@ defmodule Wanda.Projection do
   defstruct queue: [],
             turn: nil,
             turns: 0,
+            admitted: MapSet.new(),
             messages: [],
             held: false,
             mode: "work",
@@ -25,7 +26,6 @@ defmodule Wanda.Projection do
             gave_up: false,
             failures: 0,
             last_end: nil,
-            last_turn_inputs: [],
             updated_at: 0
 
   @typedoc "An input that was accepted and not yet admitted to a turn."
@@ -39,15 +39,14 @@ defmodule Wanda.Projection do
           stop: String.t() | nil,
           results: %{optional(String.t()) => String.t()},
           started: MapSet.t(String.t()),
-          outcomes: %{optional(String.t()) => {boolean(), term()}},
-          inputs: [map()],
-          calls: %{optional(String.t()) => String.t()}
+          outcomes: %{optional(String.t()) => {boolean(), term()}}
         }
 
   @type t :: %__MODULE__{
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
+          admitted: MapSet.t(String.t()),
           messages: [map()],
           held: boolean(),
           mode: String.t(),
@@ -55,7 +54,6 @@ defmodule Wanda.Projection do
           gave_up: boolean(),
           failures: non_neg_integer(),
           last_end: String.t() | nil,
-          last_turn_inputs: [map()],
           updated_at: integer()
         }
 
@@ -73,41 +71,10 @@ defmodule Wanda.Projection do
   def load(commits) do
     {:ok, build(commits)}
   rescue
-    # Only a wrong-shaped journal entry is :corrupt. Other errors are programming
-    # errors in build/1 itself: re-raise them instead of masking them as corruption.
-    # Only the kind of the error and the top stack frame (module.function/arity, no args)
-    # are logged: messages/values can hold what the session holds. The {:error,:corrupt}
-    # return is what Session.init stops on and the warden marks the session down for.
-    error in [
-      FunctionClauseError,
-      KeyError,
-      BadMapError,
-      Protocol.UndefinedError,
-      ArgumentError,
-      CaseClauseError,
-      MatchError,
-      ArithmeticError,
-      BadArgumentError,
-      UndefinedFunctionError,
-      IndexError
-    ] ->
-      kind =
-        case error do
-          %_{__struct__: struct} -> inspect(struct)
-          _other -> "non-exception"
-        end
-
-      where =
-        case __STACKTRACE__ do
-          [{mod, fun, arity, _loc} | _] when is_integer(arity) -> " at #{inspect(mod)}.#{fun}/#{arity}"
-          [{mod, fun, _args, _loc} | _] -> " at #{inspect(mod)}.#{fun}"
-          _none -> ""
-        end
-
-      Logger.error("a journal does not add up to a session: #{kind}#{where}")
+    # Only the kind of the error is logged: its message can hold what the session holds.
+    error ->
+      Logger.error("a journal does not add up to a session: #{inspect(error.__struct__)}")
       {:error, :corrupt}
-    # No catch: a throw/exit from build/1 is a programming error, re-raised as such
-    # rather than masked as :corrupt.
   end
 
   @spec apply_commit(t(), Journal.commit()) :: t()
@@ -203,12 +170,10 @@ defmodule Wanda.Projection do
       stop: nil,
       results: %{},
       started: MapSet.new(),
-      outcomes: %{},
-      inputs: [],
-      calls: %{}
+      outcomes: %{}
     }
 
-    %{state | turn: turn, turns: state.turns + 1, last_turn_inputs: []}
+    %{state | turn: turn, turns: state.turns + 1}
   end
 
   # The content of an admitted input is what was accepted under its id.
@@ -218,40 +183,25 @@ defmodule Wanda.Projection do
     message =
       row
       |> Map.take(["id", "lane", "source"])
-      |> Map.merge(Map.take(accepted, ["lane", "source"]))
       |> Map.merge(%{"role" => "user", "content" => accepted["content"]})
 
     %{
       state
       | queue: without(state.queue, id),
+        admitted: MapSet.put(state.admitted, id),
         messages: [message | state.messages],
-        turn: %{state.turn | last: :input, inputs: [message | Map.get(state.turn, :inputs, [])]}
+        turn: %{state.turn | last: :input}
     }
   end
 
   defp entry(state, %{"kind" => "assistant", "calls" => calls} = row) do
     message = %{"role" => "assistant", "text" => row["text"], "calls" => calls}
 
-    # Every batch of the turn is kept by id, not only the last: a hook/approval
-    # or a still-running call of an earlier batch must still be classified.
-    prior = Map.get(state.turn, :calls, %{})
-
-    seen =
-      if is_list(calls) do
-        Enum.reduce(calls, prior, fn
-          %{"id" => id, "name" => name}, acc when is_binary(id) -> Map.put(acc, id, name)
-          _call, acc -> acc
-        end)
-      else
-        prior
-      end
-
     turn = %{
       state.turn
       | last: :assistant,
         replies: state.turn.replies + 1,
         batch: calls,
-        calls: seen,
         stop: row["stop"],
         results: %{},
         started: MapSet.new(),
@@ -290,12 +240,8 @@ defmodule Wanda.Projection do
 
   # A turn that did not finish leaves the queue waiting for the next input, so that a failing
   # request is not made again and again.
-  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}) do
-    # Keep the ended turn's admitted inputs until the next turn starts, so a
-    # retry after `interrupted` (turn nil, nothing queued) is still a duplicate.
-    last = if state.turn, do: Map.get(state.turn, :inputs, []), else: state.last_turn_inputs
-    %{state | turn: nil, last_end: reason, held: reason != "text_response", last_turn_inputs: last}
-  end
+  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}),
+    do: %{state | turn: nil, last_end: reason, held: reason != "text_response"}
 
   # A process records `busy` before it works and `rest` when it is done. Each `busy` that is never
   # matched is a failure, until a stable run forgets them.
@@ -315,10 +261,7 @@ defmodule Wanda.Projection do
 
   # A kind that this version does not know, such as one a newer host wrote before it was rolled
   # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.
-  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds do
-    Logger.warning("ignoring a journal entry of unknown kind #{inspect(kind)}")
-    state
-  end
+  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end
