@@ -1124,28 +1124,18 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// on long logs. F-17: the canister anchors an empty expected root
 /// only at the tip (certified ROOT); intermediate windows must pass
 /// the window end root explicitly, chained to a final tip window.
-/// F-91: consistent `(count, log_root)` snapshot: the count is re-read
-/// after the root, so an append between queries retries instead of
-/// pairing a stale count with a newer root (which spuriously fails).
+/// F-28: consistent `(count, root)` snapshot from the canister's single
+/// `chain_snapshot` query, which reads both fields within one execution.
+/// The previous count/root/count re-read could still pair a count with a
+/// root from a different log state: a reconcile/fork can rewrite ROOT
+/// while COUNT stays the same, and an append followed by a truncating
+/// reconcile can return COUNT to its first-read value under a new root —
+/// neither is detectable by re-reading count alone, and either could
+/// make the snapshot (and the post-failure "still current" comparison in
+/// `verify_chain`) certify against a pair that never coexisted.
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
-    for _ in 0..5 {
-        let count: u64 = Decode!(
-            agent.query(canister, "count").call().await?.as_slice(),
-            u64
-        )?;
-        let root: String = Decode!(
-            agent.query(canister, "log_root").call().await?.as_slice(),
-            String
-        )?;
-        let count2: u64 = Decode!(
-            agent.query(canister, "count").call().await?.as_slice(),
-            u64
-        )?;
-        if count == count2 {
-            return Ok((count, root));
-        }
-    }
-    anyhow::bail!("attestation log changed during verify snapshot");
+    let bytes = agent.query(canister, "chain_snapshot").call().await?;
+    Ok(Decode!(bytes.as_slice(), (u64, String))?)
 }
 
 /// F-17: explicit end root for an intermediate window (entry_hash of

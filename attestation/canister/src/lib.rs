@@ -1212,6 +1212,19 @@ pub fn log_root() -> String {
     hex::encode(current_root())
 }
 
+/// F-28: atomic `(count, root)` snapshot in a single query call. Clients
+/// must not pair separate `count`/`log_root` queries: re-reading `count`
+/// around `log_root` cannot detect a root-only rewrite at the same count
+/// (reconcile after a trap, or a fork replacing the tip entry), nor an
+/// append followed by a reconcile that truncates count back to the
+/// first-read value under a different root. Both fields are read here
+/// within one execution, so no update/reconcile can interleave between
+/// them and the pair always describes one instant of the log.
+#[ic_cdk::query]
+pub fn chain_snapshot() -> (u64, String) {
+    (count(), log_root())
+}
+
 /// F-39: a broken predecessor link must trap instead of falling back to
 /// the persisted ROOT, which would append an entry whose `prev_hash`
 /// forks from its predecessor and can never verify via the chain walk.
@@ -1938,6 +1951,22 @@ mod tests {
         }
         ROOT.with(|r| r.borrow_mut().set(root.to_vec()).expect("plant root"));
         COUNT.with(|c| c.borrow_mut().set(count).expect("plant count"));
+    }
+
+    #[test]
+    fn chain_snapshot_pairs_count_and_root_from_one_state() {
+        // F-28: root-only rewrite at the same count (reconcile/fork) is
+        // the case a count re-read around a separate log_root query
+        // cannot detect; the single-call snapshot must surface the new
+        // root paired with that same count, never a stale pairing.
+        let e0 = record_ci(0, 100, genesis_root(), "snap");
+        plant(&[(0, e0.clone())], root_of(&e0), 1);
+        assert_eq!(chain_snapshot(), (1, e0.entry_hash.clone()));
+        assert_eq!(chain_snapshot(), (count(), log_root()));
+        let fork_root = [7u8; 32];
+        plant(&[], fork_root, 1);
+        assert_eq!(chain_snapshot(), (1, hex::encode(fork_root)));
+        assert_eq!(chain_snapshot(), (count(), log_root()));
     }
 
     #[test]

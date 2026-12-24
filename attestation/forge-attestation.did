@@ -25,6 +25,7 @@ type AttestationInput = record {
 };
 service : () -> {
   attest : (AttestationInput) -> (nat64);
+  chain_snapshot : () -> (nat64, text) query;
   count : () -> (nat64) query;
   find_by_pr : (text, nat64) -> (vec Attestation) query;
   find_by_pr_page : (text, nat64, nat64, nat64) -> (vec Attestation) query;
