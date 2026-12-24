@@ -157,7 +157,7 @@ defmodule Wanda.Journal do
               {:error, :corrupt} -> {:error, :corrupt}
             end
 
-          {false, _new_whole, {:ok, payload, later}} when hint != :new ->
+          {false, _new_whole, {:ok, payload, later}} ->
             case decode(payload, length_of(commits)) do
               {:ok, commit} ->
                 parse(later, at + @legacy_header + size, [commit | commits], :legacy)
@@ -169,10 +169,11 @@ defmodule Wanda.Journal do
           # The length is sound: the payload is not all there, or it is damaged and
           # only the last frame can be one a crash left that way.
           {true, :error, :error} ->
-            # Torn only if the payload never fully arrived, or what is there is
-            # zero fill a crash left: a complete-size payload whose CRC fails
-            # is corruption, not a cut write, and must not be silently dropped.
-            if byte_size(rest) < size or
+            # Torn if the payload never fully arrived, is zero fill a crash left, or
+            # is the last frame whole in length: a crash can persist the whole header
+            # and a full-length payload whose unwritten tail is old bytes, which
+            # fails the CRC. Only a bad payload with more behind it is corruption.
+            if byte_size(rest) < size or byte_size(rest) == size or
                  (zeros?(binary_part(rest, 0, size)) and
                     zeros?(binary_part(rest, size, byte_size(rest) - size))) do
               {:ok, Enum.reverse(commits), at}
@@ -181,10 +182,20 @@ defmodule Wanda.Journal do
             end
 
           _neither ->
-            if hint in [:legacy, :either] and size in 1..@max_frame and
-                 byte_size(legacy_rest) < size,
-               do: {:ok, Enum.reverse(commits), at},
-               else: {:error, :corrupt}
+            cond do
+              # A legacy last frame whole in length whose CRC fails is likewise a
+              # crash-torn write, on the same terms as the case above.
+              hint in [:legacy, :either] and size in 1..@max_frame and
+                  byte_size(legacy_rest) == size ->
+                {:ok, Enum.reverse(commits), at}
+
+              hint in [:legacy, :either] and size in 1..@max_frame and
+                  byte_size(legacy_rest) < size ->
+                {:ok, Enum.reverse(commits), at}
+
+              true ->
+                {:error, :corrupt}
+            end
         end
     end
   end
@@ -216,7 +227,9 @@ defmodule Wanda.Journal do
     shift = 8 * (4 - byte_size(bytes))
     low = head <<< shift
     high = low + (1 <<< shift) - 1
-    low <= @max_frame and high >= 1
+    # A size must lie in the range the bytes seen allow, and be at least 1: a lone
+    # 0x00 allows 0..255, of which only the zero fill handled by the caller counts.
+    low >= 1 and low <= @max_frame and high >= 1
   end
 
   defp short_header?(<<size::32, rest::binary>>, hint) do
@@ -224,14 +237,18 @@ defmodule Wanda.Journal do
       size < 1 or size > @max_frame ->
         false
 
-      # A legacy header cut short: its CRC may not be all there, but what payload
-      # there is cannot be the whole of a frame that fits.
-      hint in [:legacy, :either] ->
-        byte_size(rest) < 4 or byte_size(rest) - 4 < size
-
+      # Either header cut short: a legacy header (CRC or payload short) or a new
+      # header whose length CRC prefix matches and whose payload is not all there.
+      # The first frame may be either format, so both readings are tried.
       true ->
-        crc_prefix?(size, rest)
+        new_torn?(size, rest) or
+          (hint in [:legacy, :either] and
+             (byte_size(rest) < 4 or byte_size(rest) - 4 < size))
     end
+  end
+
+  defp new_torn?(size, rest) do
+    crc_prefix?(size, rest) and byte_size(rest) < 4 + size
   end
 
   # The bytes after the length may run past the length's CRC into the next one, whose

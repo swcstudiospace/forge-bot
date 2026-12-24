@@ -140,10 +140,23 @@ defmodule Wanda.Executor.Guest.Shown do
           into: MapSet.new(),
           do: answered_id
 
+    # An earlier look that answered as a repeat itself gave no offsets, so a later
+    # look in the same reply is a repeat too, even when this call's context was
+    # rebuilt after the first look answered: starting from the first look's
+    # offsets would give its output again.
+    offsetless =
+      for message <- since,
+          message["role"] == "tool",
+          is_binary(message["id"] || message["call_id"]),
+          given(message, job) == nil,
+          into: MapSet.new(),
+          do: message["id"] || message["call_id"]
+
     Enum.any?(
       earlier || [],
       &(reads?(&1, job) and is_binary(&1["id"]) and
-          not MapSet.member?(answered, &1["id"]))
+          (not MapSet.member?(answered, &1["id"]) or
+             MapSet.member?(offsetless, &1["id"])))
     )
   end
 

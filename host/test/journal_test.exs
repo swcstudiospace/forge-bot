@@ -85,7 +85,11 @@ defmodule Wanda.JournalTest do
              binary_part(whole, 0, 5) <> binary_part(whole, 0, 9)
   end
 
-  test "a complete last frame with a damaged payload is corrupt, not cut", context do
+  test "a complete last frame with a damaged payload is cut, not bricked", context do
+    # A crash can persist the whole header and a full-length payload whose
+    # unwritten tail is old bytes: that last frame is torn, and opening cuts it
+    # rather than refusing the journal for good. Damage with frames behind it
+    # stays corrupt (see "a damaged frame with more behind it is not repaired").
     context |> written(2) |> Journal.close()
     file = Journal.path(context.dir)
     whole = File.read!(file)
@@ -97,10 +101,11 @@ defmodule Wanda.JournalTest do
     damaged = head <> <<Bitwise.bxor(byte, 1)>>
     File.write!(file, kept <> damaged)
 
-    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
-    assert Journal.read(context.dir) == {:error, :corrupt}
-    assert File.read!(file) == kept <> damaged
-    refute File.exists?(torn(context.dir))
+    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+    assert numbers(commits) == [1]
+    Journal.close(journal)
+    assert File.read!(file) == kept
+    assert File.read!(torn(context.dir)) == damaged
   end
 
   test "zeros after the last frame are removed", context do
@@ -158,7 +163,9 @@ defmodule Wanda.JournalTest do
     assert numbers(commits) == [1, 2, 3]
   end
 
-  test "a legacy frame after a new-format frame is refused, not reinterpreted", context do
+  test "a legacy frame after a new-format frame still opens on its CRC and seq", context do
+    # A downgraded writer appended it whole: its payload CRC and the seq chain
+    # prove it, so re-upgrade reads it instead of bricking the journal.
     context |> written(1) |> Journal.close()
     file = Journal.path(context.dir)
 
@@ -168,11 +175,10 @@ defmodule Wanda.JournalTest do
     size = byte_size(payload)
     legacy = [<<size::32, :erlang.crc32(payload)::32>>, payload]
     File.write!(file, legacy, [:append])
-    damaged = File.read!(file)
 
-    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
-    assert Journal.read(context.dir) == {:error, :corrupt}
-    assert File.read!(file) == damaged
+    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+    assert numbers(commits) == [1, 2]
+    assert {:ok, _journal, %{seq: 2}} = Journal.commit(journal, [%{"n" => 3}])
   end
 
   test "a damaged length in the middle cuts nothing", context do

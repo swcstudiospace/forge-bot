@@ -106,10 +106,10 @@ defmodule Wanda.Lease do
     started = start_time(proc, System.pid())
     boot = boot_id(proc)
 
-    if started && boot do
+    if started && boot not in [nil, ""] do
       {:ok,
        %{
-         "os_pid" => System.pid(),
+         "os_pid" => Integer.to_string(System.pid()),
          "started" => started,
          "boot" => boot,
          "process" => List.to_string(:erlang.pid_to_list(self()))
@@ -146,7 +146,10 @@ defmodule Wanda.Lease do
   defp taken(dir, %__MODULE__{epoch: epoch} = lease) do
     # The link is durable only once the directory is. A lease that is not is given back.
     with true <- highest(dir) == epoch,
-         :ok <- sync_dir(dir) do
+         :ok <- sync_dir(dir),
+         # The directory's own entry is durable only once its parent is: whoever made
+         # `dir` may have died before syncing it, which would lose the lease file.
+         :ok <- sync_dir(Path.dirname(dir)) do
       prune(dir, epoch)
       {:ok, lease}
     else
@@ -193,11 +196,14 @@ defmodule Wanda.Lease do
          proc,
          current_boot
        )
-       when is_binary(os_pid) and is_binary(process) do
+       when (is_binary(os_pid) or is_integer(os_pid)) and is_binary(process) do
+    # Claims written by older code hold the pid as an integer; read it as the string it names.
+    os_pid = to_string(os_pid)
+
     cond do
       boot != current_boot or start_time(proc, os_pid) != started -> false
       # This BEAM: the holder is one of its processes, which may have died since.
-      os_pid == System.pid() -> process_alive?(process)
+      os_pid == Integer.to_string(System.pid()) -> process_alive?(process)
       true -> true
     end
   end

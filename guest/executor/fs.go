@@ -258,10 +258,13 @@ func (s *Server) noLinkComponents(path string) *opError {
 		if part == "" || part == "." {
 			continue
 		}
+		// Textual prefixes, never filepath.Join: Join cleans ".." away
+		// (Join("a", "..") is "."), so a link reached through ".." would
+		// never be the prefix that gets statted.
 		if prefix == "" {
 			prefix = part
 		} else {
-			prefix = filepath.Join(prefix, part)
+			prefix = prefix + string(filepath.Separator) + part
 		}
 		info, err := s.root.Lstat(prefix)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -338,9 +341,19 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 		return nil, stopped()
 	}
 	// Re-checked here, immediately before the rename: a component replaced by a
-	// link while the content was staged must not be written through.
+	// link while the content was staged must not be written through. This narrows
+	// the window to the rename itself; it cannot close it (no descriptor-relative
+	// rename is available here), so the comment claims no more than that. The
+	// final component is checked too, here at the last moment: `expect` checked
+	// it earlier, and a rename would replace a link itself rather than write
+	// through it, but a link swapped in for `absent` must not be replaced unseen.
 	if failure := s.noLinkComponents(path); failure != nil {
 		return nil, failure
+	}
+	if info, err := s.root.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil, fail("not_a_file", "the path is a link: write what it names")
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) && request.ExpectHash != absent {
+		return nil, classify(err)
 	}
 	// A link fails where a rename would replace a file that a command made just now.
 	var err error

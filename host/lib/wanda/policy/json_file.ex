@@ -33,6 +33,16 @@ defmodule Wanda.Policy.JsonFile do
   # open would still block it; `Wanda.Policy.read/1` bounds that with its task timeout
   # and denies every tool rather than hang the turn.
   defp read(path) do
+    # Look before opening: opening a FIFO blocks until a writer comes, so a path that
+    # is not a regular file is refused from its stat and never opened. A swap after
+    # this look is still bounded by the caller's task timeout in `Wanda.Policy.read/1`.
+    case File.stat(path) do
+      {:ok, %File.Stat{type: type}} when type != :regular -> {:error, :malformed}
+      _other -> read_open(path)
+    end
+  end
+
+  defp read_open(path) do
     # `File.open/3` with a function gives back `{:ok, fun_result}` when the file
     # opens and `{:error, reason}` when it does not, so the reader's result is
     # unwrapped one level.
@@ -52,7 +62,6 @@ defmodule Wanda.Policy.JsonFile do
       {:ok, {:read, text, _stat}} when byte_size(text) > @max_bytes -> {:error, :too_large}
       {:ok, {:read, text, :regular}} -> {:ok, text}
       {:ok, {:read, _text, _stat}} -> {:error, :malformed}
-      {:ok, :eof} -> {:ok, ""}
       {:ok, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end

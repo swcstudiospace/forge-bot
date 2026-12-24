@@ -211,8 +211,11 @@ defmodule Wanda.Executor.Guest.Commands do
   # of a piece cuts is left for that look, while there is one to come.
   defp chunk(pieces, next, running) do
     data = IO.iodata_to_binary(pieces)
-    held = if running, do: cut_bytes(data), else: 0
-    whole = binary_part(data, 0, byte_size(data) - held)
+    held = cut_bytes(data)
+    whole = if running, do: binary_part(data, 0, byte_size(data) - held), else: data
+    # The cut bytes never count as read, running or not: the next look starts at
+    # them, so their completion is not skipped. A final held piece is flushed
+    # live (invalid replaced, as here) instead of being given whole again.
     {String.replace_invalid(whole), next - held}
   end
 
@@ -246,7 +249,8 @@ defmodule Wanda.Executor.Guest.Commands do
   end
 
   defp flush(output, emit) do
-    for {name, held} <- output["cut"], held != "", do: emit.({name, held})
+    for {name, held} <- output["cut"], held != "",
+        do: emit.({name, String.replace_invalid(held)})
   end
 
   # What a command wrote need not be text, and a result has to be.
@@ -304,7 +308,8 @@ defmodule Wanda.Executor.Guest.Commands do
   end
 
   defp answers?("job_kill", _result), do: false
-  defp answers?(_op, _result), do: false
+  # An op this layer does not name is read as the map the guest answered.
+  defp answers?(_op, result), do: is_map(result)
 
   defp guest(opts), do: Keyword.fetch!(opts, :guest)
 

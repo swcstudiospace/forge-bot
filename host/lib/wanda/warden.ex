@@ -111,12 +111,14 @@ defmodule Wanda.Warden do
       {:ok, session} ->
         %{state | session: session}
 
+      # Only reasons no retry can clear are permanent here; a transient
+      # `:enotdir`/`:eacces`/`:eperm` (a parent made mid-startup, say) retries above.
       {:error, reason}
-      when reason in [:gave_up, :corrupt, :locked, :no_proc, :enotdir, :eacces, :eperm] ->
+      when reason in [:gave_up, :corrupt, :locked, :no_proc] ->
         %{state | down: reason}
 
       {:error, {_what, reason}}
-      when reason in [:gave_up, :corrupt, :locked, :no_proc, :enotdir, :eacces, :eperm] ->
+      when reason in [:gave_up, :corrupt, :locked, :no_proc] ->
         %{state | down: reason}
 
       {:error, _reason} ->

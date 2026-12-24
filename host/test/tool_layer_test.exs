@@ -114,12 +114,13 @@ defmodule Wanda.ToolLayerTest do
     assert {:ok, %{"stdout" => "café!�", "stderr" => "€"}} =
              run(guest, "shell", %{"command" => "x"})
 
-    # The half that nothing completes is passed on as it is, at the end.
+    # The half that nothing completes is passed on at the end, invalid bytes
+    # replaced exactly as in the result, not raw.
     assert emitted() == [
              {"stdout", "caf"},
              {"stdout", "é!"},
              {"stderr", "€"},
-             {"stdout", <<0xC3>>}
+             {"stdout", "�"}
            ]
   end
 
@@ -221,6 +222,14 @@ defmodule Wanda.ToolLayerTest do
     # Once the first has answered in the context, the second goes on from where it ended.
     answered = %{"role" => "tool", "id" => "c1", "name" => "job_poll", "content" => given}
     assert {:ok, %{"stdout_next" => _}} = look.(second, [reply, answered])
+
+    # With a third look in the same reply, the second answered as a repeat (no
+    # offsets): the third is a repeat too, not a re-read from the first's offsets.
+    third = %{"id" => "c3", "name" => "job_poll", "args" => %{"job" => "j"}}
+    reply3 = %{"role" => "assistant", "text" => "", "calls" => calls ++ [third]}
+    repeat_result = %{"role" => "tool", "id" => "c2", "name" => "job_wait", "content" => again}
+    assert {:ok, %{"stdout" => ""} = third_again} = look.(third, [reply3, answered, repeat_result])
+    refute is_map_key(third_again, "stdout_next")
   end
 
   test "an older guest without offsets: a cut character is read again at the next look" do

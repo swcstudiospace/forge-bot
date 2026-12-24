@@ -45,6 +45,15 @@ defmodule Wanda.LeaseTest do
     refute Lease.held?(first)
   end
 
+  test "a claim written with an integer process id is read as a live holder", %{dir: dir} do
+    {:ok, first} = Lease.acquire(dir)
+    file = Path.join(dir, "lease.#{first.epoch}")
+    holder = file |> File.read!() |> JSON.decode!()
+    File.write!(file, JSON.encode!(%{holder | "os_pid" => System.pid()}))
+
+    assert Lease.acquire(dir) == {:error, :locked}
+  end
+
   test "a process id that now belongs to another process does not hold the lease", %{dir: dir} do
     File.mkdir_p!(dir)
 

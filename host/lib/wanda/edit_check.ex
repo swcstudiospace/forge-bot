@@ -70,10 +70,15 @@ defmodule Wanda.EditCheck do
 
     free =
       Enum.find_value(slots, fn slot ->
-        lock = {{__MODULE__, slot}, self()}
+        # One name per slot for every caller: a name holding the caller's pid would
+        # never contend, so two callers could take the same slot at once.
+        lock = {__MODULE__, slot}
 
         taken =
           try do
+            # Sync first so a restarted lock server on another node has seen the lock
+            # before this one claims it can be taken.
+            :global.sync()
             :global.set_lock(lock, [node()], 0)
           catch
             :exit, _reason -> false

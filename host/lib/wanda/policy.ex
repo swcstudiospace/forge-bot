@@ -81,22 +81,30 @@ defmodule Wanda.Policy do
         reported = :persistent_term.get(key, %{})
         fresh = problems -- Map.get(reported, source, [])
 
-      # A healthy source keeps no entry: storing `[]` for every distinct source would
-      # fill the bound with silence and reset it, re-logging staying problems.
-      reported =
-        cond do
-          problems == [] ->
-            Map.delete(reported, source)
+        # Without the lock another reporter owns the bookkeeping: say what is fresh
+        # here but record nothing, so the problem is not silenced until it changes.
+        if locked do
+          # A healthy source keeps no entry: storing `[]` for every distinct source would
+          # fill the bound with silence and reset it, re-logging staying problems. Past
+          # the bound one other entry goes, not every other source's dedup state.
+          reported =
+            cond do
+              problems == [] ->
+                Map.delete(reported, source)
 
-          map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
-            %{source => problems}
+              map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
+                reported
+                |> Map.delete(reported |> Map.keys() |> hd())
+                |> Map.put(source, problems)
 
-          true ->
-            Map.put(reported, source, problems)
+              true ->
+                Map.put(reported, source, problems)
+            end
+
+          :persistent_term.put(key, reported)
         end
 
-        :persistent_term.put(key, reported)
-        if locked, do: fresh, else: []
+        fresh
       after
         if locked do
           try do

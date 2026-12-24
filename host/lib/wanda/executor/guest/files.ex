@@ -5,6 +5,8 @@ defmodule Wanda.Executor.Guest.Files do
   hash, and `Wanda.Executor.Guest.Shown` reads that back before the file is changed.
   """
 
+  require Logger
+
   alias Wanda.{EditCheck, Guest}
   alias Wanda.Executor.Guest.{Shown, Text}
 
@@ -481,13 +483,19 @@ defmodule Wanda.Executor.Guest.Files do
   defp no_link(opts, path) do
     case decoded_for_check(path) do
       {:ok, decoded_path} ->
+        # Stat every spelling the write could take: the decoded one (a component
+        # only that spelling reaches) and the original one the guest is given.
         prefixes =
-          decoded_path
-          |> Shown.normalize()
-          |> String.split("/")
-          |> Enum.scan("", fn name, seen ->
-            if seen == "", do: name, else: seen <> "/" <> name
+          [decoded_path, path]
+          |> Enum.flat_map(fn spelling ->
+            spelling
+            |> Shown.normalize()
+            |> String.split("/")
+            |> Enum.scan("", fn name, seen ->
+              if seen == "", do: name, else: seen <> "/" <> name
+            end)
           end)
+          |> Enum.uniq()
 
         if Enum.any?(prefixes, fn prefix ->
              match?({:ok, %{"kind" => "link"}}, request(opts, "stat", %{"path" => prefix}))
@@ -496,7 +504,7 @@ defmodule Wanda.Executor.Guest.Files do
            else: :ok
 
       :error ->
-        {:error, "nothing under .git is written or edited"}
+        {:error, "the path could not be checked, so nothing was written"}
     end
   end
 
@@ -518,10 +526,12 @@ defmodule Wanda.Executor.Guest.Files do
           else: :ok
 
       :error ->
-        {:error, "nothing under .git is written or edited"}
+        {:error, "the path could not be checked, so nothing was written"}
     end
   rescue
-    _error -> {:error, "nothing under .git is written or edited"}
+    error ->
+      Logger.error("the path could not be checked for .git: #{inspect(error)}")
+      {:error, "the path could not be checked, so nothing was written"}
   end
 
   # Some file systems fold case and drop trailing dots and spaces, and a separator may be
@@ -530,6 +540,7 @@ defmodule Wanda.Executor.Guest.Files do
   defp git_name(name) do
     name
     |> decoded()
+    |> String.normalize(:nfkc)
     |> String.split(":", parts: 2)
     |> hd()
     |> then(&Regex.replace(~r/[ \t.]+$/, &1, ""))
@@ -608,10 +619,12 @@ defmodule Wanda.Executor.Guest.Files do
   defp answers?("search", _fields, %{"files" => files, "truncated" => cut, "skipped" => skipped}),
     do: is_list(files) and Enum.all?(files, &file?/1) and is_boolean(cut) and is_integer(skipped)
 
-  defp answers?(_op, _fields, _result), do: false
+  # An op this layer does not name is read as the map the guest answered; the ops
+  # above keep requiring every field their callers read unconditionally.
+  defp answers?(_op, _fields, result), do: is_map(result)
 
-  defp window?(%{"total_lines" => total, "cut" => cut}),
-    do: is_integer(total) and is_boolean(cut)
+  defp window?(%{"total_lines" => total} = result),
+    do: is_integer(total) and (not is_map_key(result, "cut") or is_boolean(result["cut"]))
 
   defp window?(_result), do: false
 
