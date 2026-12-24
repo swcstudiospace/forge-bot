@@ -44,12 +44,14 @@ fn global_cap_exceeded(total: u64) -> bool {
     total >= MAX_TOTAL_ATTESTATIONS
 }
 
-/// F-71: reviewer-allowlist gate. An empty allowlist gates nobody (local
-/// replica / Phase 0 bootstrap); once a controller lists any reviewer,
-/// only listed principals may attest. Controllers must populate the
-/// allowlist before this canister is reachable beyond a local replica.
-fn attest_gate_allows(allowlist_empty: bool, is_listed: bool) -> bool {
-    allowlist_empty || is_listed
+/// F-71/F-77: reviewer-allowlist gate, fail-closed. Only a listed
+/// principal may attest — an empty allowlist admits nobody (including
+/// after the controller delists the last reviewer), so a canister
+/// reachable before allowlist population cannot be flooded by
+/// free-to-mint principals up to the global cap. The controller must
+/// list reviewers via `set_reviewer_allowed` before any attestation.
+fn attest_gate_allows(_allowlist_empty: bool, is_listed: bool) -> bool {
+    is_listed
 }
 
 /// F-61: a `verify_attestation*` call may walk at most one bounded window
@@ -405,9 +407,9 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         publish_root();
         return existing;
     }
-    // F-71: controller-managed allowlist gate (inactive while empty, for
-    // local-replica bootstrap) and a hard global cap, so free-to-mint
-    // principals cannot exhaust storage/cycles one quota at a time.
+    // F-71/F-77: controller-managed allowlist gate (fail-closed: empty
+    // admits nobody) and a hard global cap, so free-to-mint principals
+    // cannot exhaust storage/cycles one quota at a time.
     let (allowlist_empty, is_listed) = ALLOWLIST.with(|a| {
         let a = a.borrow();
         (a.len() == 0, a.get(&attested_by).unwrap_or(false))
@@ -508,8 +510,8 @@ pub async fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> 
     true
 }
 
-/// F-71: effective gate decision for `reviewer_principal` (an empty
-/// allowlist admits any reviewer; see `attest_gate_allows`).
+/// F-71/F-77: effective gate decision for `reviewer_principal` (fail-
+/// closed: an empty allowlist admits nobody; see `attest_gate_allows`).
 #[ic_cdk::query]
 pub fn is_reviewer_allowed(reviewer_principal: String) -> bool {
     let principal = canonical_principal(&reviewer_principal);
@@ -621,7 +623,10 @@ fn suffix_reaches_root(entries: &[Attestation], mut prev_root: [u8; 32], root_he
 /// case-insensitive, storage is canonical lowercase), then walks every
 /// successor to the tip recomputing each link, requiring the tip to
 /// match the certified chain root — so non-tip entries prove they are
-/// on the canonical chain, not merely internally consistent.
+/// on the canonical chain, not merely internally consistent. Entries
+/// more than one window behind the tip fail closed here (F-78); use
+/// `verify_attestation[_full]_bounded` + `verify_attestation_range`
+/// window chaining for those, never a stored-entry_hash window.
 fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
     if log_index == 0 {
         return Some(genesis_root());
@@ -664,23 +669,30 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
     hex::encode(prev_root).eq_ignore_ascii_case(expected_end_root)
 }
 
-/// F-68: near-tip entries walk to the certified tip root; older entries
-/// (beyond one window from the tip) verify their bounded window against
-/// the immutable entry at the window end instead of blanket-false, so a
-/// valid historical attestation is distinguishable from a tampered one.
-/// Clients chaining windows to the tip (outbox) get the full proof via
-/// `verify_attestation[_full]_bounded` + `verify_attestation_range`.
+/// F-68/F-78/F-81: only near-tip entries are certified here, by
+/// walking successors to the certified tip root via
+/// `suffix_reaches_root` (production use, not tests only). Entries
+/// beyond one window from the tip fail closed: checking a bounded
+/// window against a stored `entry_hash` from the same log would prove
+/// only internal consistency of that window, not membership in the
+/// canonical chain ending at the certified `log_root`, so a forked
+/// window would falsely return true. Historical entries use
+/// `verify_attestation[_full]_bounded` + chained
+/// `verify_attestation_range` windows to the tip (outbox).
 fn chain_certified(log_index: u64) -> bool {
     let n = count();
-    if log_index >= n {
+    if log_index >= n || !within_verify_window(log_index, n) {
         return false;
     }
-    if within_verify_window(log_index, n) {
-        return chain_window(log_index, n, &log_root());
+    let mut entries = Vec::with_capacity((n - log_index) as usize);
+    for i in log_index..n {
+        match get_attestation(i) {
+            Some(a) if a.log_index == i => entries.push(a),
+            _ => return false,
+        }
     }
-    let end = (log_index + MAX_SCAN_PER_CALL).min(n);
-    match get_attestation(end - 1) {
-        Some(last) => chain_window(log_index, end, &last.entry_hash),
+    match prev_root_for(log_index) {
+        Some(prev) => suffix_reaches_root(&entries, prev, &log_root()),
         None => false,
     }
 }
@@ -945,11 +957,16 @@ mod tests {
     fn global_cap_and_allowlist_gate_bounds() {
         assert!(!global_cap_exceeded(MAX_TOTAL_ATTESTATIONS - 1));
         assert!(global_cap_exceeded(MAX_TOTAL_ATTESTATIONS));
-        // Empty allowlist = bootstrap-open; populated = listed only (F-71).
-        assert!(attest_gate_allows(true, false));
+        // F-77: fail-closed — empty allowlist admits nobody, incl. after
+        // delisting the last reviewer; only listed principals attest.
+        assert!(!attest_gate_allows(true, false));
         assert!(attest_gate_allows(true, true));
         assert!(attest_gate_allows(false, true));
         assert!(!attest_gate_allows(false, false));
+        // F-78: far entries are outside the certified window (fail closed,
+        // never degrade to a stored-entry_hash window check).
+        assert!(!within_verify_window(0, MAX_SCAN_PER_CALL + 1));
+        assert!(within_verify_window(0, MAX_SCAN_PER_CALL));
     }
 
     fn record_at(idx: u64, ts: u64, prev_root: [u8; 32]) -> Attestation {

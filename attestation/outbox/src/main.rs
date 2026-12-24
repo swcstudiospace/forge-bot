@@ -146,6 +146,33 @@ fn should_quarantine(attempts: u64) -> bool {
     attempts >= MAX_DELIVERY_ATTEMPTS
 }
 
+/// F-76: record one failed delivery attempt; returns true iff the entry
+/// is now quarantined (skipped by later flushes, no longer blocking).
+fn record_delivery_failure(entry: &mut OutboxEntry) -> bool {
+    entry.attempts += 1;
+    if should_quarantine(entry.attempts) {
+        entry.status = "quarantined".to_string();
+        true
+    } else {
+        false
+    }
+}
+
+/// F-79: uncertified readback must match every locally-known expected
+/// field incl. `attested_by == reviewer_principal` (legacy/controller-
+/// forged entries where they differ must not pass local checks).
+fn readback_matches_expected(r: &Attestation, exp: &AttestationInput) -> bool {
+    r.repo == exp.repo
+        && r.pr == exp.pr
+        && r.commit_sha.eq_ignore_ascii_case(&exp.commit_sha)
+        && canonical_principal(&r.reviewer_principal) == exp.reviewer_principal
+        && canonical_principal(&r.attested_by) == canonical_principal(&r.reviewer_principal)
+        && r.score == exp.score
+        && r.verdict == exp.verdict
+        && r.findings_hash.eq_ignore_ascii_case(&exp.findings_hash)
+        && r.ci_run_id == exp.ci_run_id
+}
+
 /// F-69: true iff `reviewer` is the configured delivery identity
 /// (canonical principal comparison, spelling-independent).
 fn reviewer_matches_identity(reviewer: &str, identity_principal: &str) -> bool {
@@ -485,17 +512,52 @@ fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
 struct SpillLock {
     path: PathBuf,
     token: String,
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+    stop: Arc<AtomicBool>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpillLock {
+    /// F-80 fencing: path must still name our inode carrying our token.
+    fn assert_held(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let content = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("spill lock {} lost", self.path.display()))?;
+        if content.trim() != self.token {
+            anyhow::bail!("spill lock {} lost to another holder", self.path.display());
+        }
+        let pm = std::fs::metadata(&self.path)?;
+        let om = self.file.lock().unwrap().metadata()?;
+        if (pm.dev(), pm.ino()) != (om.dev(), om.ino()) {
+            anyhow::bail!("spill lock {} lost to another holder", self.path.display());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SpillLock {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.heartbeat.take() {
+            let _ = h.join();
+        }
+        // F-80: atomic rename-claim + token+inode verify; restore via
+        // hard-link (never overwrite) a successor's lock.
         let trash = self
             .path
             .with_file_name(format!("outbox-spill.lock.drop.{}", lock_token()));
         if std::fs::rename(&self.path, &trash).is_ok() {
             let ours = std::fs::read_to_string(&trash)
                 .map(|c| c.trim() == self.token)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && std::fs::metadata(&trash)
+                    .map(|m| {
+                        let own = self.file.lock().unwrap().metadata();
+                        own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
             if !ours {
                 if std::fs::hard_link(&trash, &self.path).is_ok() {
                     let _ = std::fs::remove_file(&trash);
@@ -508,26 +570,66 @@ impl Drop for SpillLock {
 }
 
 fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("outbox-spill.lock");
+    // Deadline bounds the wait; heartbeat (below) keeps a live holder's
+    // mtime fresh so the >60s stale rule never reclaims it (F-80).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
+            Ok(f) => {
                 let token = lock_token();
-                f.write_all(token.as_bytes())?;
-                return Ok(SpillLock { path, token });
+                let file = Arc::new(std::sync::Mutex::new(f));
+                file.lock().unwrap().write_all(token.as_bytes())?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let heartbeat =
+                    spawn_heartbeat(file.clone(), path.clone(), token.clone(), stop.clone());
+                return Ok(SpillLock {
+                    path,
+                    token,
+                    file,
+                    stop,
+                    heartbeat: Some(heartbeat),
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Stale (>10s: critical sections are local IO only) reclaim.
-                let stale = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .and_then(|t| t.elapsed())
-                    .map(|d| d.as_secs() > 10)
+                let observed = std::fs::read_to_string(&path).ok();
+                let observed_meta = std::fs::metadata(&path).ok();
+                let stale = observed_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 60)
                     .unwrap_or(false);
                 if stale {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
+                    if let (Some(content), Some(meta)) = (observed, observed_meta) {
+                        let tok = content.trim().to_string();
+                        // F-80: rename-claim + token+inode+staleness recheck
+                        // before unlink; restore successor via hard-link.
+                        let stale_path =
+                            path.with_file_name(format!("outbox-spill.lock.stale.{}", lock_token()));
+                        if std::fs::rename(&path, &stale_path).is_ok() {
+                            let same = std::fs::read_to_string(&stale_path)
+                                .map(|c| c.trim() == tok)
+                                .unwrap_or(false)
+                                && std::fs::metadata(&stale_path)
+                                    .map(|m| {
+                                        (m.dev(), m.ino()) == (meta.dev(), meta.ino())
+                                            && m.modified()
+                                                .and_then(|t| t.elapsed())
+                                                .map(|d| d.as_secs() > 60)
+                                                .unwrap_or(false)
+                                    })
+                                    .unwrap_or(false);
+                            if same {
+                                let _ = std::fs::remove_file(&stale_path);
+                            } else if std::fs::hard_link(&stale_path, &path).is_ok() {
+                                let _ = std::fs::remove_file(&stale_path);
+                            }
+                            continue;
+                        }
+                    }
                 }
                 if std::time::Instant::now() >= deadline {
                     anyhow::bail!("outbox spill lock busy");
@@ -544,6 +646,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     // open+write so a concurrent rename-claim cannot strand this FD (F-60).
     let line = format!("{}\n", serde_json::to_string(entry)?);
     let _lock = acquire_spill_lock(data_dir)?;
+    _lock.assert_held()?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -814,6 +917,12 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             };
+            // F-76: delivery identity for the reviewer pre-check.
+            let identity_principal = agent
+                .get_principal()
+                .await
+                .map(|p| p.to_text())
+                .unwrap_or_default();
             let mut delivered = 0usize;
             let mut failed = 0usize;
             let mut lock_lost = false;
@@ -833,11 +942,27 @@ async fn main() -> Result<()> {
                 if entries[idx].status != "pending" {
                     continue;
                 }
+                // F-76: pre-check reviewer vs delivery identity; a mismatch
+                // can never attest on-chain, so count it as a failed attempt
+                // instead of trapping every flush at the head of the queue.
+                if !reviewer_matches_identity(&verdict.reviewer_principal, &identity_principal) {
+                    failed += 1;
+                    let quarantined = record_delivery_failure(&mut entries[idx]);
+                    eprintln!("flush: seq={seq} reviewer != delivery identity; attempts={} quarantined={quarantined}", entries[idx].attempts);
+                    if quarantined {
+                        continue;
+                    }
+                    break;
+                }
                 let encoded = match Encode!(&verdict) {
                     Ok(b) => b,
                     Err(e) => {
                         failed += 1;
-                        eprintln!("flush: seq={seq} encode failed ({e}); stays pending, stopping to preserve order (F-41)");
+                        let quarantined = record_delivery_failure(&mut entries[idx]);
+                        eprintln!("flush: seq={seq} encode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
+                        if quarantined {
+                            continue;
+                        }
                         break;
                     }
                 };
@@ -856,13 +981,21 @@ async fn main() -> Result<()> {
                         }
                         Err(e) => {
                             failed += 1;
-                            eprintln!("flush: seq={seq} decode failed ({e}); stays pending, stopping to preserve order (F-41)");
+                            let quarantined = record_delivery_failure(&mut entries[idx]);
+                            eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
+                            if quarantined {
+                                continue;
+                            }
                             break;
                         }
                     },
                     Err(e) => {
                         failed += 1;
-                        eprintln!("flush: seq={seq} delivery failed ({e}); stays pending, stopping to preserve order (F-41)");
+                        let quarantined = record_delivery_failure(&mut entries[idx]);
+                        eprintln!("flush: seq={seq} delivery failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
+                        if quarantined {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -915,20 +1048,44 @@ async fn main() -> Result<()> {
                         let mut exp: AttestationInput = serde_json::from_str(&std::fs::read_to_string(&file)?)
                             .with_context(|| format!("parse verdict file {file}"))?;
                         normalize_input(&mut exp);
-                        if exp.findings_hash != findings_hash.to_ascii_lowercase()
-                            || r.repo != exp.repo || r.pr != exp.pr
-                            || !r.commit_sha.eq_ignore_ascii_case(&exp.commit_sha)
-                            || canonical_principal(&r.reviewer_principal) != exp.reviewer_principal
-                            || r.score != exp.score || r.verdict != exp.verdict
-                            || r.ci_run_id != exp.ci_run_id
-                        {
+                        // F-79: local readback must match every expected
+                        // field incl. attested_by == reviewer_principal.
+                        if !readback_matches_expected(&r, &exp) {
                             eprintln!("verify: FAIL readback fields mismatch vs {file}");
                             std::process::exit(1);
                         }
-                        // Bounded window walk to the tip (F-61); the
-                        // readback-vs-`exp` checks above bind every field.
-                        let _ = &exp;
-                        verify_chain(&agent, &canister, index).await?
+                        // F-79: certified full-field check inside consensus
+                        // for the first window (`verify_attestation_full_bounded`
+                        // incl. attested_by check), then bounded range windows
+                        // chained to the tip root (F-61/F-78).
+                        let count_b = agent.query(&canister, "count").call().await?;
+                        let cnt: u64 = Decode!(count_b.as_slice(), u64)?;
+                        let certified_full = if index >= cnt {
+                            false
+                        } else {
+                            let end = (index + 100).min(cnt);
+                            let end_root = if end == cnt {
+                                let b = agent.query(&canister, "log_root").call().await?;
+                                Decode!(b.as_slice(), String)?
+                            } else {
+                                let b = agent
+                                    .query(&canister, "get_attestation")
+                                    .with_arg(Encode!(&(end - 1))?)
+                                    .call()
+                                    .await?;
+                                match Decode!(b.as_slice(), Option<Attestation>)? {
+                                    Some(x) => x.entry_hash,
+                                    None => String::new(),
+                                }
+                            };
+                            let b = agent
+                                .update(&canister, "verify_attestation_full_bounded")
+                                .with_arg(Encode!(&index, &exp, &end, &end_root)?)
+                                .call_and_wait()
+                                .await?;
+                            Decode!(b.as_slice(), bool)?
+                        };
+                        certified_full && verify_chain(&agent, &canister, index).await?
                     } else {
                         verify_chain(&agent, &canister, index).await?
                     };
