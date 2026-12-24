@@ -56,7 +56,7 @@ try:
         sys.exit("build-canister.sh: wasm artifact is not a regular file; refusing")
     tmp = dest + ".tmp.%d" % os.getpid()
     h = hashlib.sha256()
-    with os.fdopen(src_fd, "rb") as src, open(tmp, "wb") as out:
+    with os.fdopen(src_fd, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as out:
         src_fd = None
         while True:
             b = src.read(65536)
@@ -73,16 +73,34 @@ finally:
         os.close(src_fd)
 PYEOF
 else
-  PRE_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
-  cp -- "$WASM_SRC" ./forge-attestation.wasm.tmp
-  POST_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
-  DEST_DIGEST="$(sha256sum ./forge-attestation.wasm.tmp | awk '{print $1}')"
-  if [ -L "$WASM_SRC" ] || [ "$PRE_DIGEST" != "$POST_DIGEST" ] || [ "$PRE_DIGEST" != "$DEST_DIGEST" ]; then
-    echo "build-canister.sh: wasm artifact changed or became a symlink during copy; refusing" >&2
-    rm -f ./forge-attestation.wasm.tmp
+  # F-35: never a fixed tmp name cp would follow through a pre-planted
+  # symlink. Pid-suffixed tmp, created with noclobber (O_EXCL-like: an
+  # existing path or symlink fails the create), re-checked for symlink
+  # before and after the copy, then atomically renamed over dest.
+  TMP="./forge-attestation.wasm.tmp.$$"
+  if [ -e "$TMP" ] || [ -L "$TMP" ]; then
+    echo "build-canister.sh: tmp path $TMP already exists; refusing" >&2
     exit 1
   fi
-  mv ./forge-attestation.wasm.tmp ./forge-attestation.wasm
+  ( set -o noclobber; : > "$TMP" ) 2>/dev/null || {
+    echo "build-canister.sh: cannot create tmp $TMP exclusively; refusing" >&2
+    exit 1
+  }
+  PRE_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
+  if [ -L "$TMP" ]; then
+    echo "build-canister.sh: tmp $TMP became a symlink; refusing" >&2
+    rm -f -- "$TMP"
+    exit 1
+  fi
+  cp -- "$WASM_SRC" "$TMP"
+  POST_DIGEST="$(sha256sum -- "$WASM_SRC" | awk '{print $1}')"
+  DEST_DIGEST="$(sha256sum -- "$TMP" | awk '{print $1}')"
+  if [ -L "$WASM_SRC" ] || [ -L "$TMP" ] || [ "$PRE_DIGEST" != "$POST_DIGEST" ] || [ "$PRE_DIGEST" != "$DEST_DIGEST" ]; then
+    echo "build-canister.sh: wasm artifact changed or became a symlink during copy; refusing" >&2
+    rm -f -- "$TMP"
+    exit 1
+  fi
+  mv -- "$TMP" ./forge-attestation.wasm
   sha256sum ./forge-attestation.wasm
 fi
 ls -la ./forge-attestation.wasm

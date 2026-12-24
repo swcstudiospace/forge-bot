@@ -22,9 +22,15 @@ and verdict is `pass`/`changes-requested` only (F-37). Loopback root-key
 fetch requires `--allow-local-replica` (F-40); flush stops at the first
 failure to preserve seq order (F-41); corrupt outbox lines are quarantined
 to `*.corrupt.*`, never bricking the queue (F-46). After a trap between
-the LOG insert and the COUNT write (F-45), an orphan tip remains visible
-via `get_attestation`/`find_by_pr*` but is not certified-verifiable
-until the next `attest`/`post_upgrade` reconciles COUNT/ROOT.
+the LOG insert and the COUNT write (F-45/F-32), an orphan tip remains
+visible via `get_attestation`/`find_by_pr*`; scans and verify bound by
+the effective LOG tip, and `chain_snapshot().0 > count()` is the visible
+not-yet-reconciled signal (an orphan whose ROOT write also trapped
+still fails verify closed until the next `attest`/`post_upgrade`
+reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded` windows
+prove canonical membership only when tied to consensus state (tip ROOT
+or checkpoint anchor, F-31) — a caller-supplied end root alone proves
+only window self-consistency.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
 
 ## Deployment & bootstrap (F-24)

@@ -64,6 +64,14 @@ fn orphan_adoption_allowed(reviewer_count: u64) -> bool {
     !quota_exceeded(reviewer_count)
 }
 
+/// F-33: orphan adoption writes the dedup promise before the reviewer
+/// increment; reject (visibly, at write time) any index/total that
+/// cannot pack instead of assert-trapping inside the promise insert on
+/// every retry for that reviewer.
+fn orphan_adoption_packable(orphan_idx: u64, reviewer_count: u64) -> bool {
+    dedup_packable(orphan_idx, reviewer_count.saturating_add(1))
+}
+
 /// F-61: a `verify_attestation*` call may walk at most one bounded window
 /// to the tip; farther entries are verified by clients chaining
 /// `verify_attestation_range` windows, never by one unbounded walk.
@@ -960,6 +968,13 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         if !orphan_adoption_allowed(orphan_reviewer_count) {
             panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
         }
+        // F-33: fail visibly here, before any write, when the orphan
+        // index or the post-increment total cannot pack into the dedup
+        // value (corrupt/legacy REVIEWER_COUNTS near 2^31, planted
+        // index near 2^32) instead of trapping on every retry.
+        if !orphan_adoption_packable(orphan_idx, orphan_reviewer_count) {
+            panic!("attest: orphan index {orphan_idx} or reviewer total overflows dedup packing; refusing adoption");
+        }
         DEDUP.with(|d| {
             d.borrow_mut()
                 .insert(key.clone(), dedup_promise_value(orphan_idx, orphan_reviewer_count + 1))
@@ -1178,13 +1193,17 @@ pub fn find_by_pr(repo: String, pr: u64) -> Vec<Attestation> {
     find_by_pr_page(repo, pr, start, MAX_SCAN_PER_CALL)
 }
 
-/// F-45: COUNT can lag LOG after a trap between the LOG insert and the
-/// COUNT write. Queries cannot reconcile (no mutation), so scans bound
-/// by the LOG tip instead — an orphan tip stays visible here (and via
-/// `get_attestation`) until the next update reconciles COUNT; certified
-/// verify of such an orphan still waits for that reconcile.
+/// F-45/F-32: COUNT can lag LOG after a trap between the LOG insert
+/// and the COUNT write (ROOT is written before COUNT, so it may already
+/// name the orphan). Queries cannot reconcile (no mutation), so scans
+/// bound by the LOG tip instead — an orphan tip stays visible here (and
+/// via `get_attestation`) until the next update reconciles COUNT. The
+/// verify paths bound by this same effective tip (not the lagging COUNT
+/// cell), and `chain_snapshot().0 > count()` is the query-visible signal
+/// that the tip is not yet reconciled; an orphan whose ROOT write also
+/// trapped still fails verify closed until reconcile lands ROOT.
 fn effective_count() -> u64 {
-    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
+    let tip = log_tip();
     count().max(tip.map(|t| t.saturating_add(1)).unwrap_or(0))
 }
 
@@ -1220,9 +1239,12 @@ pub fn log_root() -> String {
 /// first-read value under a different root. Both fields are read here
 /// within one execution, so no update/reconcile can interleave between
 /// them and the pair always describes one instant of the log.
+/// F-32: the count is the effective (LOG-tip) count, not the COUNT
+/// cell, so `chain_snapshot().0 > count()` visibly signals an
+/// unreconciled orphan tip while the pairing stays within one execution.
 #[ic_cdk::query]
 pub fn chain_snapshot() -> (u64, String) {
-    (count(), log_root())
+    (effective_count(), log_root())
 }
 
 /// F-39: a broken predecessor link must trap instead of falling back to
@@ -1363,11 +1385,42 @@ fn effective_end_root(end: u64, expected_end_root: &str) -> String {
     if !expected_end_root.is_empty() {
         return expected_end_root.to_string();
     }
-    if end == count() {
+    // F-32: tip means the effective (LOG-tip) tip, matching the bound
+    // used by scans/verify so an unreconciled orphan is not excluded.
+    if end == effective_count() {
         hex::encode(current_root())
     } else {
         String::new()
     }
+}
+
+/// F-31: a bounded window proves canonical-chain membership only when
+/// its recomputed end root is tied to consensus state — the window ends
+/// at the effective tip and lands on the ROOT cell, lands exactly on
+/// the checkpoint anchor root, or ends before the anchor with its last
+/// entry checkpoint-valid (linking forward to the anchor root). A
+/// caller-supplied end root over a self-consistent fork fails all three
+/// when the checkpoint sits at genesis (`anchor_next == 0`): genesis is
+/// the window start anchor only, never proof of membership.
+fn bounded_window_tied(
+    end: u64,
+    tip: u64,
+    anchor_next: u64,
+    end_root: [u8; 32],
+    anchor_root: [u8; 32],
+    root_cell: [u8; 32],
+    end_links_to_anchor: bool,
+) -> bool {
+    if end == tip {
+        return end_root == root_cell;
+    }
+    if anchor_next == 0 {
+        return false;
+    }
+    if end == anchor_next {
+        return end_root == anchor_root;
+    }
+    end < anchor_next && end_links_to_anchor
 }
 
 /// F-33: stream successors one at a time (no Vec of the whole suffix);
@@ -1377,7 +1430,8 @@ fn effective_end_root(end: u64, expected_end_root: &str) -> String {
 /// F-68: recompute one bounded window `[log_index, end)` and require it
 /// to end exactly at caller-supplied `expected_end_root`.
 fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
-    if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > count() {
+    // F-32: bound by the effective tip, not the lagging COUNT cell.
+    if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > effective_count() {
         return false;
     }
     let mut prev_root = match prev_root_for(log_index) {
@@ -1394,7 +1448,26 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
             None => return false,
         };
     }
-    hex::encode(prev_root).eq_ignore_ascii_case(&effective_end_root(end, expected_end_root))
+    if !hex::encode(prev_root).eq_ignore_ascii_case(&effective_end_root(end, expected_end_root)) {
+        return false;
+    }
+    // F-31: the caller-supplied end root alone proves only window
+    // self-consistency; require the canonical tie (tip ROOT cell or
+    // checkpoint anchor) before certifying membership.
+    let (anchor_next, anchor_root) = checkpoint_anchor();
+    let end_links_to_anchor = end > 0
+        && get_attestation(end - 1).is_some_and(|e| {
+            e.log_index == end - 1 && is_valid_stored_entry(end - 1, &e)
+        });
+    bounded_window_tied(
+        end,
+        effective_count(),
+        anchor_next,
+        prev_root,
+        anchor_root,
+        current_root(),
+        end_links_to_anchor,
+    )
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -1408,7 +1481,9 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
 /// `verify_attestation[_full]_bounded` + chained
 /// `verify_attestation_range` windows to the tip (outbox).
 fn chain_certified(log_index: u64) -> bool {
-    let n = count();
+    // F-32: bound by the effective tip so scan-visible orphans are judged
+    // by the same tip (suffix must still reach the ROOT cell).
+    let n = effective_count();
     if log_index >= n || !within_verify_window(log_index, n) {
         return false;
     }
@@ -1732,6 +1807,7 @@ mod tests {
 
     #[test]
     fn corrupt_tip_reconciles_to_last_valid_not_genesis() {
+        reset_test_state();
         // F-2: a corrupt tip (u64::MAX sentinel) is not a valid entry;
         // COUNT/ROOT derive from the last valid entry, genesis only
         // when no valid entry exists at all.
@@ -1786,6 +1862,7 @@ mod tests {
 
     #[test]
     fn effective_end_root_respects_caller_at_tip() {
+        reset_test_state();
         // F-8: a non-empty caller expectation is never replaced by ROOT.
         let pinned = "f".repeat(64);
         assert_eq!(effective_end_root(count(), &pinned), pinned);
@@ -1905,7 +1982,60 @@ mod tests {
     // ---- F-26: end-to-end attest path against the stable structures ----
     const DEPLOYER: &str = "aaaaa-aa";
 
+    /// F-37: libtest reuses worker threads, so thread-local stable
+    /// structures must not leak planted entries/counts between tests.
+    /// `plant` preserves ALLOWLIST/CONTROLLERS (tests seed them before
+    /// planting); `bootstrap_reviewer` and direct-seed tests call the
+    /// full reset first.
+    fn reset_test_state() {
+        fn clear_keys<K: Clone>(keys: Vec<K>, mut remove: impl FnMut(K)) {
+            for k in keys {
+                remove(k);
+            }
+        }
+        LOG.with(|l| {
+            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
+        DEDUP.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
+        REVIEWER_COUNTS.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
+        ALLOWLIST.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
+        CONTROLLERS.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
+        ROOT.with(|r| {
+            let _ = r.borrow_mut().set(genesis_root().to_vec());
+        });
+        COUNT.with(|c| {
+            let _ = c.borrow_mut().set(0);
+        });
+        CHECKPOINT.with(|c| {
+            let _ = c.borrow_mut().set(genesis_checkpoint_bytes());
+        });
+    }
+
     fn bootstrap_reviewer(reviewer: &str) {
+        reset_test_state();
         // F-24: init derives the sole app controller from the deployer.
         let p = Principal::from_text(DEPLOYER).unwrap();
         assert_eq!(derive_init_controllers(&p), vec![DEPLOYER.to_string()]);
@@ -1946,6 +2076,28 @@ mod tests {
     }
 
     fn plant(entries: &[(u64, Attestation)], root: [u8; 32], count: u64) {
+        // F-37: start each planted fixture from a clean log/dedup/quota
+        // slate (allowlist/controllers preserved: some tests seed them
+        // before planting).
+        LOG.with(|l| {
+            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            for k in keys {
+                l.borrow_mut().remove(&k);
+            }
+        });
+        DEDUP.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                l.borrow_mut().remove(&k);
+            }
+        });
+        REVIEWER_COUNTS.with(|l| {
+            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                l.borrow_mut().remove(&k);
+            }
+        });
+        let _ = CHECKPOINT.with(|c| c.borrow_mut().set(genesis_checkpoint_bytes()));
         for (k, v) in entries {
             LOG.with(|l| l.borrow_mut().insert(*k, v.clone()).expect("plant"));
         }
@@ -2050,6 +2202,7 @@ mod tests {
 
     #[test]
     fn attest_e2e_quota_and_global_cap_trap() {
+        reset_test_state();
         let reviewer = sample().reviewer_principal.clone();
         ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
         REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER).expect("quota"));
@@ -2065,5 +2218,62 @@ mod tests {
         plant(&[(MAX_TOTAL_ATTESTATIONS - 1, far)], genesis_root(), MAX_TOTAL_ATTESTATIONS);
         assert_attest_panics(sample(), &reviewer, "global attestation cap");
         assert_eq!(count(), MAX_TOTAL_ATTESTATIONS);
+    }
+
+    #[test]
+    fn bounded_window_tied_requires_tip_or_anchor() {
+        // F-31 pure table: genesis anchor alone never ties a window.
+        let root = [7u8; 32];
+        let anchor = [9u8; 32];
+        assert!(!bounded_window_tied(2, 3, 0, root, genesis_root(), root, true));
+        assert!(bounded_window_tied(3, 3, 0, root, genesis_root(), root, false));
+        assert!(!bounded_window_tied(3, 3, 0, root, genesis_root(), anchor, false));
+        assert!(bounded_window_tied(2, 3, 2, anchor, anchor, root, false));
+        assert!(bounded_window_tied(2, 3, 5, root, anchor, root, true));
+        assert!(!bounded_window_tied(2, 3, 5, root, anchor, root, false));
+    }
+
+    #[test]
+    fn bounded_window_rejects_genesis_fork_but_accepts_tip() {
+        // F-31: stored window [0,2) matches caller root, but with the
+        // checkpoint at genesis and tip beyond the window it must not
+        // certify; at the tip (ROOT cell) it verifies.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "tw-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "tw-b");
+        let e2 = record_ci(2, 300, root_of(&e1), "tw-c");
+        plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e2), 3);
+        assert!(!chain_window(0, 2, &e1.entry_hash));
+        plant(&[], root_of(&e1), 2);
+        assert!(chain_window(0, 2, &e1.entry_hash));
+        assert!(chain_window(0, 2, ""));
+    }
+
+    #[test]
+    fn orphan_tip_effective_count_and_snapshot_signal() {
+        // F-32: COUNT lags at 1 while LOG/ROOT hold the orphan tip;
+        // snapshot surfaces effective 2 (visible lag) and verify judges
+        // the orphan against the same effective tip as the scans.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "orph-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "orph-b");
+        plant(&[(0, e0), (1, e1.clone())], root_of(&e1), 1);
+        assert_eq!(count(), 1);
+        assert_eq!(effective_count(), 2);
+        assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
+        assert!(find_by_pr_page(e1.repo.clone(), e1.pr, 0, 100)
+            .iter()
+            .any(|a| a.log_index == 1));
+        assert!(verify_attestation(1, e1.findings_hash.clone()));
+    }
+
+    #[test]
+    fn orphan_adoption_packable_rejects_overflow_totals() {
+        // F-33: corrupt totals near 2^31 and indices near 2^32 (incl.
+        // saturating u64::MAX) fail visibly before any dedup write.
+        assert!(orphan_adoption_packable(0, 0));
+        assert!(!orphan_adoption_packable(1u64 << 32, 0));
+        assert!(!orphan_adoption_packable(0, (1u64 << 31) - 1));
+        assert!(!orphan_adoption_packable(0, u64::MAX));
     }
 }

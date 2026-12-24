@@ -841,22 +841,46 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     // Serialize before opening, then hold the spill lock across
     // open+write so a concurrent rename-claim cannot strand this FD (F-60).
     let line = format!("{}\n", serde_json::to_string(entry)?);
-    let _lock = acquire_spill_lock(data_dir)?;
-    _lock.assert_held()?;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .create(true)
-        .append(true)
-        .open(spill_path(data_dir))?;
-    terminate_partial_final_line(&mut f)?;
-    f.write_all(line.as_bytes())?;
-    f.sync_all()?;
-    // F-26: re-assert after the write (as `write_entries` does): if the
-    // process was suspended past the stale lease and the lock/spill was
-    // reclaimed+merged, this append landed on a claimed inode and must
-    // fail rather than report queued.
-    _lock.assert_held()?;
-    Ok(())
+    match acquire_spill_lock(data_dir) {
+        Ok(_lock) => {
+            _lock.assert_held()?;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(spill_path(data_dir))?;
+            terminate_partial_final_line(&mut f)?;
+            f.write_all(line.as_bytes())?;
+            f.sync_all()?;
+            // F-26: re-assert after the write (as `write_entries` does): if the
+            // process was suspended past the stale lease and the lock/spill was
+            // reclaimed+merged, this append landed on a claimed inode and must
+            // fail rather than report queued.
+            _lock.assert_held()?;
+            Ok(())
+        }
+        Err(lock_err) => {
+            // F-34: fire-and-forget must never fail behind a contended
+            // spill lock (e.g. a holder suspended near the stale
+            // threshold). Fall back to a unique claim shard no lock is
+            // needed for; the next flush/submit sweep folds
+            // `outbox-spill.claim.*` files in like orphan claims.
+            let shard = data_dir.join(format!("outbox-spill.claim.{}", lock_token()));
+            let fallback = (|| -> Result<()> {
+                std::fs::create_dir_all(data_dir)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&shard)?;
+                f.write_all(line.as_bytes())?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            fallback.with_context(|| {
+                format!("spill lock unavailable ({lock_err:#}) and fallback shard write failed")
+            })
+        }
+    }
 }
 
 /// Restore a claimed spill file to the spill path. Caller must hold the
@@ -1159,20 +1183,43 @@ async fn fetch_entry_hash(
     }
 }
 
+/// F-36: outcome of one walk against the snapshot it started from.
+/// A walk that fails, or passes, against a snapshot that has since
+/// changed proves nothing about the current tip — retry; only a stable
+/// snapshot yields a verdict.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChainWalkOutcome {
+    Verified,
+    Rejected,
+    Retry,
+}
+
+fn chain_walk_outcome(walk_ok: bool, snapshot_stable: bool) -> ChainWalkOutcome {
+    match (walk_ok, snapshot_stable) {
+        (true, true) => ChainWalkOutcome::Verified,
+        (false, true) => ChainWalkOutcome::Rejected,
+        _ => ChainWalkOutcome::Retry,
+    }
+}
+
 async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
-    // F-91: retry the whole walk when the log grew under the snapshot.
+    // F-91/F-36: retry the whole walk when the log grew (or a lagging
+    // replica moved) under the snapshot. Intermediate end roots come
+    // from uncertified queries, but each is checked inside consensus
+    // against the recomputed canonical window and the final window
+    // anchors to the certified ROOT; the post-walk snapshot re-read
+    // (stable required for both pass and fail) keeps a stale pairing
+    // from certifying. Exhausted retries are inconclusive (Err,
+    // retry verify), never a false rejection.
     for _attempt in 0..5 {
         let (count, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= count {
-            return Ok(false);
+            continue;
         }
         let mut start = index;
         let mut ok = true;
         while start < count {
             let end = (start + 100).min(count);
-            // F-17: final window passes "" (certified ROOT inside
-            // consensus); intermediate windows pass their explicit
-            // end root so the chain of windows reaches the tip.
             let expected_end_root = if end == count {
                 String::new()
             } else {
@@ -1189,15 +1236,16 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
             }
             start = end;
         }
-        if ok {
-            return Ok(true);
-        }
-        // Genuine failure only if the snapshot is still current.
-        if fetch_chain_snapshot(agent, canister).await? == (count, root) {
-            return Ok(false);
+        let stable = fetch_chain_snapshot(agent, canister).await? == (count, root);
+        match chain_walk_outcome(ok, stable) {
+            ChainWalkOutcome::Verified => return Ok(true),
+            ChainWalkOutcome::Rejected => return Ok(false),
+            ChainWalkOutcome::Retry => continue,
         }
     }
-    Ok(false)
+    anyhow::bail!(
+        "verify: chain snapshot kept changing after 5 attempts (log growing or replica lagging); retry verify"
+    )
 }
 
 #[tokio::main]
@@ -1799,6 +1847,37 @@ mod tests {
         let lock = acquire_lock(&dir).unwrap();
         std::fs::write(dir.join("outbox.lock"), "successor-token").unwrap();
         assert!(lock.assert_held().is_err(), "stale holder must be fenced out");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_walk_outcome_requires_stable_snapshot() {
+        // F-36: only a stable snapshot yields a verdict; a pass or fail
+        // against a snapshot that kept changing is inconclusive (retry),
+        // never a false verify result.
+        assert_eq!(chain_walk_outcome(true, true), ChainWalkOutcome::Verified);
+        assert_eq!(chain_walk_outcome(false, true), ChainWalkOutcome::Rejected);
+        assert_eq!(chain_walk_outcome(true, false), ChainWalkOutcome::Retry);
+        assert_eq!(chain_walk_outcome(false, false), ChainWalkOutcome::Retry);
+    }
+
+    #[test]
+    fn spill_lock_busy_falls_back_to_shard() {
+        // F-34: with the spill lock held past its deadline, submit must
+        // queue locally (claim shard) instead of exiting non-zero; the
+        // next merge sweep recovers the shard entry.
+        let dir = temp_data_dir("spillbusy");
+        let held = acquire_spill_lock(&dir).unwrap();
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        append_spill_entry(&dir, &entry).unwrap();
+        assert!(!orphan_claim_files(&dir).is_empty(), "fallback shard must exist");
+        drop(held);
+        let lock = acquire_lock(&dir).unwrap();
+        let mut entries = Vec::new();
+        merge_spill(&dir, &mut entries, &lock).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(orphan_claim_files(&dir).is_empty());
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
