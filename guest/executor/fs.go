@@ -102,9 +102,9 @@ func escapes(err error) bool {
 // stopped answers a file request that was killed before it was done.
 func stopped() *opError { return fail("killed", "the request was killed") }
 
-// open gives a regular file. It does not wait on a pipe that has no writer.
-func (s *Server) open(path string) (*os.File, fs.FileInfo, *opError) {
-	file, err := s.root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+// openRegular gives a regular file. It does not wait on a pipe that has no writer.
+func openRegular(root *os.Root, path string) (*os.File, fs.FileInfo, *opError) {
+	file, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, classify(err)
 	}
@@ -194,7 +194,7 @@ func (s *Server) read(ctx context.Context, frame []byte) (any, *opError) {
 	if failure != nil {
 		return nil, failure
 	}
-	file, _, failure := s.open(path)
+	file, _, failure := openRegular(s.root, path)
 	if failure != nil {
 		return nil, failure
 	}
@@ -279,25 +279,57 @@ type writeResult struct {
 	Size int    `json:"size"`
 }
 
-// noLinkDirectories refuses a path that reaches its file through a link, which the root would
-// follow: the host judges a write by the names in its path, and a link would hide `.git` behind
-// another name. Directories that are not there yet are left for the write to make.
-func (s *Server) noLinkDirectories(path string) *opError {
-	for i := 0; i < len(path); i++ {
-		if path[i] != filepath.Separator {
-			continue
-		}
-		info, err := s.root.Lstat(path[:i])
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return nil
-		case err != nil:
-			return classify(err)
-		case info.Mode()&fs.ModeSymlink != 0:
-			return fail("not_a_file", "the path goes through a link: write what it names")
-		}
+// parent opens the directory that is to hold a written file, and makes those on the way that are not
+// there. It follows no link, which the root would: the host judges a write by the names in its path,
+// and a link would hide `.git` behind another name. What is then done in the directory stays in it,
+// whatever a command puts at those names meanwhile. The caller closes it.
+func (s *Server) parent(directory string) (*os.Root, *opError) {
+	current, err := s.root.OpenRoot(".")
+	if err != nil {
+		return nil, classify(err)
 	}
-	return nil
+	if directory == "." {
+		return current, nil
+	}
+	for name := range strings.SplitSeq(directory, string(filepath.Separator)) {
+		next, failure := enter(current, name)
+		_ = current.Close()
+		if failure != nil {
+			return nil, failure
+		}
+		current = next
+	}
+	return current, nil
+}
+
+// enter opens the directory name in directory, which it makes if it has to.
+func enter(directory *os.Root, name string) (*os.Root, *opError) {
+	if err := directory.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, classify(err)
+	}
+	named, err := directory.Lstat(name)
+	switch {
+	case err != nil:
+		return nil, classify(err)
+	case named.Mode()&fs.ModeSymlink != 0:
+		return nil, fail("not_a_file", "the path goes through a link: write what it names")
+	case !named.IsDir():
+		return nil, fail("not_a_directory", "not a directory")
+	}
+	next, err := directory.OpenRoot(name)
+	if err != nil {
+		return nil, classify(err)
+	}
+	// A link that a command put there since would have been followed to another directory.
+	opened, err := next.Stat(".")
+	if err == nil && os.SameFile(named, opened) {
+		return next, nil
+	}
+	_ = next.Close()
+	if err != nil {
+		return nil, classify(err)
+	}
+	return nil, fail("conflict", "the path has changed")
 }
 
 // write replaces a whole file in one step, only if it is what the caller expects: the file with the
@@ -340,21 +372,24 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 
 	// A request that is bound to fail makes nothing, not even a directory. The file is hashed once
 	// only, after the new content is on disk.
-	if _, failure := s.look(path, request.ExpectHash); failure != nil {
+	if _, failure := look(s.root, path, request.ExpectHash); failure != nil {
 		return nil, failure
 	}
 	// After the look above, which answers `outside_tree` for a link that leaves the tree.
-	if failure := s.noLinkDirectories(path); failure != nil {
+	directory, failure := s.parent(filepath.Dir(path))
+	if failure != nil {
 		return nil, failure
 	}
-	staged, temporary, failure := s.stage(filepath.Dir(path), data)
+	defer directory.Close()
+	name := filepath.Base(path)
+	staged, temporary, failure := stage(directory, data)
 	if failure != nil {
 		return nil, failure
 	}
 	// After a rename there is nothing left under this name, and the removal does nothing.
-	defer func() { _ = s.root.Remove(temporary) }()
+	defer func() { _ = directory.Remove(temporary) }()
 
-	old, failure := s.expect(ctx, path, request.ExpectHash)
+	old, failure := expect(ctx, directory, name, request.ExpectHash)
 	if failure != nil {
 		_ = staged.Close()
 		return nil, failure
@@ -370,16 +405,16 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	// A link fails where a rename would replace a file that a command made just now.
 	var err error
 	if request.ExpectHash == absent {
-		err = s.root.Link(temporary, path)
+		err = directory.Link(temporary, name)
 	} else {
-		err = s.root.Rename(temporary, path)
+		err = directory.Rename(temporary, name)
 	}
 	if err != nil {
 		return nil, classify(err)
 	}
 	// The new name is on disk too before the write is answered, where the file system can do that.
 	// The file is replaced by now, so a failure here must not tell the caller that it was not.
-	if err := s.syncDirectory(filepath.Dir(path)); err != nil {
+	if err := syncDirectory(directory); err != nil {
 		log.Printf("a file was written, but its directory was not synced: %v", err)
 	}
 	sum := sha256.Sum256(data)
@@ -388,8 +423,8 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 
 // look checks what kind of thing is at path, without reading it. It gives the file that is to be
 // replaced, or nil for one that is to be new.
-func (s *Server) look(path, hash string) (fs.FileInfo, *opError) {
-	info, err := s.root.Lstat(path)
+func look(root *os.Root, path, hash string) (fs.FileInfo, *opError) {
+	info, err := root.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && hash == absent:
 		return nil, nil
@@ -409,12 +444,12 @@ func (s *Server) look(path, hash string) (fs.FileInfo, *opError) {
 }
 
 // expect is look, and for a file that is to be replaced also checks that its content has the hash.
-func (s *Server) expect(ctx context.Context, path, hash string) (fs.FileInfo, *opError) {
-	info, failure := s.look(path, hash)
+func expect(ctx context.Context, root *os.Root, path, hash string) (fs.FileInfo, *opError) {
+	info, failure := look(root, path, hash)
 	if failure != nil || info == nil {
 		return nil, failure
 	}
-	file, _, failure := s.open(path)
+	file, _, failure := openRegular(root, path)
 	if failure != nil {
 		return nil, failure
 	}
@@ -467,33 +502,28 @@ func (s *Server) sweep() {
 	})
 }
 
-// stage writes data to a new file of its own in directory, which it makes if it has to.
-func (s *Server) stage(directory string, data []byte) (*os.File, string, *opError) {
-	if directory != "." {
-		if err := s.root.MkdirAll(directory, 0o755); err != nil {
-			return nil, "", classify(err)
-		}
-	}
+// stage writes data to a new file of its own in directory, and gives it with its name there.
+func stage(directory *os.Root, data []byte) (*os.File, string, *opError) {
 	var random [12]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return nil, "", fail("internal", "no random bytes")
 	}
-	temporary := filepath.Join(directory, fmt.Sprintf(".wanda-%x.tmp", random))
-	file, err := s.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	temporary := fmt.Sprintf(".wanda-%x.tmp", random)
+	file, err := directory.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, "", classify(err)
 	}
 	_, err = file.Write(data)
 	if err := errors.Join(err, file.Sync()); err != nil {
 		_ = file.Close()
-		_ = s.root.Remove(temporary)
+		_ = directory.Remove(temporary)
 		return nil, "", classify(err)
 	}
 	return file, temporary, nil
 }
 
-func (s *Server) syncDirectory(path string) error {
-	directory, err := s.root.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+func syncDirectory(root *os.Root) error {
+	directory, err := root.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}

@@ -262,6 +262,7 @@ defmodule Wanda.GuestTest do
       [ $# -eq 4 ] || exit 1
       head -c $(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))
     }
+    recv >/dev/null # the token
     #{greeting}
     #{body}
     """)
@@ -270,9 +271,8 @@ defmodule Wanda.GuestTest do
     path
   end
 
-  # The stand-ins read no token frame, so the token goes to them in the environment.
   defp start_guest(context, executor, opts \\ []) do
-    opts = [executor: executor, root: context.tree, token_by: :env] ++ opts
+    opts = [executor: executor, root: context.tree] ++ opts
     start_supervised({Guest, opts}, id: make_ref(), restart: :temporary)
   end
 
@@ -295,6 +295,22 @@ defmodule Wanda.GuestTest do
     # The kill was answered, so nothing is left waiting to stop the guest.
     eventually(fn -> :sys.get_state(guest).probe == nil end)
     assert {:ok, _} = Guest.request(guest, "exec", %{"argv" => ["/bin/true"]})
+  end
+
+  @tag :capture_log
+  test "an executor that a command stopped ends, with what it started", context do
+    {:ok, guest} = start_guest(context, Path.expand("guest/wanda-executor"), kill_within: 100)
+    monitor = Process.monitor(guest)
+    command = "echo $$ > job; echo $PPID > executor; kill -STOP $PPID; exec sleep 100"
+    fields = %{"argv" => ["/bin/sh", "-c", command]}
+
+    assert {:error, "timeout", _} = Guest.request(guest, "exec", fields, timeout: 2_000)
+    assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
+
+    for file <- ["executor", "job"] do
+      pid = written_pid(Path.join(context.tree, file))
+      eventually(fn -> not running?(pid) end)
+    end
   end
 
   test "a job whose answer came as its caller gave up is ended", context do

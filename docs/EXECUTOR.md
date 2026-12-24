@@ -16,7 +16,7 @@ In a guest it takes these flags besides:
 | `--end` | With `--sole`: ends the guest |
 | `--hold` | Alone: holds a guest up as its first process |
 
-**Who can read the token.** A token given in `WANDA_EXECUTOR_TOKEN` stays in `/proc/<executor>/environ`, which any command can read, since it runs as the same user; the executor cannot take it out of there. With `--token-frame` (`token_by: :frame` on `Wanda.Guest`), it is in neither the environment nor the arguments, though the same user may still be able to read the executor's memory. Treat it as no secret from the commands. It is checked only in the first frame, and made anew for each start.
+**Who can read the token.** A token given in `WANDA_EXECUTOR_TOKEN` stays in `/proc/<executor>/environ`, which any command can read, since it runs as the same user; the executor cannot take it out of there. With `--token-frame`, which is how `Wanda.Guest` always gives it, it is in neither the environment nor the arguments, though the same user may still be able to read the executor's memory. Treat it as no secret from the commands. It is checked only in the first frame, and made anew for each start.
 
 ## Frames
 

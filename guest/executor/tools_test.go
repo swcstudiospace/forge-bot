@@ -582,3 +582,41 @@ func TestOldOutputAndOldJobsAreLetGo(t *testing.T) {
 		t.Fatalf("the oldest job was kept: %+v", r)
 	}
 }
+
+func TestAWriteStaysInTheDirectoryThatItOpened(t *testing.T) {
+	tree := t.TempDir()
+	for _, name := range []string{"docs", ".git"} {
+		if err := os.Mkdir(filepath.Join(tree, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server, err := New(tree, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	directory, failure := server.parent("docs")
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer directory.Close()
+
+	// What a command can do between the check of the path and the write.
+	if err := os.Rename(filepath.Join(tree, "docs"), filepath.Join(tree, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git", filepath.Join(tree, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	staged, temporary, failure := stage(directory, []byte("x"))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer staged.Close()
+	if _, err := os.Stat(filepath.Join(tree, "moved", temporary)); err != nil {
+		t.Errorf("not written where the directory went: %v", err)
+	}
+	if _, failure := server.parent("docs"); failure == nil {
+		t.Error("a link was followed")
+	}
+}

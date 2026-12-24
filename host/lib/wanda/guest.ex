@@ -28,11 +28,10 @@ defmodule Wanda.Guest do
 
   @doc """
   Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
-  that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
-  program is given) and, then required, `token_by`. `:frame` sends the token as a first frame and is
-  the default without `args`; `:env` puts it in the environment, where commands can read it from
-  `/proc`. `greet_within` and `kill_within` are how many milliseconds the executor may take to greet
-  and to answer a kill.
+  that reaches an executor elsewhere: `args` in place of `--token-frame --root`, and `env` (pairs of
+  strings that the program is given). The token is always the first frame, so that no command can
+  read it from `/proc`: an executor reached with `args` takes it there. `greet_within` and
+  `kill_within` are how many milliseconds the executor may take to greet and to answer a kill.
   """
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -155,14 +154,11 @@ defmodule Wanda.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    # A caller that names its own program says how that program takes its token.
-    token_by =
-      if Keyword.has_key?(opts, :args),
-        do: Keyword.fetch!(opts, :token_by),
-        else: Keyword.get(opts, :token_by, :frame)
 
     args =
-      Keyword.get_lazy(opts, :args, fn -> root_args(token_by, Keyword.fetch!(opts, :root)) end)
+      Keyword.get_lazy(opts, :args, fn ->
+        ["--token-frame", "--root", Keyword.fetch!(opts, :root)]
+      end)
 
     token = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
     unset = for {name, _value} <- System.get_env(), do: {to_charlist(name), false}
@@ -171,12 +167,6 @@ defmodule Wanda.Guest do
       for {name, value} <- Keyword.get(opts, :env, []),
           do: {to_charlist(name), to_charlist(value)}
 
-    {secret, first} =
-      case token_by do
-        :env -> {[{~c"WANDA_EXECUTOR_TOKEN", to_charlist(token)}], []}
-        :frame -> {[], [token]}
-      end
-
     # Standard error is not part of the port: what the executor logs goes to the host's own.
     options = [
       :binary,
@@ -184,11 +174,12 @@ defmodule Wanda.Guest do
       :use_stdio,
       packet: 4,
       args: args,
-      env: unset ++ given ++ secret
+      env: unset ++ given
     ]
 
     with {:ok, port} <- open(executor, options),
-         :ok <- greet(port, token, first, Keyword.get(opts, :greet_within, @greet_within)) do
+         :ok <- greet(port, token, Keyword.get(opts, :greet_within, @greet_within)) do
+      continue_once_given_up(port)
       # `started` holds the job of each caller of `job_start` that may still be on its way, and
       # `probe` the kill whose answer shows that the executor still listens.
       state = %{port: port, next: 1, pending: %{}, started: %{}, probe: nil}
@@ -198,18 +189,15 @@ defmodule Wanda.Guest do
     end
   end
 
-  defp root_args(:frame, root), do: ["--token-frame", "--root", root]
-  defp root_args(:env, root), do: ["--root", root]
-
   defp open(executor, options) do
     {:ok, Port.open({:spawn_executable, executor}, options)}
   rescue
     error in ErlangError -> {:error, {:executor, error.original}}
   end
 
-  defp greet(port, token, first, within) do
+  defp greet(port, token, within) do
     hello = JSON.encode!(%{type: "hello", v: @version, token: token})
-    Enum.each(first ++ [hello], &(true = Port.command(port, &1)))
+    Enum.each([token, hello], &(true = Port.command(port, &1)))
 
     receive do
       {^port, {:data, frame}} ->
@@ -222,6 +210,27 @@ defmodule Wanda.Guest do
         {:error, {:executor_exit, status}}
     after
       within -> {:error, :greeting_timeout}
+    end
+  end
+
+  # A command can stop the executor, which then does not see its input close. Once it is given up as
+  # unresponsive it is continued, so that it finds its input closed and ends, with what it started.
+  # Another process does it: the guest may be killed while it is stuck writing.
+  defp continue_once_given_up(port) do
+    with {:os_pid, os_pid} <- Port.info(port, :os_pid) do
+      guest = self()
+
+      spawn(fn ->
+        monitor = Process.monitor(guest)
+
+        receive do
+          {:DOWN, ^monitor, :process, _guest, :unresponsive} ->
+            System.cmd("kill", ["-CONT", "#{os_pid}"], stderr_to_stdout: true)
+
+          {:DOWN, ^monitor, :process, _guest, _reason} ->
+            :ok
+        end
+      end)
     end
   end
 

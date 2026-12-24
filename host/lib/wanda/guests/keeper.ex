@@ -157,8 +157,7 @@ defmodule Wanda.Guests.Keeper do
     Guest.start_link(
       executor: config.cli,
       args: command(config, allocation, ["-i"], ["--token-frame", "--sole", "--root", @work]),
-      env: Nomad.environment(config.nomad),
-      token_by: :frame
+      env: Nomad.environment(config.nomad)
     )
   end
 
