@@ -111,7 +111,12 @@ defmodule Wanda.Warden do
       {:ok, session} ->
         %{state | session: session}
 
-      {:error, reason} when reason in [:gave_up, :corrupt, :locked, :no_proc, :enotdir] ->
+      {:error, reason}
+      when reason in [:gave_up, :corrupt, :locked, :no_proc, :enotdir, :eacces, :eperm] ->
+        %{state | down: reason}
+
+      {:error, {_what, reason}}
+      when reason in [:gave_up, :corrupt, :locked, :no_proc, :enotdir, :eacces, :eperm] ->
         %{state | down: reason}
 
       {:error, _reason} ->

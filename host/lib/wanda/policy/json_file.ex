@@ -12,6 +12,8 @@ defmodule Wanda.Policy.JsonFile do
   @max_bytes 65_536
 
   @impl true
+  def rules(path) when not is_binary(path), do: {:error, :malformed}
+
   def rules(path) do
     with :absolute <- Path.type(path),
          {:ok, %File.Stat{type: :regular}} <- File.stat(path),

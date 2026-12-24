@@ -17,11 +17,12 @@ defmodule Wanda.Lease do
 
   require Logger
 
-  @enforce_keys [:dir, :epoch, :claim]
+  @enforce_keys [:dir, :epoch]
   defstruct [:dir, :epoch, :claim]
 
   # `claim` is what this holder wrote into its file, which no other holder writes.
-  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer(), claim: binary()}
+  # It is not enforced, so a lease built by older code (without it) still works.
+  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer(), claim: binary() | nil}
 
   @doc "Takes the lease for the calling process, unless a live process holds it."
   @spec acquire(Path.t(), Path.t()) :: {:ok, t()} | {:error, :locked | :no_proc | term()}
@@ -41,8 +42,18 @@ defmodule Wanda.Lease do
 
   @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) do
+  def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) when is_binary(claim) do
     File.read(file(dir, epoch)) == {:ok, claim} and
+      highest(dir) == epoch and
+      not released?(dir, epoch)
+  end
+
+  # A lease built without its claim (older code): held only if the file
+  # names this very process, as it did before the claim was kept.
+  def held?(%__MODULE__{dir: dir, epoch: epoch}) do
+    holder = holder(dir, epoch)
+
+    holder["process"] == List.to_string(:erlang.pid_to_list(self())) and
       highest(dir) == epoch and
       not released?(dir, epoch)
   end
@@ -65,18 +76,19 @@ defmodule Wanda.Lease do
            do: File.mkdir(dir)
 
     case made do
-      :ok -> sync_dir(parent)
-      {:error, :eexist} -> if File.dir?(dir), do: sync_dir(parent), else: {:error, :enotdir}
+      # Ancestors may not be ours to sync: best-effort there, strict for the
+      # lease's own directory in `taken/2`.
+      :ok -> sync_dir(parent, true)
+      {:error, :eexist} -> if File.dir?(dir), do: sync_dir(parent, true), else: {:error, :enotdir}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp sync_dir(dir) do
+  defp sync_dir(dir, best_effort \\ false) do
     with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
-      # A filesystem that cannot sync a directory (`:einval`) must not make the lease
-      # unobtainable forever; any other failure is reported to the caller.
       result =
         case :file.sync(fd) do
+          {:error, reason} when best_effort and reason in [:einval, :eacces, :eperm] -> :ok
           {:error, :einval} -> :ok
           synced -> synced
         end
@@ -84,6 +96,9 @@ defmodule Wanda.Lease do
       _ = :file.close(fd)
       result
     end
+  else
+    {:error, reason} when best_effort and reason in [:eacces, :eperm, :einval] -> :ok
+    other -> other
   end
 
   # What a claim says of the calling process, which others need to tell whether it still lives.

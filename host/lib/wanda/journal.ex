@@ -252,13 +252,13 @@ defmodule Wanda.Journal do
   end
 
   defp ready(fd, dir, file, size, bytes) do
-    # An empty log may be new, or left by a process that died before its directory was durable.
-    # A cut may also have newly created `journal.log.torn`, whose entry in `dir` must be durable
-    # before this returns, so the session's directory is synced on every open, not only an
-    # empty journal's. Its parents are not: the lease synced the parent when it made the
+    # A cut syncs `dir` itself (for `journal.log.torn`). An unchanged existing
+    # log needs no sync; an empty one may be new, so its directory is synced.
+    # Its parents are not: the lease synced the parent when it made the
     # directory, and an ancestor the host does not own may refuse a sync it need not answer for.
-    with :ok <- cut(fd, dir, file, size, bytes),
-         do: sync_path(dir)
+    with :ok <- cut(fd, dir, file, size, bytes) do
+      if byte_size(bytes) == size and size > 0, do: :ok, else: sync_path(dir)
+    end
   end
 
   # The commits read so far, newest first.

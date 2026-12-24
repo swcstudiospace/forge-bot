@@ -81,8 +81,12 @@ defmodule Wanda.Guests.Keeper do
   defp detach(guest) do
     GenServer.stop(guest, :normal, 5_000)
   catch
-    :exit, {:timeout, _} -> Process.exit(guest, :kill)
-    :exit, _gone -> :ok
+    :exit, {:timeout, _} ->
+      if is_pid(guest), do: Process.exit(guest, :kill)
+      :ok
+
+    :exit, _gone ->
+      :ok
   end
 
   # A guest is emptied and ended with no executor attached to it, so that one whose executor will

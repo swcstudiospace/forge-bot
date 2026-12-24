@@ -84,7 +84,10 @@ defmodule Wanda.Executor.Guest.Shown do
          {earlier, [_this | _]} <- Enum.split_while(calls, &(&1["id"] != id)) do
       # Only binary ids name a call: a missing id (nil) must never collide with another.
       answered =
-        for %{"id" => answered_id} <- since, is_binary(answered_id), into: MapSet.new(),
+        for message <- since,
+            answered_id <- [message["id"], message["call_id"]],
+            is_binary(answered_id),
+            into: MapSet.new(),
             do: answered_id
 
       Enum.any?(

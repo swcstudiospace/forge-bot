@@ -476,7 +476,8 @@ defmodule Wanda.Executor.Guest.Files do
       {:ok, decoded_path} ->
         names =
           decoded_path
-          |> String.replace("\\", "/")
+          |> String.normalize(:nfkc)
+          |> String.replace(["\\", "／", "＼", "∕", "⁄", "╲", "⧵"], "/")
           |> String.split("/")
           |> Enum.map(&git_name/1)
 
@@ -574,7 +575,8 @@ defmodule Wanda.Executor.Guest.Files do
 
   defp file?(_file), do: false
 
-  defp line_match?(%{"line" => _, "text" => _, "cut" => cut}), do: is_boolean(cut)
+  defp line_match?(%{"line" => line, "text" => text, "cut" => cut}),
+    do: is_integer(line) and line >= 1 and is_binary(text) and is_boolean(cut)
   defp line_match?(_match), do: false
 
   defp hash?(hash), do: is_binary(hash) and byte_size(hash) >= @tag_size

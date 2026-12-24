@@ -114,7 +114,8 @@ defmodule Wanda.Guest do
     {:ok, GenServer.call(pid, message, within)}
   catch
     :exit, {:timeout, _call} ->
-      Process.exit(pid, :unresponsive)
+      # `:kill` is untrappable: a queued `$gen_call` cannot run first on resume.
+      Process.exit(pid, :kill)
       {:error, :hand_over}
 
     :exit, _reason ->
@@ -151,9 +152,10 @@ defmodule Wanda.Guest do
         {unavailable(), acc}
     after
       max(wait.deadline - now(), 0) ->
-        # Once the guest has let the request go, it sends nothing more for it.
-        if match?({:ok, :ok}, tell(pid, {:abandon, id}, wait.hand_over)),
-          do: flush(pid, id)
+        # Flush whatever is already here even if abandon timed out: its queued
+        # call carries this id only, so the guest still abandons this request.
+        _ = tell(pid, {:abandon, id}, wait.hand_over)
+        flush(pid, id)
 
         {{:error, "timeout", "the guest did not answer"}, acc}
     end
@@ -445,7 +447,19 @@ defmodule Wanda.Guest do
     # Each kill is timed on its own: a later kill replaces the probe (cancelling its
     # timer), so an executor that answered an earlier kill but not this one is caught,
     # and an answer to the earlier kill cannot clear this kill's timer.
-    if state.probe, do: Process.cancel_timer(elem(state.probe, 1))
+    if state.probe do
+      {old_id, timer} = state.probe
+      Process.cancel_timer(timer)
+
+      # A timer that already fired leaves its message queued; drop that stale
+      # one so it can never be mistaken for this kill's probe.
+      receive do
+        {:silent, ^old_id} -> :ok
+      after
+        0 -> :ok
+      end
+    end
+
     %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
   end
 

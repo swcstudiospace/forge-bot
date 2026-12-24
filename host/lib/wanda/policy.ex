@@ -62,18 +62,27 @@ defmodule Wanda.Policy do
   @reported_max 64
 
   defp report(source, problems) do
-    key = {__MODULE__, :reported}
-    reported = :persistent_term.get(key, %{})
+    lock = {__MODULE__, :report}
 
-    for {level, message} <- problems -- Map.get(reported, source, []),
-        do: Logger.log(level, message)
+    # Serialize the read-modify-write: without it concurrent turns both log the same problem.
+    if :global.set_lock(lock, [node()], 5_000) do
+      try do
+        key = {__MODULE__, :reported}
+        reported = :persistent_term.get(key, %{})
 
-    reported =
-      if map_size(reported) >= @reported_max and not is_map_key(reported, source),
-        do: %{},
-        else: reported
+        for {level, message} <- problems -- Map.get(reported, source, []),
+            do: Logger.log(level, message)
 
-    :persistent_term.put(key, Map.put(reported, source, problems))
+        reported =
+          if map_size(reported) >= @reported_max and not is_map_key(reported, source),
+            do: %{},
+            else: reported
+
+        :persistent_term.put(key, Map.put(reported, source, problems))
+      after
+        :global.del_lock(lock, [node()])
+      end
+    end
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)

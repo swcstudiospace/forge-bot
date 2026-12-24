@@ -26,13 +26,16 @@ defmodule Wanda.EditCheck do
   @spec check(Wanda.Core.command(), non_neg_integer(), [span()], [span()]) ::
           :ok | {:refused, refusal()} | {:error, term()}
   def check(command, lines, shown, edits) do
-    case take_slot(System.monotonic_time(:millisecond) + @timeout, 1) do
+    deadline = System.monotonic_time(:millisecond) + @timeout
+
+    case take_slot(deadline, 1) do
       nil ->
         {:error, :timeout}
 
       lock ->
         try do
-          ask(command, lines, shown, edits)
+          # The slot wait and the core's answer share the one deadline.
+          ask(command, lines, shown, edits, max(deadline - System.monotonic_time(:millisecond), 0))
         after
           try do
             :global.del_lock(lock, [node()])
@@ -77,7 +80,7 @@ defmodule Wanda.EditCheck do
     end
   end
 
-  defp ask({executable, args}, lines, shown, edits) do
+  defp ask({executable, args}, lines, shown, edits, within) do
     body = %{"lines" => lines, "shown" => pairs(needed(shown, edits)), "edits" => pairs(edits)}
 
     with {:ok, frame} <-
@@ -85,7 +88,7 @@ defmodule Wanda.EditCheck do
          {:ok, port} <- CorePort.open(executable, args) do
       try do
         with :ok <- CorePort.send_frame(port, frame),
-             {:ok, payload} <- CorePort.receive_frame(port, @timeout),
+             {:ok, payload} <- CorePort.receive_frame(port, within),
              {:ok, answer} <- Envelope.decode(payload) do
           verdict(answer)
         end
