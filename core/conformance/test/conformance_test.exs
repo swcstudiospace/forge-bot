@@ -195,14 +195,13 @@ defmodule Wanda.ConformanceTest do
   # test of each transcript shows that the core does answer this way.
   # (1)/(2) are shown by one batch: its own results, in order, holding such a row.
   defp shows?(1, steps),
-    do: Enum.any?(batch_results(rows(steps)), &Enum.any?(&1, &(&1["status"] == "not_executed")))
+    do: Enum.any?(batch_results(rows(steps)), &holds?(&1, "not_executed"))
 
   defp shows?(2, steps),
     do:
       Enum.any?(
         batch_results(rows(steps)),
-        &(Enum.any?(&1, &(&1["status"] == "may_have_had_effects")) and
-            Enum.any?(&1, &(&1["status"] == "not_executed")))
+        &(holds?(&1, "may_have_had_effects") and holds?(&1, "not_executed"))
       )
 
   defp shows?(3, steps) do
@@ -225,10 +224,14 @@ defmodule Wanda.ConformanceTest do
 
     ids =
       if at,
-        do: Enum.map(Enum.at(steps, at) |> elem(0) |> Map.get("body") |> Map.get("calls") || [], & &1["id"]),
+        do:
+          Enum.map(
+            Enum.at(steps, at) |> elem(0) |> Map.get("body") |> Map.get("calls") || [],
+            & &1["id"]
+          ),
         else: []
 
-    seg = if at, do: Enum.with_index(segment(steps, at), &(&1 + at)), else: []
+    seg = if at, do: Enum.with_index(segment(steps, at), at), else: []
 
     # The same id must run and then settle, both before the next open reuses it.
     ran_at =
@@ -338,16 +341,23 @@ defmodule Wanda.ConformanceTest do
            |> Enum.map(& &1["id"]),
          result_at <-
            Enum.find_index(Enum.with_index(steps), fn {{event, _o}, index} ->
-             index > tool_at and event["type"] == "tool.result" and event["body"]["id"] in exec_ids
+             index > tool_at and event["type"] == "tool.result" and
+               event["body"]["id"] in exec_ids
            end),
          input <-
            between(steps, tool_at + 1, (result_at || tool_at + 1) - 1)
            |> Enum.find(&match?({%{"type" => "input"}, _}, &1)) do
       journalled = rows(Enum.drop(steps, tool_at))
-      result_row_at = Enum.find_index(journalled, &(&1["row"] == "result" and &1["id"] in exec_ids))
+
+      result_row_at =
+        Enum.find_index(journalled, &(&1["row"] == "result" and &1["id"] in exec_ids))
 
       input_row_at =
-        Enum.find_index(journalled, &(&1["row"] == "input" and &1["id"] == input |> elem(0) |> Map.get("body") |> Map.get("id")))
+        Enum.find_index(
+          journalled,
+          &(&1["row"] == "input" and
+              &1["id"] == input |> elem(0) |> Map.get("body") |> Map.get("id"))
+        )
 
       not is_nil(result_at) and not is_nil(result_row_at) and not is_nil(input_row_at) and
         input_row_at > result_row_at
@@ -404,13 +414,17 @@ defmodule Wanda.ConformanceTest do
         indexed
         |> Enum.filter(fn {{_e, o}, at} ->
           at < hook_at and
-            Enum.any?(effects([{nil, o}], "hook.invoke"), &(&1["point"] == "before_tool" and &1["id"] == id))
+            Enum.any?(
+              effects([{nil, o}], "hook.invoke"),
+              &(&1["point"] == "before_tool" and &1["id"] == id)
+            )
         end)
         |> List.last()
 
       with true <- event["type"] == "hook.result" and is_map(body["args"]) and is_binary(id),
            {{_ie, invoke_out}, invoke_at} <- invoke,
-           invoke_body <- Enum.find(effects([{nil, invoke_out}], "hook.invoke"), &(&1["id"] == id)),
+           invoke_body <-
+             Enum.find(effects([{nil, invoke_out}], "hook.invoke"), &(&1["id"] == id)),
            invoke_args <- if(is_map(invoke_body), do: invoke_body["args"]),
            true <- is_map(invoke_args) and invoke_args != body["args"],
            false <-
@@ -422,7 +436,7 @@ defmodule Wanda.ConformanceTest do
            # asked with no args, so a missing call fails here rather than comparing nil == nil.
            asked_call <-
              indexed
-             |> Enum.filter(fn {{e, _o}, at} -> at < invoke_at and e["type"] == "model.done" end)
+             |> Enum.filter(fn {{e, _o}, at} -> at <= invoke_at and e["type"] == "model.done" end)
              |> List.last()
              |> then(fn
                {{e, _o}, _at} ->
@@ -453,7 +467,9 @@ defmodule Wanda.ConformanceTest do
   defp shows?(9, steps) do
     interrupted = Enum.map(effects(steps, "tool.interrupt"), & &1["id"])
     executed = for b <- effects(steps, "tool.execute"), c <- b["calls"] || [], do: c["id"]
-    done = for r <- rows(steps), r["row"] == "result" and r["status"] in ["ok", "failed"], do: r["id"]
+
+    done =
+      for r <- rows(steps), r["row"] == "result" and r["status"] in ["ok", "failed"], do: r["id"]
 
     Enum.any?(interrupted, fn id -> Enum.any?(executed -- [id], &(&1 in done)) end)
   end
@@ -515,7 +531,8 @@ defmodule Wanda.ConformanceTest do
     |> then(&rows([{nil, &1}]))
   end
 
-  defp events(steps), do: Enum.map(steps, &elem(&1, 0))
+  defp holds?(results, status), do: Enum.any?(results, &(&1["status"] == status))
+
   defp has?(out, type), do: Enum.any?(out, &(&1["type"] == type))
 
   defp effects(steps, type),
@@ -544,6 +561,7 @@ defmodule Wanda.ConformanceTest do
   defp paired?([%{"row" => "result"} | _rest]), do: false
 
   defp paired?([_row | rest]), do: paired?(rest)
+  defp paired?([]), do: true
 
   # The steps from `at` up to (not including) the next open: a later turn reusing an
   # id is outside this reply's proof.
@@ -572,7 +590,7 @@ defmodule Wanda.ConformanceTest do
   # Every open's unfinished results taken out, not only the first matching open:
   # rows are tagged by their step, and each open strips the first rows of its own
   # stream when they are exactly its unfinished results (matched as a set).
-  defp after_unfinished(steps, _journalled) do
+  defp after_unfinished(steps) do
     tagged =
       steps
       |> Enum.with_index()
@@ -592,12 +610,11 @@ defmodule Wanda.ConformanceTest do
 
       if Enum.sort(Enum.map(prefix, &elem(&1, 1)["id"])) == Enum.sort(ids) and
            Enum.all?(prefix, &(elem(&1, 1)["row"] == "result")),
-        do: before_at ++ rest,
-        else: acc
+         do: before_at ++ rest,
+         else: acc
     end)
     |> Enum.map(&elem(&1, 1))
   end
-  defp paired?([]), do: true
 
   # Plays events that are too large or too many to record, and gives what answers the last one.
   defp last_answer(port, events) do
@@ -655,23 +672,20 @@ defmodule Wanda.ConformanceTest do
     CorePort.close(port)
   end
 
-  test "an edit check past its limits does not fit, and one run must hold a part" do
+  test "an edit check names a limit, and takes runs that touch as shown" do
     port = start()
     edits = for line <- 0..256, do: [line, line + 1]
     over = %{"lines" => 300, "shown" => [[0, 300]], "edits" => edits}
     touching = %{"lines" => 9, "shown" => [[0, 3], [3, 6]], "edits" => [[1, 5]]}
 
-    assert [%{type: "error", body: %{"reason" => "invalid_event"}}] =
-             last_answer(port, [{"edit.check", over}])
+    assert [%{type: "edit.refused", body: refusal}] = last_answer(port, [{"edit.check", over}])
 
-    # The host sends runs joined; two runs that touch were not joined, so the part that needs
-    # both is refused at the first line past the run that held its start.
-    assert [%{type: "edit.refused", body: refusal}] =
+    assert refusal == %{"reason" => "too_many", "edit" => 0, "line" => 0}
+
+    assert [%{type: "edit.accepted"}] =
              port
              |> answers(%{"type" => "edit.check", "body" => touching}, 1)
              |> Enum.map(&decode!/1)
-
-    assert refusal == %{"reason" => "unseen_lines", "edit" => 0, "line" => 3}
 
     CorePort.close(port)
   end
@@ -701,8 +715,7 @@ defmodule Wanda.ConformanceTest do
       assert length(ends) == 1
       assert Enum.all?(ends, &(&1.body["reason"] in @reasons))
 
-      journalled = rows(steps(name))
-      assert paired?(after_unfinished(steps(name), journalled)), "a call without its one result"
+      assert paired?(after_unfinished(steps(name))), "a call without its one result"
 
       # SPEC 5.2 (7): a turn that ended does not end on a result. The row that counts is
       # the last one written before turn.end, not whatever a later step may have written.

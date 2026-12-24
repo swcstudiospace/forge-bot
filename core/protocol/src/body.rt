@@ -5,7 +5,7 @@
 
 use crate::envelope;
 use crate::json::{Kind, Node};
-use wanda_edit::{MAX_EDITS, MAX_SHOWN, Span};
+use wanda_edit::Span;
 use wanda_turn::machine::{MAX_ARGS, copy};
 use wanda_turn::types::{
     Args, Call, Class, Config, Decision, Event, Input, Lane, Mode, Source, Tool, Unfinished,
@@ -120,7 +120,6 @@ impl<'a> Reader<'a> {
 
     /// The members of an object that has no name outside `known`.
     fn object(self, at: usize, known: &[&[u8]]) -> Option<Vec<Member<'a>>> {
-        // (bounded by `members`)
         // Each known name is there at most once, so a longer object has an unknown one.
         let members = self.members(at, known.len())?;
         for member in &members {
@@ -226,11 +225,11 @@ impl<'a> Reader<'a> {
         Some(Args { json: copy(json), keys })
     }
 
-    /// A list of `[start, end]` pairs of at most `most` of them, so the allocation for a
-    /// sender's list is bounded by the semantic limit, not merely by the frame size.
-    fn spans(self, at: usize, most: usize) -> Option<Vec<Span>> {
+    /// A list of `[start, end]` pairs. The frame bounds its length, and `wanda_edit::check` says
+    /// whether it is too long for an edit.
+    fn spans(self, at: usize) -> Option<Vec<Span>> {
         let mut spans = Vec::new();
-        for item in self.items(at, most)? {
+        for item in self.items(at, usize::MAX)? {
             let pair = self.items(item, 2)?;
             let start = self.number(*pair.get(0)?)?;
             let end = self.number(*pair.get(1)?)?;
@@ -242,8 +241,8 @@ impl<'a> Reader<'a> {
     fn edit_check(self, at: usize) -> Option<EditCheck> {
         let members = self.object(at, &[b"lines", b"shown", b"edits"])?;
         let lines = self.number(find(&members, b"lines")?)?;
-        let shown = self.spans(find(&members, b"shown")?, MAX_SHOWN)?;
-        let edits = self.spans(find(&members, b"edits")?, MAX_EDITS)?;
+        let shown = self.spans(find(&members, b"shown")?)?;
+        let edits = self.spans(find(&members, b"edits")?)?;
         Some(EditCheck { lines, shown, edits })
     }
 

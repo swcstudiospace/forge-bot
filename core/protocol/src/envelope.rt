@@ -12,8 +12,6 @@ pub const MAX_RUN_ID: usize = 128;
 
 #[derive(Clone, Copy)]
 pub struct Envelope<'a> {
-    /// The host's `seq`, required to be present but otherwise not read by the core.
-    pub seq: u64,
     /// The `type`, which may not be written with a backslash.
     pub kind: &'a [u8],
     /// The `run_id` as written, without its quotes, so it can be copied into an answer.
@@ -143,8 +141,8 @@ impl<'a> Fields<'a> {
         }
         // The host's `seq` has to be there, and the core has no other use for it.
         match (seq, kind, run_id, body) {
-            (Some(seq), Some(kind), Some(run_id), Some(body)) if !bad => {
-                Ok(Envelope { seq, kind, run_id, body })
+            (Some(_), Some(kind), Some(run_id), Some(body)) if !bad => {
+                Ok(Envelope { kind, run_id, body })
             }
             _ => Err(Reject::Shape),
         }

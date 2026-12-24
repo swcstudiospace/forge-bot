@@ -13,9 +13,6 @@ use crate::types::{
 pub const MAX_QUEUE: usize = 256;
 /// The most bytes of arguments in one batch, so that the frames that repeat them stay in bounds.
 pub const MAX_ARGS: usize = 524_288;
-/// The most calls in one reply, as the protocol reads them. The duplicate check in `reply`
-/// is quadratic, so this bound is what keeps a direct caller from making it unbounded.
-pub const MAX_CALLS: usize = 128;
 /// Replies cut for length, in a row, after which the turn ends.
 const MAX_CUTS: u32 = 3;
 /// How often a reply with neither text nor calls is asked for again.
@@ -318,28 +315,6 @@ impl Machine {
         resume: bool,
         on_result: bool,
     ) -> Phase {
-        // One call, one result row, as the protocol refuses it: a direct caller that lists
-        // an unfinished call twice is refused whole and stays unopened, rather than
-        // journalling two result rows for one call. The count is bounded first, as in
-        // `reply`, so the quadratic check stays bounded for a direct caller too.
-        if unfinished.len() > MAX_CALLS {
-            return self.refuse(Refusal::InvalidEvent, Phase::New);
-        }
-        let mut seen_at: usize = 0;
-        for call in &unfinished {
-            let mut prev: usize = 0;
-            while prev < seen_at {
-                match (unfinished.get(prev), unfinished.get(seen_at)) {
-                    (Some(other), Some(one)) if other.id == one.id => {
-                        return self.refuse(Refusal::InvalidEvent, Phase::New);
-                    }
-                    _ => {}
-                }
-                prev = prev.saturating_add(1);
-            }
-            seen_at = seen_at.saturating_add(1);
-            let _ = call;
-        }
         self.config = config;
         // An earlier process may have journalled the results and no more. If this turn ends before
         // the model answers them, it still has to write the closing note.
@@ -482,25 +457,6 @@ impl Machine {
     }
 
     fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
-        if calls.len() > MAX_CALLS {
-            return self.refuse(Refusal::InvalidEvent, Phase::Model);
-        }
-        // One id, one call: a reply that names a call twice is refused whole, as the
-        // protocol refuses it, so a caller that builds the event itself is promised the same.
-        let mut at: usize = 0;
-        while at < calls.len() {
-            let mut seen: usize = 0;
-            while seen < at {
-                match (calls.get(seen), calls.get(at)) {
-                    (Some(other), Some(call)) if other.id == call.id => {
-                        return self.refuse(Refusal::InvalidEvent, Phase::Model);
-                    }
-                    _ => {}
-                }
-                seen = seen.saturating_add(1);
-            }
-            at = at.saturating_add(1);
-        }
         if calls.is_empty() {
             // With no calls to report as not run, a reply cut for length ends the turn.
             if cut {
@@ -586,9 +542,7 @@ impl Machine {
         None
     }
 
-    /// Makes one slot for each call, and settles the ones that can never run. A reply that
-    /// names a call twice never reaches here: `reply` refuses it whole with `InvalidEvent`,
-    /// as the protocol does, so both paths give the same observable refusal.
+    /// Makes one slot for each call, and settles the ones that can never run.
     fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for call in calls {
@@ -626,6 +580,7 @@ impl Machine {
         let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
+                // `plan` settled every call of a tool that is not configured.
                 if let Some(tool) = self.tool(&slot.call.name) {
                     if repeated {
                         slot.state = State::Done(Status::NotExecuted(Why::Repeated));
@@ -634,8 +589,6 @@ impl Machine {
                     } else if matches!(self.verdict(tool), Decision::Deny) {
                         slot.state = State::Done(Status::NotExecuted(Why::Denied));
                     }
-                } else {
-                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
                 }
             }
         }
@@ -715,9 +668,7 @@ impl Machine {
                     }
                     None => None,
                 };
-                if judged.is_none() {
-                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
-                } else if let Some((read, verdict, ends)) = judged {
+                if let Some((read, verdict, ends)) = judged {
                     if matches!(verdict, Decision::Deny) {
                         // The mode changed after the batch was judged.
                         slot.state = State::Done(Status::NotExecuted(Why::Denied));

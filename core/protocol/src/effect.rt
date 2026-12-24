@@ -138,7 +138,6 @@ fn refusal_name(why: Refusal) -> &'static [u8] {
         Refusal::UnknownCall => b"unknown_call",
         Refusal::WrongAck => b"wrong_ack",
         Refusal::QueueFull => b"queue_full",
-        Refusal::InvalidEvent => b"invalid_event",
     }
 }
 
