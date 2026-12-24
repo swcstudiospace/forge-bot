@@ -63,21 +63,19 @@ must bootstrap the first reviewer before any `attest`:
 icp canister call forge-attestation set_reviewer_allowed '("<reviewer-principal>", true)'
 ```
 
-(An earlier `(vec principal)` init argument bricked fresh installs: a
-no-`--argument` install either trapped on decode or left the app-level
-controller list empty, after which nobody could ever call
-`set_reviewer_allowed`.)
+A no-`--argument` install traps on candid decode (init requires the
+`(vec principal)` argument), and an empty, anonymous, or
+management-canister controller list traps in `derive_init_controllers`
+instead of bricking silently — see the deployment block above; there is
+no first-caller claim path.
 
 App-level controllers rotate via `set_controller(principal, allowed)`
 (controller-only; removing the last listed controller is refused), so a
 lost/compromised deployer key does not permanently control the allowlist.
-An anonymous-deployer install seeds no controller and does not trap; it
-is bricked by design (fail-closed, redeploy with an authenticated
-deployer) — there is no first-caller claim path. `init` seeds the install
-caller, i.e. an identity the IC already authorized to install/reinstall
-as a platform controller, not a proven deployer identity: restrict
-install rights to the intended deployer (sole platform controller)
-before installing.
+`init` seeds only the explicit `--argument` principals (never the
+install caller — at init `ic_cdk::caller()` is the management canister):
+restrict install rights to the intended deployer and pass that
+principal explicitly, per the install command above.
 
 > **MERGE BLOCKED — W1 exit is NOT receipted at HEAD (F-14/F-36/F-38):** the
 > historical drill in `W1-RECEIPT.md` ran against pre-fix code and a
@@ -105,6 +103,12 @@ before installing.
 > submit -> flush -> verify) is executed and receipted in
 > `W1-RECEIPT.md` — do not cite host unit tests or the historical
 > pre-fix drill as that proof.
+> Round-9 (F-25/F-28/F-35): init is explicit `(vec principal)` everywhere
+> (this README, `icp.yaml`, `.did`, code agree); the fresh-install
+> re-drill is still NOT executed or receipted in this session, so merge
+> remains blocked as Phase-0/W1 proof. Dependencies are pinned by the
+> committed `Cargo.lock` (`--locked` builds); no vulnerability audit
+> (e.g. `cargo audit`) was run in this session — run one before mainnet.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

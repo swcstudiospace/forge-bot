@@ -145,8 +145,8 @@ const MAX_DELIVERY_ATTEMPTS: u64 = 3;
 /// F-89: only permanent failures (a verdict that can never encode) may
 /// quarantine an entry immediately. F-30: per-entry poison failures (an
 /// undecodable `attest` response, a reviewer/identity mismatch) are
-/// `Counted`: each burns one attempt, flush continues to later
-/// seqs, and after `MAX_DELIVERY_ATTEMPTS` the entry is quarantined
+/// `Counted`: each burns one attempt, flush stops to preserve seq
+/// order until quarantined, and after `MAX_DELIVERY_ATTEMPTS` the entry is quarantined
 /// (recoverable via `reset`) rather than wedging the queue forever.
 /// F-52: delivery errors are also `Counted` (see
 /// `classify_delivery_error`): each burns one attempt and flush stops
@@ -437,16 +437,15 @@ fn lock_token() -> String {
     // F-21: suffix from /dev/urandom so tokens (lock ownership, tmp and
     // claim filenames) are not predictable from pid+nanos+counter.
     let mut rnd = [0u8; 8];
-    let rand_hex = match std::fs::File::open("/dev/urandom") {
-        Ok(mut f) => {
-            use std::io::Read;
-            if f.read_exact(&mut rnd).is_ok() {
-                rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            } else {
-                String::new()
-            }
-        }
-        Err(_) => String::new(),
+    // F-26: fail closed — a predictable token (pid-nanos-counter only)
+    // would make lock/tmp/claim names pre-plantable in a shared data_dir.
+    let rand_hex = {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .expect("F-26: /dev/urandom unavailable; refusing predictable lock token");
+        f.read_exact(&mut rnd)
+            .expect("F-26: /dev/urandom read failed; refusing predictable lock token");
+        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
     format!(
         "{}-{nanos}-{}-{rand_hex}",
@@ -1362,26 +1361,47 @@ fn arg(args: &[String], name: &str) -> Result<String> {
 /// The reviewer key alone authorizes attestations, and every file this
 /// tool creates is forced to 0600 — so refuse any group/other access on
 /// the identity file instead of silently accepting a world-readable PEM.
-fn check_identity_owner_only(identity_pem: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let mode = std::fs::metadata(identity_pem)
-        .with_context(|| format!("stat identity from {}", identity_pem.display()))?
-        .mode();
-    if mode & 0o077 != 0 {
+fn open_identity_file(identity_pem: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // F-31: O_NOFOLLOW open + fstat on the fd (regular file, owner ==
+    // euid, mode owner-only); a symlink or swapped/other-owned file fails.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(identity_pem)
+        .with_context(|| format!("open identity from {}", identity_pem.display()))?;
+    let md = f.metadata()?;
+    if !md.is_file() {
+        anyhow::bail!("identity file {} is not a regular file", identity_pem.display());
+    }
+    if md.uid() != unsafe { libc::geteuid() } {
+        anyhow::bail!("identity file {} is not owned by the current user", identity_pem.display());
+    }
+    if md.mode() & 0o077 != 0 {
         anyhow::bail!(
             "identity file {} must be owner-only (mode 0600); got {:04o} (run: chmod 600 {})",
             identity_pem.display(),
-            mode & 0o777,
+            md.mode() & 0o777,
             identity_pem.display()
         );
     }
+    Ok(f)
+}
+
+fn check_identity_owner_only(identity_pem: &Path) -> Result<()> {
+    let _ = open_identity_file(identity_pem)?;
     Ok(())
 }
 
 async fn build_agent(url: &str, identity_pem: &Path, allow_local_replica: bool) -> Result<Agent> {
-    check_identity_owner_only(identity_pem)?;
-    let identity = Secp256k1Identity::from_pem_file(identity_pem)
+    // F-31: load via /dev/fd/<validated fd> so a symlink swap between
+    // check and load cannot redirect to a different file (same inode).
+    use std::os::unix::io::AsRawFd;
+    let identity_file = open_identity_file(identity_pem)?;
+    let fd_path = format!("/dev/fd/{}", identity_file.as_raw_fd());
+    let identity = Secp256k1Identity::from_pem_file(&fd_path)
         .with_context(|| format!("load identity from {}", identity_pem.display()))?;
+    drop(identity_file);
     let agent = Agent::builder()
         .with_url(url)
         .with_identity(identity)
@@ -1413,7 +1433,25 @@ fn url_host(url: &str) -> Option<String> {
 /// require the explicit `--allow-local-replica` opt-in.
 /// `localhost.evil.example` and percent-encoded lookalikes such as
 /// `attacker%2eexample` are never local. Unparseable URLs fail closed.
+fn raw_host_has_percent(url: &str) -> bool {
+    // F-30: fail closed on percent-encoded hosts: url_host decodes them
+    // (%6c%6fcalhost -> localhost) but the dialer may resolve the raw
+    // encoding differently, so trust must not rest on the decoded form.
+    let Some(rest) = url.split("://").nth(1) else { return true };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(end) = hostport.strip_prefix('[').and_then(|h| h.find(']')) {
+        &hostport[1..=end]
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    host.contains('%')
+}
+
 fn is_local_url(url: &str) -> bool {
+    if raw_host_has_percent(url) {
+        return false;
+    }
     match url_host(url) {
         Some(h) => {
             h == "localhost"
@@ -1451,7 +1489,18 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// `verify_chain`) certify against a pair that never coexisted.
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
     let bytes = agent.query(canister, "chain_snapshot").call().await?;
-    Ok(Decode!(bytes.as_slice(), (u64, String))?)
+    let snap: (u64, String) = Decode!(bytes.as_slice(), (u64, String))?;
+    // F-29: effective_count counts a corrupt raw tip, pairing it with a
+    // ROOT that does not name it; refuse to treat such a snapshot as a
+    // complete log (verify fails closed rather than silently truncating).
+    if snap.0 > 0 {
+        let tip = snap.0 - 1;
+        let b = agent.query(canister, "is_corrupt_attestation").with_arg(Encode!(&tip)?).call().await?;
+        if Decode!(b.as_slice(), bool)? {
+            anyhow::bail!("verify: corrupt tip at index {tip} (snapshot count {} includes it); log is not complete — see is_corrupt_attestation", snap.0);
+        }
+    }
+    Ok(snap)
 }
 
 // F-33 (round-3): intermediate windows pass an explicit end root
@@ -1541,7 +1590,7 @@ where
         }
     }
     anyhow::bail!(
-        "verify: chain snapshot kept changing after 5 attempts (log growing or replica lagging); retry verify"
+        "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
     )
 }
 
@@ -1609,7 +1658,7 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         }
     }
     anyhow::bail!(
-        "verify: chain snapshot kept changing after 5 attempts (log growing or replica lagging); retry verify"
+        "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
     )
 }
 
@@ -1769,14 +1818,13 @@ async fn main() -> Result<()> {
                 // can never attest on-chain, so count it as a failed attempt
                 // instead of trapping every flush at the head of the queue.
                 if !reviewer_matches_identity(&verdict.reviewer_principal, &identity_principal) {
-                    // F-30: per-entry failure — record/persist the attempt
-                    // and continue to later seqs instead of breaking and
-                    // wedging the queue behind this entry forever.
+                    // F-30/F-32: per-entry failure — record/persist the attempt
+                    // and stop to preserve seq order (below) unless quarantined.
                     // Quarantined after MAX_DELIVERY_ATTEMPTS (recoverable
                     // via `reset` with the reviewer identity).
                     failed += 1;
                     let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Counted);
-                    eprintln!("flush: seq={seq} reviewer != delivery identity; attempts={} quarantined={quarantined}, continuing (retry with the reviewer identity or reset)", entries[idx].attempts);
+                    eprintln!("flush: seq={seq} reviewer != delivery identity; attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined (retry with the reviewer identity or reset)", entries[idx].attempts);
                     if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
                         eprintln!("flush: seq={seq} attempt persist failed ({e:#}); aborting (lock lost)");
                         lock_lost = true;
@@ -1837,13 +1885,12 @@ async fn main() -> Result<()> {
                             // mismatch affecting all entries — never
                             // quarantine (the verdict may already be
                             // attested; canister dedup makes retry safe).
-                            // F-30: one poison ack must not stall later
-                            // seqs — count/persist the attempt and
-                            // continue; quarantined at the cap. Retry is
-                            // safe (canister dedup) if it did attest.
+                            // F-30/F-32: count/persist the attempt and stop
+                            // to preserve seq order unless quarantined at
+                            // the cap. Retry is safe (canister dedup) if it did attest.
                             failed += 1;
                             let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Counted);
-                            eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, continuing to later seqs", entries[idx].attempts);
+                            eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined", entries[idx].attempts);
                             if let Err(e) = write_entries(&data_dir, &entries, &_lock) {
                                 eprintln!("flush: seq={seq} attempt persist failed ({e:#}); aborting (lock lost)");
                                 lock_lost = true;
@@ -2093,6 +2140,7 @@ mod tests {
             "http://localhost%2e:8000/",
             "http://attacker%2eexample/",
             "http://attacker%2Eexample:8000/",
+            "http://%6c%6fcalhost:8000/",
             "https://ic0.app/",
             "http://[fd00::1]:8000/",
             "http://0.0.0.0:8000/",
@@ -2573,6 +2621,10 @@ mod tests {
             assert!(check_identity_owner_only(&pem).is_ok(), "mode {good:o} must be accepted");
         }
         assert!(check_identity_owner_only(&dir.join("missing.pem")).is_err());
+        // F-31: symlink to an owner-only file is refused (O_NOFOLLOW).
+        let link = dir.join("link.pem");
+        std::os::unix::fs::symlink(&pem, &link).unwrap();
+        assert!(check_identity_owner_only(&link).is_err(), "symlink identity must be rejected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

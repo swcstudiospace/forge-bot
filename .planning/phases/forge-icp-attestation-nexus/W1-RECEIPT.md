@@ -91,10 +91,10 @@ be540fa556401f70d274904bb1c4cb1fdae1b44b), #3 synthetic drill fixture (4/5).
   left the app-level controller list empty and bricked the canister —
   no caller could then ever call `set_reviewer_allowed`. That list is
   NOT the IC platform controller list from canister creation. Corrected
-  flow at HEAD: `init` takes no argument and seeds the install caller
-  (deployer) as sole app-level controller, so the receipted sequence is
-  `icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm`
-  (no `--argument`), then the deployer calls `set_reviewer_allowed`
+  flow at HEAD (F-25 errata): `init` takes an explicit `(vec principal)`
+  of app-level controllers, so the corrected sequence is
+  `icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm --argument '(vec principal "<controller-principal>")'`,
+  then that controller calls `set_reviewer_allowed`
   for the reviewer principal, then flush. A fresh-install re-drill on a
   local replica at this HEAD is still required to re-receipt it; it was
   not re-executed in the fixing session.
@@ -105,6 +105,10 @@ exit remains NOT receipted and this PR remains merge-blocked as
 Phase-0/W1 proof until install -> `set_reviewer_allowed` ->
 submit -> flush -> verify is run on a fresh local replica at
 HEAD and receipted here.
+Round-9 (F-25/F-28): init is explicit `(vec principal)` at HEAD (errata
+above corrected); the fresh-install re-drill is still NOT executed or
+receipted in this session — W1 exit remains NOT receipted and merge
+remains blocked as Phase-0/W1 proof.
 - submit ×3 → `queued seq=0..2 (local outbox only)`; pending=3. No network touched.
 - flush → `seq=0 acked log_index=0`, `seq=1 acked log_index=1`,
   `seq=2 acked log_index=2`, delivered=3 failed=0, FLUSH_EXIT=0; pending=0.

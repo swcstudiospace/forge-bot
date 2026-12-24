@@ -30,16 +30,18 @@ trap 'rm -f "$_VALIDATED_INODES"' EXIT
 python3 - "$CARGO_TARGET_DIR" "$_VALIDATED_INODES" <<'PYEOF'
 import os, sys
 target, out = sys.argv[1], sys.argv[2]
-parts = [p for p in os.path.abspath(target).split(os.sep) if p]
+# F-27: pin release subdirs too, not just the target prefix, so a
+# swapped wasm32-unknown-unknown/release symlink/dir during build is
+# caught by the post-build inode re-validation below.
+parts = [p for p in os.path.abspath(target).split(os.sep) if p] + ["wasm32-unknown-unknown", "release"]
 fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 records = []
 try:
     for i, p in enumerate(parts):
-        if i == len(parts) - 1:
-            try:
-                os.mkdir(p, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
+        try:
+            os.mkdir(p, 0o755, dir_fd=fd)
+        except FileExistsError:
+            pass
         nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
         st = os.fstat(nfd)
         records.append("%s %d %d" % (os.fsencode(p).hex(), st.st_dev, st.st_ino))
@@ -60,7 +62,7 @@ for line in open(expected_path):
         continue
     hx, d, i = line.split()
     want.append((os.fsdecode(bytes.fromhex(hx)), int(d), int(i)))
-parts = [p for p in os.path.abspath(target).split(os.sep) if p]
+parts = [p for p in os.path.abspath(target).split(os.sep) if p] + ["wasm32-unknown-unknown", "release"]
 fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 seen = []
 try:
@@ -91,7 +93,7 @@ if command -v python3 >/dev/null 2>&1; then
 import hashlib, os, stat, sys
 target, dest = sys.argv[1], sys.argv[2]
 def open_no_follow(parts, flags):
-    fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     try:
         for p in parts:
             if p in ("", "."):

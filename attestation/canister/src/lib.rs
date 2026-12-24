@@ -1471,7 +1471,7 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         None => 0,
     };
     // F-21: reject before any write if the index would wrap dedup packing.
-    if !dedup_packable(log_index, reviewer_count + 1) {
+    if !dedup_packable(log_index, reviewer_count.saturating_add(1)) {
         panic!("attest: log index {log_index} overflows dedup packing");
     }
     let prev_root = if log_index == 0 {
