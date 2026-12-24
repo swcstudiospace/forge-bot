@@ -41,11 +41,9 @@ defmodule Wanda.Lease do
 
   @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  # Asked before every commit, so the directory is not listed. The next holder takes the next
-  # epoch, and a holder after that one removes this file.
   def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) do
     File.read(file(dir, epoch)) == {:ok, claim} and
-      not File.exists?(file(dir, epoch + 1)) and
+      highest(dir) == epoch and
       not released?(dir, epoch)
   end
 

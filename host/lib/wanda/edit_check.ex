@@ -26,29 +26,36 @@ defmodule Wanda.EditCheck do
   @spec check(Wanda.Core.command(), non_neg_integer(), [span()], [span()]) ::
           :ok | {:refused, refusal()} | {:error, term()}
   def check(command, lines, shown, edits) do
-    lock = take_slot(1)
+    case take_slot(System.monotonic_time(:millisecond) + @timeout, 1) do
+      nil ->
+        {:error, :timeout}
 
-    try do
-      ask(command, lines, shown, edits)
-    after
-      :global.del_lock(lock, [node()])
+      lock ->
+        try do
+          ask(command, lines, shown, edits)
+        after
+          :global.del_lock(lock, [node()])
+        end
     end
   end
 
   # A lock of `:global` is let go when its holder dies, so a check that is cancelled frees its
   # slot. A holder takes no second slot and waits no longer than `@timeout`, so none is stuck.
-  defp take_slot(wait) do
+  defp take_slot(deadline, wait) do
     free =
       Enum.find_value(1..@max_running, fn slot ->
         lock = {{__MODULE__, slot}, self()}
         if :global.set_lock(lock, [node()], 0), do: lock
       end)
 
-    if free do
-      free
-    else
-      Process.sleep(wait)
-      take_slot(min(wait * 2, 50))
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      free -> free
+      remaining <= 0 -> nil
+      true ->
+        Process.sleep(min(wait, remaining))
+        take_slot(deadline, min(wait * 2, 50))
     end
   end
 

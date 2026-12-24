@@ -469,11 +469,40 @@ defmodule Wanda.Executor.Guest.Files do
   # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary
   # `git` command. The case of a name does not matter to some file systems.
   defp outside_git(path) do
-    names = path |> Shown.normalize() |> String.split("/")
+    names =
+      path
+      |> decoded()
+      |> String.replace("\\", "/")
+      |> String.split("/")
+      |> Enum.map(&git_name/1)
 
-    if Enum.any?(names, &(String.downcase(&1, :ascii) == ".git")),
+    if Enum.any?(names, &(&1 == ".git")),
       do: {:error, "nothing under .git is written or edited"},
       else: :ok
+  rescue
+    _error -> {:error, "nothing under .git is written or edited"}
+  end
+
+  # Some file systems fold case and drop trailing dots and spaces, and a separator may be
+  # spelled `\` or percent-encoded: what they would take for `.git` is refused here.
+  defp git_name(name) do
+    name
+    |> decoded()
+    |> String.trim_trailing(" \t.")
+    |> String.downcase(:ascii)
+  end
+
+  defp decoded(path), do: decoded(path, 3)
+
+  defp decoded(path, 0), do: path
+
+  defp decoded(path, left) do
+    replaced =
+      Regex.replace(~r/%([0-9a-fA-F]{2})/, path, fn _match, hex ->
+        <<String.to_integer(hex, 16)>>
+      end)
+
+    if replaced == path, do: path, else: decoded(replaced, left - 1)
   end
 
   defp request(opts, op, fields) do

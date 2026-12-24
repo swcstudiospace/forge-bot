@@ -136,7 +136,9 @@ defmodule Wanda.Executor.Guest.Commands do
     case checked(answer, "job_wait") do
       {:ok, state} ->
         content =
-          if repeat, do: left_to_first(job, state), else: looked(job, state, output, emit)
+          if repeat,
+            do: left_to_first(job, state),
+            else: looked(job, state, output, emit, offsets)
 
         ended = Map.take(state, ["exit_code", "signal", "timed_out", "killed"])
         {:ok, Map.merge(content, ended)}
@@ -159,13 +161,20 @@ defmodule Wanda.Executor.Guest.Commands do
 
   def job_kill(_args, _owner, _opts), do: refused("job_kill")
 
-  defp looked(job, state, output, emit) do
-    running = state["state"] == "running" or state["more"]
+  defp looked(job, state, output, emit, offsets) do
+    more = Map.get(state, "more", false)
+    running = state["state"] == "running" or more
     # With no look to come, what was held of a cut character is passed on as it is.
     unless running, do: flush(output, emit)
 
-    {stdout, stdout_next} = chunk(output["stdout"], state["stdout_next"], running)
-    {stderr, stderr_next} = chunk(output["stderr"], state["stderr_next"], running)
+    stdout_next =
+      Map.get(state, "stdout_next", offsets.stdout + byte_size(IO.iodata_to_binary(output["stdout"])))
+
+    stderr_next =
+      Map.get(state, "stderr_next", offsets.stderr + byte_size(IO.iodata_to_binary(output["stderr"])))
+
+    {stdout, stdout_next} = chunk(output["stdout"], stdout_next, running)
+    {stderr, stderr_next} = chunk(output["stderr"], stderr_next, running)
 
     %{
       "job" => job,
@@ -174,8 +183,8 @@ defmodule Wanda.Executor.Guest.Commands do
       "stderr" => stderr,
       "stdout_next" => stdout_next,
       "stderr_next" => stderr_next,
-      "more" => state["more"],
-      "lost_bytes" => state["stdout_lost"] + state["stderr_lost"]
+      "more" => more,
+      "lost_bytes" => Map.get(state, "stdout_lost", 0) + Map.get(state, "stderr_lost", 0)
     }
   end
 
@@ -262,17 +271,14 @@ defmodule Wanda.Executor.Guest.Commands do
        }),
        do: is_integer(code) and Enum.all?([timed_out, killed, stdout, stderr], &is_boolean/1)
 
-  defp answers?("job_wait", %{
-         "state" => state,
-         "more" => more,
-         "stdout_next" => stdout_next,
-         "stderr_next" => stderr_next,
-         "stdout_lost" => stdout_lost,
-         "stderr_lost" => stderr_lost
-       }),
-       do:
-         is_binary(state) and is_boolean(more) and
-           Enum.all?([stdout_next, stderr_next, stdout_lost, stderr_lost], &is_integer/1)
+  # Counters and `more` are left out by older guests, above all of an exited job and of a
+  # repeat look, which reads none of them: what is there must be sound, the rest defaults.
+  defp answers?("job_wait", %{"state" => state} = result) when is_binary(state) do
+    (not is_map_key(result, "more") or is_boolean(result["more"])) and
+      Enum.all?(["stdout_next", "stderr_next", "stdout_lost", "stderr_lost"], fn key ->
+        not is_map_key(result, key) or is_integer(result[key])
+      end)
+  end
 
   defp answers?("job_start", %{"job" => job}), do: is_binary(job)
   defp answers?("job_kill", result), do: is_map(result)

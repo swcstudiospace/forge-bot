@@ -70,6 +70,9 @@ defmodule Wanda.Guest do
 
         try do
           case tell(pid, {:request, op, fields}, within) do
+            {:error, :hand_over} ->
+              {unavailable(), acc}
+
             {:ok, id} ->
               deadline = now() + Keyword.get(opts, :timeout, @answer_within)
 
@@ -84,7 +87,7 @@ defmodule Wanda.Guest do
 
               await(wait, acc, fun)
 
-            refused ->
+            {:ok, refused} ->
               {refused, acc}
           end
         catch
@@ -99,11 +102,14 @@ defmodule Wanda.Guest do
   # reads. Ending it closes that executor's input, and drops what was not yet handed over, so a
   # request that is given up here does not run later.
   defp tell(pid, message, within) do
-    GenServer.call(pid, message, within)
+    {:ok, GenServer.call(pid, message, within)}
   catch
-    :exit, {:timeout, _call} = reason ->
+    :exit, {:timeout, _call} ->
       Process.exit(pid, :unresponsive)
-      exit(reason)
+      {:error, :hand_over}
+
+    :exit, _reason ->
+      {:error, :hand_over}
   end
 
   # A guest that its supervisor is starting again is waited for: nothing has been sent to it yet.
@@ -121,8 +127,10 @@ defmodule Wanda.Guest do
   defp await(%{pid: pid, id: id, monitor: monitor, interrupt: interrupt} = wait, acc, fun) do
     receive do
       {:wanda_interrupt, ^interrupt} when is_binary(interrupt) ->
-        :ok = tell(pid, {:interrupt, id}, wait.hand_over)
-        await(wait, acc, fun)
+        case tell(pid, {:interrupt, id}, wait.hand_over) do
+          {:ok, :ok} -> await(wait, acc, fun)
+          {:error, :hand_over} -> {unavailable(), acc}
+        end
 
       {:wanda_guest, ^pid, ^id, {:output, name, data}} ->
         await(wait, fun.(name, data, acc), fun)
@@ -135,8 +143,9 @@ defmodule Wanda.Guest do
     after
       max(wait.deadline - now(), 0) ->
         # Once the guest has let the request go, it sends nothing more for it.
-        :ok = tell(pid, {:abandon, id}, wait.hand_over)
-        flush(pid, id)
+        if match?({:ok, :ok}, tell(pid, {:abandon, id}, wait.hand_over)),
+          do: flush(pid, id)
+
         {{:error, "timeout", "the guest did not answer"}, acc}
     end
   end

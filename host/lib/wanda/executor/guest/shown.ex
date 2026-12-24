@@ -22,6 +22,7 @@ defmodule Wanda.Executor.Guest.Shown do
   def normalize(path) do
     names =
       path
+      |> String.replace("\\", "/")
       |> String.split("/")
       |> Enum.reduce([], fn
         name, names when name in ["", "."] -> names

@@ -132,9 +132,12 @@ defmodule Wanda.Journal do
 
   defp parse(<<size::32, size_crc::32, crc::32, rest::binary>>, at, commits) do
     cond do
-      # A header that a crash left half written has nothing but zeros behind it.
+      # Zero fill after the last frame is a crash leftovers; a damaged header is not,
+      # even when nothing but zeros follows it.
       :erlang.crc32(<<size::32>>) != size_crc ->
-        torn(rest, at, commits)
+        if size == 0 and size_crc == 0 and crc == 0,
+          do: torn(rest, at, commits),
+          else: {:error, :corrupt}
 
       size > @max_frame ->
         {:error, :corrupt}
@@ -156,8 +159,33 @@ defmodule Wanda.Journal do
     end
   end
 
-  # Less than a header: the last write was cut.
-  defp parse(_short, at, commits), do: {:ok, Enum.reverse(commits), at}
+  # Less than a header: the last write was cut, if what is there could be the start of a
+  # header for a frame that fits. Anything else is damaged, not torn.
+  defp parse(short, at, commits) do
+    if short_header?(short),
+      do: {:ok, Enum.reverse(commits), at},
+      else: {:error, :corrupt}
+  end
+
+  defp short_header?(bytes) when byte_size(bytes) < 4 do
+    pad = 4 - byte_size(bytes)
+    <<low::unsigned-size(8 * pad)>> = :binary.copy(<<0>>, pad)
+    <<high::unsigned-size(8 * pad)>> = :binary.copy(<<0xFF>>, pad)
+    <<head::unsigned-size(8 * byte_size(bytes))>> = bytes
+    shift = 8 * pad
+    head * (1 <<< shift) <= @max_frame and low + head * (1 <<< shift) <= @max_frame + high * (1 <<< shift) and head * (1 <<< shift) <= @max_frame
+  end
+
+  defp short_header?(<<size::32, rest::binary>>) do
+    size <= @max_frame and crc_prefix?(size, rest)
+  end
+
+  defp crc_prefix?(_size, <<>>), do: true
+
+  defp crc_prefix?(size, rest) do
+    crc = <<:erlang.crc32(<<size::32>>)::32>>
+    binary_part(crc, 0, byte_size(rest)) == rest
+  end
 
   # Only the last frame can be one that a crash left half written.
   defp torn(behind, at, commits) do
