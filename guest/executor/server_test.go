@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -361,12 +361,12 @@ func TestNothingLeavesTheWorkTree(t *testing.T) {
 }
 
 func TestACommandRunsInTheTreeWithAnEnvironmentOfItsOwn(t *testing.T) {
-	t.Setenv("FORGE_HOST_SECRET", "s")
+	t.Setenv("WANDA_HOST_SECRET", "s")
 	h := greeted(t)
 	if err := os.Mkdir(filepath.Join(h.dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fields := shell(`pwd -P; echo "$HOME|$EXTRA|$FORGE_HOST_SECRET"; echo bad >&2; exit 3`)
+	fields := shell(`pwd -P; echo "$HOME|$EXTRA|$WANDA_HOST_SECRET"; echo bad >&2; exit 3`)
 	fields["cwd"], fields["env"] = "sub", map[string]string{"EXTRA": "e"}
 	r, stdout, stderr := h.ask("1", "exec", fields)
 	ran := result[execResult](t, r)
@@ -378,7 +378,7 @@ func TestACommandRunsInTheTreeWithAnEnvironmentOfItsOwn(t *testing.T) {
 		t.Fatalf("%+v %q %q", ran, stdout, stderr)
 	}
 
-	r, _, _ = h.ask("2", "exec", map[string]any{"argv": []string{"forge-no-such-program"}})
+	r, _, _ = h.ask("2", "exec", map[string]any{"argv": []string{"wanda-no-such-program"}})
 	if code(r) != "exec_failed" {
 		t.Fatalf("%+v", r)
 	}

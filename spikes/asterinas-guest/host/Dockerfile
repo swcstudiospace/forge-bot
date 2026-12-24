@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 # A disposable stand-in for the server: containerd, QEMU and the Kata test.
 # containerd and QEMU are pinned to the exact versions of the recorded run: once Ubuntu replaces
 # them the build fails, and the run has to be repeated and recorded with the new ones.

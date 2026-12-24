@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -70,13 +70,13 @@ func fakeGuest(t *testing.T, group string, processes []process) (proc, procs str
 	return proc, procs
 }
 
-const holding = "/usr/local/bin/forge-executor\x00--hold\x00"
+const holding = "/usr/local/bin/wanda-executor\x00--hold\x00"
 
 func TestAHeldGuestIsToldApart(t *testing.T) {
 	// A held guest under Kata: the numbers are the machine's, and a session has started a process
 	// that carries the holder's name.
 	proc, procs := fakeGuest(t, "0::/\n", []process{
-		{105, "sleep\x00600\x00", "S"}, {97, holding, "S"}, {104, "forge-executor\x00--sole\x00", "R"},
+		{105, "sleep\x00600\x00", "S"}, {97, holding, "S"}, {104, "wanda-executor\x00--sole\x00", "R"},
 		{110, holding, "S"}, {111, "", "Z"},
 	})
 	hold, others, err := members(proc, procs, 104)
@@ -95,7 +95,7 @@ func TestOnlyAHeldGuestIsCleared(t *testing.T) {
 		{"a machine that is no container", "0::/user.slice/session-1.scope\n", holding, 7},
 		{"a container that nothing holds", "0::/\n", "/sbin/init\x00", 7},
 		{"a service manager", "0::/\n", "/usr/lib/systemd/systemd\x00--switched-root\x00", 7},
-		{"another use of the executor", "0::/\n", "forge-executor\x00--root\x00/tmp\x00", 7},
+		{"another use of the executor", "0::/\n", "wanda-executor\x00--root\x00/tmp\x00", 7},
 		{"another program", "0::/\n", "sleep\x00--hold\x00", 7},
 		{"the holder itself", "0::/\n", holding, 1},
 	} {
@@ -111,7 +111,7 @@ func TestOnlyAHeldGuestIsCleared(t *testing.T) {
 }
 
 func TestAGuestIsClearedUntilNothingElseIsLeft(t *testing.T) {
-	running := []process{{1, holding, "S"}, {7, "sh\x00", "S"}, {8, "forge-executor\x00", "R"}}
+	running := []process{{1, holding, "S"}, {7, "sh\x00", "S"}, {8, "wanda-executor\x00", "R"}}
 	proc, procs := fakeGuest(t, "0::/\n", running)
 	var killed []int
 	// What is killed leaves the list, and the first to go has started one more.

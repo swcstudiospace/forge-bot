@@ -1,13 +1,13 @@
-# Origin: forge
-defmodule Forge.GuestsTest do
+# Origin: wanda
+defmodule Wanda.GuestsTest do
   @moduledoc """
   A guest for each session, with the real executor. Nomad is a stand-in that answers the calls of
   its API, and `nomad alloc exec` a script that runs the executor on a tree of its allocation.
   """
   use ExUnit.Case, async: true
 
-  alias Forge.Executor.Guest, as: Tools
-  alias Forge.{Guests, Nomad}
+  alias Wanda.Executor.Guest, as: Tools
+  alias Wanda.{Guests, Nomad}
 
   defmodule FakeNomad do
     @moduledoc false
@@ -78,7 +78,7 @@ defmodule Forge.GuestsTest do
       end
     end
 
-    defp route(:GET, ["v1", "jobs"], %{"namespace" => "forge", "prefix" => prefix}, _, server) do
+    defp route(:GET, ["v1", "jobs"], %{"namespace" => "wanda", "prefix" => prefix}, _, server) do
       jobs = Agent.get(server.state, & &1.jobs)
 
       {200,
@@ -105,10 +105,10 @@ defmodule Forge.GuestsTest do
        ]}
     end
 
-    defp route(:POST, ["v1", "job", "forge-guest", "dispatch"], query, body, server) do
+    defp route(:POST, ["v1", "job", "wanda-guest", "dispatch"], query, body, server) do
       %{"Meta" => meta, "IdPrefixTemplate" => key} = JSON.decode!(body)
       allocation = "alloc-#{System.unique_integer([:positive])}"
-      id = "forge-guest/dispatch-#{key}-#{allocation}"
+      id = "wanda-guest/dispatch-#{key}-#{allocation}"
       File.mkdir_p!(Path.join(server.dir, allocation))
       sent = %{meta: meta, once: query["idempotency_token"]}
 
@@ -140,13 +140,13 @@ defmodule Forge.GuestsTest do
     #!/bin/sh
     export PATH=/usr/bin:/bin
     echo "$NOMAD_ADDR $NOMAD_TOKEN $*" >> '#{base}/calls'
-    while [ "$1" != forge-executor ]; do allocation=$1; shift; done
+    while [ "$1" != wanda-executor ]; do allocation=$1; shift; done
     case " $* " in
     *" --end "*) : > '#{base}'/"$allocation".ended; exit 137 ;;
     *" --wipe "*) exec find '#{base}'/"$allocation" -mindepth 1 -delete ;;
     esac
     [ ! -e '#{base}/mute' ] || exit 1
-    exec '#{Path.expand("guest/forge-executor")}' --token-frame --root '#{base}'/"$allocation"
+    exec '#{Path.expand("guest/wanda-executor")}' --token-frame --root '#{base}'/"$allocation"
     """)
 
     File.chmod!(cli, 0o700)
@@ -197,10 +197,10 @@ defmodule Forge.GuestsTest do
     assert shell(context, "a", "echo ok") == "ok\n"
 
     assert calls(context) =~
-             "#{context.address} #{context.token} alloc exec -namespace forge -i -t=false -e none" <>
+             "#{context.address} #{context.token} alloc exec -namespace wanda -i -t=false -e none" <>
                " -task guest alloc-"
 
-    assert calls(context) =~ "forge-executor --token-frame --sole --root /alloc/data"
+    assert calls(context) =~ "wanda-executor --token-frame --sole --root /alloc/data"
     refute shell(context, "a", "env") =~ context.token
   end
 

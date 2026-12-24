@@ -1,12 +1,12 @@
-# Origin: forge
-defmodule Forge.ConformanceTest do
+# Origin: wanda
+defmodule Wanda.ConformanceTest do
   use ExUnit.Case, async: true
 
-  alias Forge.Conformance
+  alias Wanda.Conformance
 
-  # The smallest core that satisfies transcripts/echo.jsonl. It tests the harness, not Forge.
+  # The smallest core that satisfies transcripts/echo.jsonl. It tests the harness, not Wanda.
   defmodule Echo do
-    @behaviour Forge.Conformance.Core
+    @behaviour Wanda.Conformance.Core
 
     @impl true
     def new, do: :idle
@@ -38,7 +38,7 @@ defmodule Forge.ConformanceTest do
   end
 
   defmodule Broken do
-    @behaviour Forge.Conformance.Core
+    @behaviour Wanda.Conformance.Core
 
     @impl true
     def new, do: :idle

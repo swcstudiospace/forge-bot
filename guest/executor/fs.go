@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -365,7 +365,7 @@ func (s *Server) stage(directory string, data []byte) (*os.File, string, *opErro
 	if _, err := rand.Read(random[:]); err != nil {
 		return nil, "", fail("internal", "no random bytes")
 	}
-	temporary := filepath.Join(directory, fmt.Sprintf(".forge-%x.tmp", random))
+	temporary := filepath.Join(directory, fmt.Sprintf(".wanda-%x.tmp", random))
 	file, err := s.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, "", classify(err)

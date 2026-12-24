@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Origin: forge
-# Sets this machine up to run Forge's guests: Kata (Asterinas and Linux guest kernels) as two Docker
+# Origin: wanda
+# Sets this machine up to run Wanda's guests: Kata (Asterinas and Linux guest kernels) as two Docker
 # runtimes, and a single-node Nomad that listens on this machine only (docs/GUESTS.md).
 #
 #   sudo deploy/guests/install.sh              install, or bring an earlier install up to date
@@ -18,24 +18,24 @@ kata_sha256=80fe1712b4dfe5cc7505c683ee299925c28ef4e606d30e5f9a0ff1ddc5058a13
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-cache=/var/cache/forge-guests
-state=/etc/forge
+cache=/var/cache/wanda-guests
+state=/etc/wanda
 # What this script made. Anything else at one of those places is left alone, and the install stops.
 owned=$state/guests.owned
-data=/var/lib/forge-nomad
-config=/etc/nomad.d/forge.hcl
+data=/var/lib/wanda-nomad
+config=/etc/nomad.d/wanda.hcl
 # All work trees together, so that a guest that fills its own cannot fill the machine. The image goes
 # on the data disk where there is one.
-work_dir=${FORGE_WORK_DIR:-/var/lib/forge-guests}
-[[ -n ${FORGE_WORK_DIR:-} || ! -d /data ]] || work_dir=/data/forge-guests
+work_dir=${WANDA_WORK_DIR:-/var/lib/wanda-guests}
+[[ -n ${WANDA_WORK_DIR:-} || ! -d /data ]] || work_dir=/data/wanda-guests
 work_image=$work_dir/work.img
-work_size=${FORGE_WORK_SIZE:-100G}
-work_unit=var-lib-forge\\x2dnomad-alloc.mount
-unit=/etc/systemd/system/forge-nomad.service
+work_size=${WANDA_WORK_SIZE:-100G}
+work_unit=var-lib-wanda\\x2dnomad-alloc.mount
+unit=/etc/systemd/system/wanda-nomad.service
 daemon=/etc/docker/daemon.json
-log=/var/log/forge-guests-install.log
+log=/var/log/wanda-guests-install.log
 kernels=(asterinas linux)
-# A guest's memory limit in MB, as forge-guest.nomad.hcl sets it.
+# A guest's memory limit in MB, as wanda-guest.nomad.hcl sets it.
 guest_memory=2048
 tls=$state/tls
 ca=$tls/nomad-agent-ca.pem
@@ -45,7 +45,7 @@ step() { echo "== $*"; }
 
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 owner=${SUDO_USER:-}
-[[ -n $owner && $owner != root ]] || die "run it with sudo from the account that runs Forge's host"
+[[ -n $owner && $owner != root ]] || die "run it with sudo from the account that runs Wanda's host"
 group=$(id -gn "$owner")
 
 install -m 0644 /dev/null "$log"
@@ -78,7 +78,7 @@ with open(out, "w") as file:
     file.write("\n")
 PY
   dockerd --validate --config-file="$next" >/dev/null || die "Docker would refuse the new $daemon; nothing changed"
-  if [[ -f $daemon && ! -f $daemon.before-forge ]]; then cp -p "$daemon" "$daemon.before-forge"; fi
+  if [[ -f $daemon && ! -f $daemon.before-wanda ]]; then cp -p "$daemon" "$daemon.before-wanda"; fi
   install -m 0644 "$next" "$daemon"
   rm -f "$next"
   systemctl reload docker
@@ -98,7 +98,7 @@ uninstall() {
   [[ -f $owned ]] || die "there is no install of this script to take out"
   work_image=$(cat "$state/work-image" 2>/dev/null || echo "$work_image")
   step "stopping Nomad and its guests"
-  systemctl disable --now forge-nomad 2>/dev/null || true
+  systemctl disable --now wanda-nomad 2>/dev/null || true
   for id in $(docker ps -aq --filter name=guest-); do
     case $(docker inspect -f '{{.HostConfig.Runtime}}' "$id") in kata-*) docker rm -f "$id" >/dev/null ;; esac
   done
@@ -106,7 +106,7 @@ uninstall() {
   docker_runtimes remove
   rm -f "$unit" "$config" /usr/local/bin/nomad
   for kernel in "${kernels[@]}"; do
-    rm -f "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/forge-$kernel.toml"
+    rm -f "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml"
   done
   systemctl daemon-reload
   # What Nomad mounted under its guests' folders goes first, then the work trees' own filesystem.
@@ -137,14 +137,14 @@ systemctl is-active --quiet docker || die "Docker is not running"
 ! command -v nomad >/dev/null || [[ $(command -v nomad) == /usr/local/bin/nomad ]] ||
   die "a Nomad is already installed at $(command -v nomad)"
 [[ -z $(systemctl list-unit-files --no-legend 'nomad*') ]] || die "a Nomad service exists"
-systemctl is-active --quiet forge-nomad ||
+systemctl is-active --quiet wanda-nomad ||
   [[ -z $(ss -Hltn 'sport >= :4646 and sport <= :4648') ]] || die "something listens on ports 4646 to 4648"
 [[ -f $owned || ! -e $state ]] || die "$state exists and this script did not put it there"
 install -d -m 0755 "$state"
 # Every place is taken before any is written, so that a refusal leaves the machine as it was.
 claim /usr/local/bin/nomad /opt/kata /etc/nomad.d "$unit" "/etc/systemd/system/$work_unit" "$data"
 for kernel in "${kernels[@]}"; do
-  claim "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/forge-$kernel.toml"
+  claim "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml"
 done
 install -d -m 0755 "$cache"
 
@@ -162,12 +162,12 @@ unzip -o -q "$cache/nomad_$nomad_version.zip" nomad -d "$cache"
 install -m 0755 "$cache/nomad" /usr/local/bin/nomad
 
 step "Kata $kata_release"
-if [[ $(cat /opt/kata/.forge-release 2>/dev/null || true) != "$kata_release" ]]; then
+if [[ $(cat /opt/kata/.wanda-release 2>/dev/null || true) != "$kata_release" ]]; then
   fetch "$kata_tarball" "$kata_sha256" \
     "https://github.com/asterinas/kata-containers/releases/download/$kata_release/$kata_tarball"
   rm -rf /opt/kata
   tar --zstd --no-same-owner -xf "$cache/$kata_tarball" -C / ./opt/kata
-  echo "$kata_release" >/opt/kata/.forge-release
+  echo "$kata_release" >/opt/kata/.wanda-release
 fi
 install -d -m 0755 /etc/kata-containers
 for kernel in "${kernels[@]}"; do
@@ -183,9 +183,9 @@ for kernel in "${kernels[@]}"; do
     -e 's#^valid_virtio_fs_daemon_paths = .*#valid_virtio_fs_daemon_paths = ["/opt/kata/libexec/virtiofsd"]#' \
     -e 's#^static_sandbox_resource_mgmt = .*#static_sandbox_resource_mgmt = true#' \
     -e "s#^default_memory = .*#default_memory = $machine#" \
-    "/opt/kata/share/defaults/kata-containers/configuration-$source.toml" >"/etc/kata-containers/forge-$kernel.toml"
+    "/opt/kata/share/defaults/kata-containers/configuration-$source.toml" >"/etc/kata-containers/wanda-$kernel.toml"
   {
-    printf '#!/bin/sh\n# Origin: forge\n'
+    printf '#!/bin/sh\n# Origin: wanda\n'
     [[ $kernel != asterinas ]] || cat <<'SHIM'
 # Asterinas fails a write to memory.max (EIO), so a guest with a memory limit does not start. containerd
 # starts this in the container's bundle: the limit is taken out of it, and the machine's size is the limit.
@@ -201,7 +201,7 @@ with open("config.json", "w") as file:
 ' || exit 1
 fi
 SHIM
-    printf 'KATA_CONF_FILE=/etc/kata-containers/forge-%s.toml exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' "$kernel"
+    printf 'KATA_CONF_FILE=/etc/kata-containers/wanda-%s.toml exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' "$kernel"
   } >"/usr/local/bin/containerd-shim-kata-$kernel-v2"
   chmod 0755 "/usr/local/bin/containerd-shim-kata-$kernel-v2"
 done
@@ -216,10 +216,10 @@ done
 [[ $(docker ps -q | wc -l) -ge $running ]] || die "a running container stopped; look before going on"
 
 step "the guest image"
-docker build -q -f "$here/Dockerfile" -t forge-guest:1 "$repo"
+docker build -q -f "$here/Dockerfile" -t wanda-guest:1 "$repo"
 for kernel in "${kernels[@]}"; do
   # With a memory limit, as Nomad starts one.
-  timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" forge-guest:1 uname -srm ||
+  timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" wanda-guest:1 uname -srm ||
     die "Docker cannot start a $kernel guest; see journalctl -u containerd"
 done
 
@@ -233,14 +233,14 @@ if [[ ! -f $work_image ]]; then
   # Made if it is not there, and otherwise left as it is.
   [[ -d $(dirname "$work_image") ]] || install -d -m 0700 "$(dirname "$work_image")"
   (($(numfmt --from=iec "$work_size") < $(df --output=avail -B1 "$(dirname "$work_image")" | tail -1))) ||
-    die "not $work_size free for the work trees; set FORGE_WORK_SIZE or FORGE_WORK_DIR"
+    die "not $work_size free for the work trees; set WANDA_WORK_SIZE or WANDA_WORK_DIR"
   truncate -s "$work_size" "$work_image.new"
   chmod 0600 "$work_image.new"
   mkfs.ext4 -q -F -m 0 "$work_image.new"
   mv "$work_image.new" "$work_image"
 fi
 echo "$work_image" >"$state/work-image"
-printf '# Origin: forge\n[Unit]\nDescription=Forge guest work trees\nRequiresMountsFor=%s\n\n[Mount]\nWhat=%s\nWhere=%s\nType=ext4\nOptions=loop,nosuid,nodev\n\n[Install]\nWantedBy=multi-user.target\n' \
+printf '# Origin: wanda\n[Unit]\nDescription=Wanda guest work trees\nRequiresMountsFor=%s\n\n[Mount]\nWhat=%s\nWhere=%s\nType=ext4\nOptions=loop,nosuid,nodev\n\n[Install]\nWantedBy=multi-user.target\n' \
   "$(dirname "$work_image")" "$work_image" "$data/alloc" >"/etc/systemd/system/$work_unit"
 systemctl daemon-reload
 systemctl enable --quiet --now "$work_unit"
@@ -270,10 +270,10 @@ chmod 0640 "$tls/global-cli-nomad-key.pem"
 step "the Nomad service"
 install -d -m 0755 /etc/nomad.d
 install -m 0644 "$here/nomad.hcl" "$config"
-install -m 0644 "$here/forge-nomad.service" "$unit"
+install -m 0644 "$here/wanda-nomad.service" "$unit"
 systemctl daemon-reload
-systemctl enable --quiet forge-nomad
-systemctl restart forge-nomad
+systemctl enable --quiet wanda-nomad
+systemctl restart wanda-nomad
 export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=$ca
 export NOMAD_CLIENT_CERT=$tls/global-cli-nomad.pem NOMAD_CLIENT_KEY=$tls/global-cli-nomad-key.pem
 api() { curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" --key "$NOMAD_CLIENT_KEY" "$@"; }
@@ -288,29 +288,29 @@ if [[ ! -s $management ]]; then
   # Only a holder of the certificates can have asked before this. If one did, nothing here can be
   # trusted, and the script says so and stops.
   answer=$(nomad acl bootstrap -json) || die "Nomad's access control was already set up by something \
-else: stop forge-nomad, look for who did it, move $data away and run this again"
+else: stop wanda-nomad, look for who did it, move $data away and run this again"
   (umask 077; python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' <<<"$answer" >"$management.new")
   mv "$management.new" "$management"
   unset answer
 fi
 NOMAD_TOKEN=$(cat "$management")
 export NOMAD_TOKEN
-nomad namespace apply -description "Forge's guests" forge
-nomad acl policy apply -description "What Forge's host can do" forge-host "$here/host-policy.hcl"
+nomad namespace apply -description "Wanda's guests" wanda
+nomad acl policy apply -description "What Wanda's host can do" wanda-host "$here/host-policy.hcl"
 for _ in $(seq 150); do
   [[ $(nomad node status -self -verbose 2>/dev/null || true) != *kata-linux* ]] || break
   sleep 0.2
 done
-nomad job run -detach "$here/forge-guest.nomad.hcl"
+nomad job run -detach "$here/wanda-guest.nomad.hcl"
 token_file=$state/guests.env
 token=
 # shellcheck disable=SC1090
-[[ ! -s $token_file ]] || token=$(. "$token_file" && echo "$FORGE_NOMAD_TOKEN")
-[[ -n $token ]] || token=$(nomad acl token create -name=forge-host -policy=forge-host -json |
+[[ ! -s $token_file ]] || token=$(. "$token_file" && echo "$WANDA_NOMAD_TOKEN")
+[[ -n $token ]] || token=$(nomad acl token create -name=wanda-host -policy=wanda-host -json |
   python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])')
 (
   umask 027
-  printf 'FORGE_NOMAD_%s\n' "ADDR=$NOMAD_ADDR" "TOKEN=$token" "CACERT=$NOMAD_CACERT" \
+  printf 'WANDA_NOMAD_%s\n' "ADDR=$NOMAD_ADDR" "TOKEN=$token" "CACERT=$NOMAD_CACERT" \
     "CLIENT_CERT=$NOMAD_CLIENT_CERT" "CLIENT_KEY=$NOMAD_CLIENT_KEY" >"$token_file.new"
 )
 chgrp "$group" "$token_file.new"
@@ -321,28 +321,28 @@ NOMAD_TOKEN=$token
 for kernel in "${kernels[@]}"; do
   key=install-$kernel-$RANDOM$RANDOM
   job=$(api -X POST -H "X-Nomad-Token: $NOMAD_TOKEN" \
-    "$NOMAD_ADDR/v1/job/forge-guest/dispatch?namespace=forge" \
+    "$NOMAD_ADDR/v1/job/wanda-guest/dispatch?namespace=wanda" \
     -d "{\"Meta\":{\"session\":\"$key\",\"kernel\":\"$kernel\"},\"IdPrefixTemplate\":\"$key\"}" |
     python3 -I -c 'import json,sys;print(json.load(sys.stdin)["DispatchedJobID"])')
   allocation=
   for _ in $(seq 300); do
     allocation=$(api -H "X-Nomad-Token: $NOMAD_TOKEN" \
-      "$NOMAD_ADDR/v1/job/${job//\//%2F}/allocations?namespace=forge" |
+      "$NOMAD_ADDR/v1/job/${job//\//%2F}/allocations?namespace=wanda" |
       python3 -I -c 'import json,sys;print(next((a["ID"] for a in json.load(sys.stdin) if a["ClientStatus"]=="running"),""))')
     [[ -z $allocation ]] || break
     sleep 0.2
   done
-  [[ -n $allocation ]] || { nomad job status -namespace forge "$job"; die "no $kernel guest started"; }
-  inside() { timeout 60 nomad alloc exec -namespace forge -i=false -t=false -task guest "$allocation" "$@"; }
+  [[ -n $allocation ]] || { nomad job status -namespace wanda "$job"; die "no $kernel guest started"; }
+  inside() { timeout 60 nomad alloc exec -namespace wanda -i=false -t=false -task guest "$allocation" "$@"; }
   echo "$kernel: $(inside uname -srm)"
   # The network must be the loopback interface and nothing else.
   # Asked with ip: the Asterinas guest has no /proc/net to read.
   interfaces=$(inside sh -c '/sbin/ip -o link | cut -d: -f2 | tr -d " " | sort | tr "\n" " "')
   [[ $interfaces == "lo " ]] || die "the $kernel guest has these network interfaces: $interfaces"
   inside sh -c 'cd /alloc/data && echo ok >check && git init -q g && python3 -c "print(open(\"check\").read().strip())"'
-  inside forge-executor --sole --wipe --root /alloc/data
-  inside forge-executor --sole --end || true
+  inside wanda-executor --sole --wipe --root /alloc/data
+  inside wanda-executor --sole --end || true
 done
 
 echo
-echo "Done. Forge's host reads Nomad's address, its token and its certificate from $token_file."
+echo "Done. Wanda's host reads Nomad's address, its token and its certificate from $token_file."

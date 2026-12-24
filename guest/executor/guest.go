@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -25,7 +25,7 @@ import (
 const (
 	maxToken = 256
 	// What the first process of a guest is: this program, holding it.
-	program  = "forge-executor"
+	program  = "wanda-executor"
 	holdFlag = "--hold"
 
 	// The processes of the caller's own control group, which is what a guest is made of. Its process
@@ -35,7 +35,7 @@ const (
 	clearing = 10 * time.Second
 )
 
-var errNotAGuest = errors.New("the first process of this control group is not forge-executor --hold, so this is no guest")
+var errNotAGuest = errors.New("the first process of this control group is not wanda-executor --hold, so this is no guest")
 
 // ReadToken gives the token that the host sends as its first frame, where there is no environment to
 // put it in. It reads that frame and nothing after it.
@@ -81,7 +81,7 @@ func reap() {
 
 // Sole leaves the caller the only process of its guest beside the one that holds it: an executor
 // whose host went away without closing it, and what that one started, end here. It fails, and ends
-// nothing, unless the first process of the caller's control group is forge-executor --hold.
+// nothing, unless the first process of the caller's control group is wanda-executor --hold.
 func Sole() error {
 	return clearGuest("/proc", groupProcs, os.Getpid(), syscall.Kill, clearing)
 }

@@ -1,7 +1,7 @@
 # Origin: rattle:rattle/MODULE.bazel
-"""Forge. Run toolchain/fetch-rattle.sh before the first build."""
+"""Wanda. Run toolchain/fetch-rattle.sh before the first build."""
 
-module(name = "forge")
+module(name = "wanda")
 
 bazel_dep(name = "rattle")
 local_path_override(

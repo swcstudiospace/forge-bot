@@ -1,7 +1,7 @@
-# Origin: forge
+# Origin: wanda
 # A single node that is both the server and the client, on this machine only.
-datacenter = "forge"
-data_dir   = "/var/lib/forge-nomad"
+datacenter = "wanda"
+data_dir   = "/var/lib/wanda-nomad"
 bind_addr  = "127.0.0.1"
 
 disable_update_check = true
@@ -33,9 +33,9 @@ tls {
   http = true
   rpc  = true
 
-  ca_file   = "/etc/forge/tls/nomad-agent-ca.pem"
-  cert_file = "/etc/forge/tls/global-server-nomad.pem"
-  key_file  = "/etc/forge/tls/global-server-nomad-key.pem"
+  ca_file   = "/etc/wanda/tls/nomad-agent-ca.pem"
+  cert_file = "/etc/wanda/tls/global-server-nomad.pem"
+  key_file  = "/etc/wanda/tls/global-server-nomad-key.pem"
 
   verify_server_hostname = true
   verify_https_client    = true

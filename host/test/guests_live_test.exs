@@ -1,36 +1,36 @@
-# Origin: forge
-defmodule Forge.GuestsLiveTest do
+# Origin: wanda
+defmodule Wanda.GuestsLiveTest do
   @moduledoc """
   Guests on a Nomad that runs, as `deploy/guests/install.sh` leaves a server. Run it there by name:
 
       bazel test //host:guests_live_test --test_output=streamed
 
-  It reads Nomad's address, token and certificates from `FORGE_GUESTS_ENV` (`/etc/forge/guests.env`), runs the
-  `nomad` at `FORGE_NOMAD_CLI`, and tries each kernel of `FORGE_GUEST_KERNELS` (`asterinas linux`).
+  It reads Nomad's address, token and certificates from `WANDA_GUESTS_ENV` (`/etc/wanda/guests.env`), runs the
+  `nomad` at `WANDA_NOMAD_CLI`, and tries each kernel of `WANDA_GUEST_KERNELS` (`asterinas linux`).
   """
   use ExUnit.Case, async: false
 
-  alias Forge.Executor.Guest, as: Tools
-  alias Forge.Guests
+  alias Wanda.Executor.Guest, as: Tools
+  alias Wanda.Guests
 
   @moduletag timeout: 600_000
 
   setup_all do
     settings =
-      System.get_env("FORGE_GUESTS_ENV", "/etc/forge/guests.env")
+      System.get_env("WANDA_GUESTS_ENV", "/etc/wanda/guests.env")
       |> File.read!()
       |> String.split("\n", trim: true)
       |> Map.new(&List.to_tuple(String.split(&1, "=", parts: 2)))
 
     %{
       nomad: [
-        address: Map.fetch!(settings, "FORGE_NOMAD_ADDR"),
-        token: Map.fetch!(settings, "FORGE_NOMAD_TOKEN"),
-        cacert: Map.fetch!(settings, "FORGE_NOMAD_CACERT"),
-        cert: Map.fetch!(settings, "FORGE_NOMAD_CLIENT_CERT"),
-        key: Map.fetch!(settings, "FORGE_NOMAD_CLIENT_KEY")
+        address: Map.fetch!(settings, "WANDA_NOMAD_ADDR"),
+        token: Map.fetch!(settings, "WANDA_NOMAD_TOKEN"),
+        cacert: Map.fetch!(settings, "WANDA_NOMAD_CACERT"),
+        cert: Map.fetch!(settings, "WANDA_NOMAD_CLIENT_CERT"),
+        key: Map.fetch!(settings, "WANDA_NOMAD_CLIENT_KEY")
       ],
-      cli: System.get_env("FORGE_NOMAD_CLI", "/usr/local/bin/nomad")
+      cli: System.get_env("WANDA_NOMAD_CLI", "/usr/local/bin/nomad")
     }
   end
 
@@ -46,7 +46,7 @@ defmodule Forge.GuestsLiveTest do
     end
   end
 
-  for kernel <- String.split(System.get_env("FORGE_GUEST_KERNELS", "asterinas linux")) do
+  for kernel <- String.split(System.get_env("WANDA_GUEST_KERNELS", "asterinas linux")) do
     test "two sessions on the #{kernel} kernel", context do
       pool = Module.concat(__MODULE__, unquote(kernel))
       options = [name: pool, kernel: unquote(kernel), cli: context.cli, nomad: context.nomad]
@@ -71,7 +71,7 @@ defmodule Forge.GuestsLiveTest do
       # Asked of the kernel with `ip`: the Asterinas guest has no /proc/net to read.
       assert shell(pool, one, "/sbin/ip -o link | cut -d: -f2 | tr -d ' '") == "lo\n"
 
-      assert shell(pool, one, "echo x > /usr/local/bin/forge-executor || echo refused") ==
+      assert shell(pool, one, "echo x > /usr/local/bin/wanda-executor || echo refused") ==
                "refused\n"
 
       assert shell(pool, one, "echo t > /tmp/t && cat /tmp/t") == "t\n"

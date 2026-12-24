@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 //! The turn loop of docs/SPEC.md section 5 as a pure state machine. `Machine::step` takes one event
 //! and gives the effects that follow. The same events always give the same effects. It holds no

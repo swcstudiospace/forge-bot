@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 # The turn loop's invariants (docs/SPEC.md section 5.2) against the real core. It is under core/
@@ -7,7 +7,7 @@ elixir_test(
     name = "conformance_test",
     size = "medium",
     srcs = ["//host:lib"],
-    data = ["//core/main:forge_core"] + glob(["transcripts/*.jsonl"]),
+    data = ["//core/main:wanda_core"] + glob(["transcripts/*.jsonl"]),
     tests = ["test/conformance_test.exs"],
 )
 

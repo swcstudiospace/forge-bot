@@ -1,6 +1,6 @@
-// Origin: forge
+// Origin: wanda
 
-// forge-executor runs a session's tool calls in one work tree. It speaks the executor protocol on
+// wanda-executor runs a session's tool calls in one work tree. It speaks the executor protocol on
 // its standard input and output (docs/EXECUTOR.md) and writes what went wrong to standard error. In
 // a guest machine it is also the process that holds the guest up (docs/GUESTS.md).
 package main
@@ -17,11 +17,11 @@ import (
 	"github.com/swcstudiospace/forge-bot/guest/executor"
 )
 
-const tokenName = "FORGE_EXECUTOR_TOKEN"
+const tokenName = "WANDA_EXECUTOR_TOKEN"
 
 func main() {
 	log.SetFlags(0)
-	log.SetPrefix("forge-executor: ")
+	log.SetPrefix("wanda-executor: ")
 	root := flag.String("root", "", "the work tree")
 	hold := flag.Bool("hold", false, "hold a guest up, as its first process")
 	alone := flag.Bool("sole", false, "in a held guest, first end every other process")
@@ -32,7 +32,7 @@ func main() {
 
 	if *hold {
 		if flag.NArg() != 0 || flag.NFlag() != 1 {
-			log.Fatal("usage: forge-executor --hold")
+			log.Fatal("usage: wanda-executor --hold")
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
@@ -40,7 +40,7 @@ func main() {
 		return
 	}
 	if (*root == "" && !*end) || flag.NArg() != 0 || ((*wipe || *end) && !*alone) || (*wipe && *end) {
-		log.Fatalf("usage: %s=... forge-executor [--sole] [--token-frame] --root DIR", tokenName)
+		log.Fatalf("usage: %s=... wanda-executor [--sole] [--token-frame] --root DIR", tokenName)
 	}
 	if *alone {
 		if err := executor.Sole(); err != nil {
