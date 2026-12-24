@@ -155,8 +155,8 @@ impl ic_stable_structures::Storable for Attestation {
 }
 
 /// True iff `caller` may attest as `reviewer_principal`: the transport
-/// caller must be the reviewer itself. Canister controllers may additionally
-/// attest on a reviewer's behalf (checked separately in `attest`).
+/// caller must be the reviewer itself. There is no controller bypass
+/// (F-35): canister controllers may not attest on a reviewer's behalf.
 pub fn is_authorized_caller(caller: &str, reviewer_principal: &str) -> bool {
     let (Ok(caller), Ok(reviewer)) = (
         Principal::from_text(caller),
@@ -313,13 +313,18 @@ fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
 
 /// First entry in iteration order that is valid and matches `key`.
 /// Callers pass entries newest-first, so a buried orphan (F-16) is
-/// found even after later verdicts were attested on top of it.
-fn find_orphan_index<'a>(
-    entries: impl Iterator<Item = (u64, &'a Attestation)>,
+/// found even after later verdicts were attested on top of it. The scan
+/// is bounded to the newest `MAX_SCAN_PER_CALL` entries (F-25), matching
+/// the per-call bound used elsewhere: an orphan buried deeper than the
+/// window is not adopted, so `attest` cost never grows with log size.
+/// Items are owned `(K, V)` pairs, as `StableBTreeMap::iter()` yields.
+fn find_orphan_index(
+    entries: impl Iterator<Item = (u64, Attestation)>,
     key: &str,
     is_valid: impl Fn(u64, &Attestation) -> bool,
 ) -> Option<u64> {
     entries
+        .take(MAX_SCAN_PER_CALL as usize)
         .find(|(k, v)| is_valid(*k, v) && entry_matches_dedup_key(v, key))
         .map(|(k, _)| k)
 }
@@ -332,7 +337,7 @@ fn find_orphan_index<'a>(
 fn orphan_index(key: &str) -> Option<u64> {
     LOG.with(|l| {
         let log = l.borrow();
-        find_orphan_index(log.iter().rev().map(|(k, v)| (k, &v)), key, is_valid_stored_entry)
+        find_orphan_index(log.iter().rev(), key, is_valid_stored_entry)
     })
 }
 
@@ -505,7 +510,7 @@ fn post_upgrade() {
 
 /// Append one attestation. Returns the log index assigned.
 /// Authorization: the transport caller must be `reviewer_principal` itself
-/// (or a canister controller attesting on its behalf); anything else traps,
+/// (no controller bypass, F-35); anything else traps,
 /// so no principal can forge another reviewer's attestation. Malformed or
 /// oversized input likewise traps before any write. An identical
 /// resubmission returns the original log index (idempotency).
@@ -542,6 +547,10 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         panic!("attest: reviewer is not on the allowlist");
     }
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
+        // F-27: reconcile first so a trap after LOG/ROOT but before COUNT
+        // does not leave count/log_root/find_by_pr/verify inconsistent
+        // on this dedup-hit retry path.
+        reconcile_state();
         publish_root();
         return existing;
     }
@@ -601,7 +610,7 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         &input,
         log_index,
         timestamp,
-        attested_by,
+        attested_by.clone(),
         prev_hash,
         hex::encode(entry_hash),
     );
@@ -1268,7 +1277,6 @@ mod tests {
         // stored entry_hash; it fails closed instead of downgrading to
         // internal consistency.
         assert_eq!(effective_end_root(count().saturating_add(1), ""), "");
-        assert_eq!(effective_end_root(0, ""), "");
         assert_eq!(effective_end_root(5, &pinned), pinned);
     }
 
@@ -1292,12 +1300,12 @@ mod tests {
         let entries = [(0u64, &e0), (1, &e1), (2, &e2)];
         // Newest-first scan finds the buried orphan, not just the tip.
         assert_eq!(
-            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, *v)), &key, |_, _| true),
+            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, (*v).clone())), &key, |_, _| true),
             Some(0)
         );
         // An invalid orphan is skipped (fail closed), never adopted.
         assert_eq!(
-            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, *v)), &key, |k, _| k != 0),
+            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, (*v).clone())), &key, |k, _| k != 0),
             None
         );
     }

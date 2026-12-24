@@ -790,6 +790,11 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
         .open(spill_path(data_dir))?;
     f.write_all(line.as_bytes())?;
     f.sync_all()?;
+    // F-26: re-assert after the write (as `write_entries` does): if the
+    // process was suspended past the stale lease and the lock/spill was
+    // reclaimed+merged, this append landed on a claimed inode and must
+    // fail rather than report queued.
+    _lock.assert_held()?;
     Ok(())
 }
 
