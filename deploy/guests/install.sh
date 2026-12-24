@@ -35,6 +35,8 @@ unit=/etc/systemd/system/forge-nomad.service
 daemon=/etc/docker/daemon.json
 log=/var/log/forge-guests-install.log
 kernels=(asterinas linux)
+# A guest's memory limit in MB, as forge-guest.nomad.hcl sets it.
+guest_memory=2048
 tls=$state/tls
 ca=$tls/nomad-agent-ca.pem
 
