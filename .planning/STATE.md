@@ -38,12 +38,12 @@ See PROJECT.md Key Decisions.
 - [Phase 2] The Session Provider's source is on the Muse machine and has not been read.
 - [Phase 10] An Asterinas guest cannot create named pipes in the shared folder (03-01 summary).
 - [Phase 10] Installing Kata and Nomad on the host needs the owner's root access.
-- [Phase 10] Docker and Nomad with the Kata runtime are untried until the install has run.
+- [Phase 10] The Asterinas guest through Nomad is untried until the install runs again.
 - [CI] Only the runner pool has the Rattle compiler, so the Bazel job runs only there.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
 
 ## Session Continuity
 
 Last session: 2026-12-24
-Stopped at: phase 10 built; the install and the check with Kata are left
+Stopped at: phase 10 built, Linux guest checked; a second install and the Asterinas check are left
 Resume file: None

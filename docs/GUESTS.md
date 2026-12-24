@@ -18,12 +18,12 @@ The job fixes it, and the host cannot change it:
 
 - **No network.** `network_mode = "none"`: a guest has its loopback interface and nothing else. Nothing grants a network yet.
 - **A machine of its own.** The Docker runtime is `kata-asterinas` or `kata-linux`, and Nomad is set to allow only those two.
-- **Little power inside.** Every capability is dropped, no process may gain privileges, and there are at most 1,024 processes.
+- **Little power inside.** Every capability is dropped, no process may gain privileges, and there are at most 1,024 processes (the Asterinas kernel does not yet enforce that number).
 - **A fixed image.** The root filesystem is read-only, so a session cannot replace what the next attachment starts. A session writes to its work tree and to `/tmp`, which is in memory.
-- **A fixed size.** 2,000 MHz and 2 GiB are set aside for it; the virtual machine is sized once, as it starts.
+- **A fixed size.** 2,000 MHz and 2 GiB are set aside for it; the virtual machine is sized once, as it starts, at 512 MB and the 2 GiB. The Asterinas kernel fails a write to `memory.max`, so a guest with a memory limit does not start on it: the `kata-asterinas` shim takes the limit out of the container's description, and the machine's size alone is the limit. That size is set at install, so a change to the job's memory is a change to `guest_memory` in `install.sh` too.
 - **One work tree,** the allocation's shared folder, at `/alloc/data`. It is not the next guest's: a guest that is lost is not made again in its place. All work trees share one filesystem of a fixed size, apart from the machine's: 100 GB in `/data/forge-guests` where there is a `/data`, unless `FORGE_WORK_SIZE` and `FORGE_WORK_DIR` say otherwise at install.
 
-Its first process is `forge-executor --hold`, which only keeps the guest up and collects ended processes.
+Its first process is `forge-executor --hold`, which only keeps the guest up. Under Kata the guest's one container has no process numbering of its own: process 1 is Kata's agent, not the holder. So the executor knows the guest by its control group, whose lowest numbered process is the holder.
 
 ## How the host uses it
 
@@ -45,11 +45,11 @@ One `Forge.Guests` of one host drives the namespace: each attachment ends the ot
 
 A guest is made when its session first needs a tool. Nomad knows it by a hash of the session's id, so a host that restarts finds it again. The executor in it is started with `nomad alloc exec`, whose input and output carry the [executor protocol](EXECUTOR.md): the guest needs no network and no port for this. The token for that start is the first frame.
 
-`nomad alloc exec` does not end the program when the caller is killed. So every start runs with `--sole`, which first ends every other process in the guest but its first: what a lost attachment left, and its jobs, go. As the protocol already says, jobs end when their executor does.
+`nomad alloc exec` does not end the program when the caller is killed. So every start runs with `--sole`, which first ends every other process in the guest but the holder: what a lost attachment left, and its jobs, go. As the protocol already says, jobs end when their executor does.
 
-`Forge.Guests.discard/2` ends the executor, empties the work tree with `--sole --wipe`, and ends the guest with `--sole --end`, which stops its first process. It does not ask Nomad to stop anything: stopping an allocation makes Nomad start another, and stopping a job takes a permission that could also change what a guest is.
+`Forge.Guests.discard/2` ends the executor, empties the work tree with `--sole --wipe`, and ends the guest with `--sole --end`, which stops the holder. It does not ask Nomad to stop anything: stopping an allocation makes Nomad start another, and stopping a job takes a permission that could also change what a guest is.
 
-`--sole` refuses to run unless the first process is `forge-executor --hold`, so it does nothing but fail outside a guest.
+`--sole` refuses to run unless the caller is at the root of its control group namespace and the group's first process is `forge-executor --hold`, so it does nothing but fail outside a guest.
 
 ## Access
 
@@ -75,7 +75,7 @@ bazel test //host:guests_live_test --test_output=streamed
 
 ## Limits
 
-- **Not run with Kata yet.** The tests run the real executor behind a stand-in for Nomad, and the job was tried on a real Nomad with Docker's ordinary runtime. Nomad and Docker with the Kata runtime are untried until the install has run.
+- **What has run with Kata.** `guests_live_test` passes with the Linux kernel through Nomad. The Asterinas kernel has run the holder and the clearing under Docker, and waits for the install to run again to be tried through Nomad.
 - **Named pipes.** An Asterinas guest cannot make one in the work tree ([Phase 3](../.planning/phases/03-asterinas-guest-boot/03-01-SUMMARY.md)). Use the Linux kernel where a tool needs them.
 - **Disk.** The work trees have a filesystem of their own, but one guest can fill it for all.
 - **Ending guests.** A guest lasts until it is discarded. Nothing discards it yet when a session ends.

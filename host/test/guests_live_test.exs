@@ -68,7 +68,8 @@ defmodule Forge.GuestsLiveTest do
       refute shell(pool, two, "ps -o args") =~ "sleep 600"
 
       # No network but the loopback, and nothing to change outside the tree and /tmp.
-      assert shell(pool, one, "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '") == "lo\n"
+      # Asked of the kernel with `ip`: the Asterinas guest has no /proc/net to read.
+      assert shell(pool, one, "/sbin/ip -o link | cut -d: -f2 | tr -d ' '") == "lo\n"
 
       assert shell(pool, one, "echo x > /usr/local/bin/forge-executor || echo refused") ==
                "refused\n"

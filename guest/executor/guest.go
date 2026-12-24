@@ -6,12 +6,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // What the executor does beside serving, in a guest machine that is its session's alone
@@ -22,9 +27,15 @@ const (
 	// What the first process of a guest is: this program, holding it.
 	program  = "forge-executor"
 	holdFlag = "--hold"
+
+	// The processes of the caller's own control group, which is what a guest is made of. Its process
+	// numbers do not say which one is first: in a Kata guest they are the whole machine's.
+	groupProcs = "/sys/fs/cgroup/cgroup.procs"
+
+	clearing = 10 * time.Second
 )
 
-var errNotAGuest = errors.New("the first process is not forge-executor --hold, so this is no guest of its own")
+var errNotAGuest = errors.New("the first process of this control group is not forge-executor --hold, so this is no guest")
 
 // ReadToken gives the token that the host sends as its first frame, where there is no environment to
 // put it in. It reads that frame and nothing after it.
@@ -69,33 +80,102 @@ func reap() {
 }
 
 // Sole leaves the caller the only process of its guest beside the one that holds it: an executor
-// whose host went away without closing it, and what that one started, end here. It fails unless the
-// first process is forge-executor --hold, since the signal reaches all that the caller may signal.
+// whose host went away without closing it, and what that one started, end here. It fails, and ends
+// nothing, unless the first process of the caller's control group is forge-executor --hold.
 func Sole() error {
-	// The kernel leaves out the first process and the caller.
-	return inGuest("/proc/1/cmdline", os.Getpid(), func() error { return syscall.Kill(-1, syscall.SIGKILL) })
+	return clearGuest("/proc", groupProcs, os.Getpid(), syscall.Kill, clearing)
 }
 
 // End asks the process that holds the guest to stop, which ends the guest and all in it. It fails
 // where Sole does.
 func End() error {
-	return inGuest("/proc/1/cmdline", os.Getpid(), func() error { return syscall.Kill(1, syscall.SIGTERM) })
-}
-
-// inGuest runs signal if the first process, whose command line is read from first, holds a guest.
-func inGuest(first string, self int, signal func() error) error {
-	line, err := os.ReadFile(first)
+	hold, _, err := members("/proc", groupProcs, os.Getpid())
 	if err != nil {
 		return err
 	}
-	words := bytes.Split(bytes.TrimSuffix(line, []byte{0}), []byte{0})
-	if self == 1 || len(words) != 2 || filepath.Base(string(words[0])) != program || string(words[1]) != holdFlag {
-		return errNotAGuest
-	}
-	if err := signal(); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := syscall.Kill(hold, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
 	return nil
+}
+
+// clearGuest kills the guest's other processes until none is left, since one may start another
+// while the list is read.
+func clearGuest(proc, procs string, self int, kill func(int, syscall.Signal) error, patience time.Duration) error {
+	deadline := time.Now().Add(patience)
+	for {
+		_, others, err := members(proc, procs, self)
+		if err != nil || len(others) == 0 {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d processes of the guest did not end", len(others))
+		}
+		for _, pid := range others {
+			if err := kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// members tells the guest's processes apart: the one that holds it, and the others beside the caller.
+// The holder is the group's lowest numbered process, so that one which a session starts under the
+// holder's name is not taken for it.
+func members(proc, procs string, self int) (hold int, others []int, err error) {
+	// A process at the root of its own control group namespace sees only its container there. On a
+	// machine that is no container, the group has a longer name.
+	group, err := os.ReadFile(filepath.Join(proc, "self", "cgroup"))
+	if err != nil {
+		return 0, nil, err
+	}
+	if string(bytes.TrimSpace(group)) != "0::/" {
+		return 0, nil, errNotAGuest
+	}
+	listed, err := os.ReadFile(procs)
+	if err != nil {
+		return 0, nil, err
+	}
+	var pids []int
+	for _, word := range strings.Fields(string(listed)) {
+		pid, err := strconv.Atoi(word)
+		if err != nil || pid <= 0 {
+			return 0, nil, fmt.Errorf("%s: %q is no process number", procs, word)
+		}
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	pids = slices.Compact(pids)
+	if len(pids) == 0 {
+		return 0, nil, errNotAGuest
+	}
+	hold = pids[0]
+	line, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(hold), "cmdline"))
+	if err != nil {
+		return 0, nil, err
+	}
+	words := bytes.Split(bytes.TrimSuffix(line, []byte{0}), []byte{0})
+	if self == hold || len(words) != 2 || filepath.Base(string(words[0])) != program || string(words[1]) != holdFlag {
+		return 0, nil, errNotAGuest
+	}
+	for _, pid := range pids[1:] {
+		if pid != self && !ended(proc, pid) {
+			others = append(others, pid)
+		}
+	}
+	return hold, others, nil
+}
+
+// ended says whether a process is gone, or is only waiting for its parent to ask how it ended.
+func ended(proc string, pid int) bool {
+	stat, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+	}
+	// The state follows the name, which is in brackets and may hold any byte.
+	_, rest, found := bytes.Cut(stat[max(bytes.LastIndexByte(stat, ')'), 0):], []byte(" "))
+	return found && len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X')
 }
 
 // Wipe removes all that is in dir, and leaves dir. A link is removed, never followed. Call it only

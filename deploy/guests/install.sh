@@ -171,15 +171,36 @@ install -d -m 0755 /etc/kata-containers
 for kernel in "${kernels[@]}"; do
   source=$kernel
   [[ $kernel != linux ]] || source=qemu
+  # A machine is its base size and the guest's memory limit. The Asterinas guest is told of no limit
+  # (below), so its machine is that size from the start.
+  machine=512
+  [[ $kernel != asterinas ]] || machine=$((machine + guest_memory))
   # The release names the host's virtiofsd; use the one it ships. The machine is sized once, when it
   # starts, since adding memory to a running one is not something both kernels can be counted on for.
   sed -e 's#^virtio_fs_daemon = .*#virtio_fs_daemon = "/opt/kata/libexec/virtiofsd"#' \
     -e 's#^valid_virtio_fs_daemon_paths = .*#valid_virtio_fs_daemon_paths = ["/opt/kata/libexec/virtiofsd"]#' \
     -e 's#^static_sandbox_resource_mgmt = .*#static_sandbox_resource_mgmt = true#' \
-    -e 's#^default_memory = .*#default_memory = 512#' \
+    -e "s#^default_memory = .*#default_memory = $machine#" \
     "/opt/kata/share/defaults/kata-containers/configuration-$source.toml" >"/etc/kata-containers/forge-$kernel.toml"
-  printf '#!/bin/sh\n# Origin: forge\nKATA_CONF_FILE=/etc/kata-containers/forge-%s.toml exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' \
-    "$kernel" >"/usr/local/bin/containerd-shim-kata-$kernel-v2"
+  {
+    printf '#!/bin/sh\n# Origin: forge\n'
+    [[ $kernel != asterinas ]] || cat <<'SHIM'
+# Asterinas fails a write to memory.max (EIO), so a guest with a memory limit does not start. containerd
+# starts this in the container's bundle: the limit is taken out of it, and the machine's size is the limit.
+for last; do :; done
+if [ "$last" = start ]; then
+  /usr/bin/python3 -I -c '
+import json
+with open("config.json") as file:
+    spec = json.load(file)
+spec.get("linux", {}).get("resources", {}).pop("memory", None)
+with open("config.json", "w") as file:
+    json.dump(spec, file)
+' || exit 1
+fi
+SHIM
+    printf 'KATA_CONF_FILE=/etc/kata-containers/forge-%s.toml exec /opt/kata/bin/containerd-shim-kata-v2 "$@"\n' "$kernel"
+  } >"/usr/local/bin/containerd-shim-kata-$kernel-v2"
   chmod 0755 "/usr/local/bin/containerd-shim-kata-$kernel-v2"
 done
 
@@ -195,7 +216,8 @@ done
 step "the guest image"
 docker build -q -f "$here/Dockerfile" -t forge-guest:1 "$repo"
 for kernel in "${kernels[@]}"; do
-  timeout 180 docker run --rm --network none --runtime "kata-$kernel" forge-guest:1 uname -srm ||
+  # With a memory limit, as Nomad starts one.
+  timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" forge-guest:1 uname -srm ||
     die "Docker cannot start a $kernel guest; see journalctl -u containerd"
 done
 
@@ -312,7 +334,8 @@ for kernel in "${kernels[@]}"; do
   inside() { timeout 60 nomad alloc exec -namespace forge -i=false -t=false -task guest "$allocation" "$@"; }
   echo "$kernel: $(inside uname -srm)"
   # The network must be the loopback interface and nothing else.
-  interfaces=$(inside sh -c 'tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | sort | tr "\n" " "')
+  # Asked with ip: the Asterinas guest has no /proc/net to read.
+  interfaces=$(inside sh -c '/sbin/ip -o link | cut -d: -f2 | tr -d " " | sort | tr "\n" " "')
   [[ $interfaces == "lo " ]] || die "the $kernel guest has these network interfaces: $interfaces"
   inside sh -c 'cd /alloc/data && echo ok >check && git init -q g && python3 -c "print(open(\"check\").read().strip())"'
   inside forge-executor --sole --wipe --root /alloc/data
