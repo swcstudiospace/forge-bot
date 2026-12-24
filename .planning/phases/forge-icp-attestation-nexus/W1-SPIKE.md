@@ -22,6 +22,9 @@ Round-8 (F-14): still not executed or receipted at reviewed HEAD
 in that session); W1 exit is not claimed by this spike.
 Do not cite this spike as W1-complete, and do not
 merge as Phase-0/W1 proof until that re-drill is executed and receipted.
+Round-10 (F-42): still not executed or receipted at reviewed HEAD
+`684c0b0bfcfe28c896653c67acd09be223778fe8` (no replica run in that
+session); W1 exit is not claimed by this spike.
 
 Components live under `attestation/` in this repo (branch
 `feat/forge-icp-attestation-spike`): canister crate, outbox client, candid

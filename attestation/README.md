@@ -109,6 +109,13 @@ principal explicitly, per the install command above.
 > remains blocked as Phase-0/W1 proof. Dependencies are pinned by the
 > committed `Cargo.lock` (`--locked` builds); no vulnerability audit
 > (e.g. `cargo audit`) was run in this session — run one before mainnet.
+> Round-10 (F-42): still NOT executed or receipted at reviewed HEAD
+> `684c0b0bfcfe28c896653c67acd09be223778fe8` in this review-fix
+> session (no replica run available); merge remains blocked as
+> Phase-0/W1 proof until a fresh-install re-drill (install ->
+> `set_reviewer_allowed` -> submit -> flush -> verify) is executed
+> and receipted in `W1-RECEIPT.md`. Host unit tests (incl. the
+> round-10 F-40/F-41 regressions) are not that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

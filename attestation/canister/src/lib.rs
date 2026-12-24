@@ -737,7 +737,7 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
         // gated walked-anchor path (`last_valid_entry`).
         return false;
     }
-    let n = effective_count();
+    let n = clean_tip_count();
     if anchor_next > n {
         return false;
     }
@@ -1024,25 +1024,107 @@ fn raw_log_tip() -> Option<u64> {
     LOG.with(|l| l.borrow().iter().rev().next().map(|(k, _)| k))
 }
 
-/// F-30 (canister): `end` may certify against the ROOT cell only when
-/// it is the clean effective tip: `end == effective_count()` *and* the
-/// highest stored record is the last valid entry inside the window
-/// (`raw == end - 1`), so a corrupt/missing tip skipped by `log_tip`
-/// can never make a shorter window posing as the tip pass. An empty
-/// log (`end == 0`, no raw tip) is clean.
+/// F-40: tip count after logically dropping a corrupt trailing suffix.
+/// When the raw tip is corrupt but the last valid entry recomputes
+/// exactly to ROOT, the clean tip is that valid entry (`log_tip()+1`),
+/// not the raw tip — otherwise one torn tip record would block every
+/// window forever. When ROOT instead names the lost corrupt entry,
+/// the raw count is kept (fail closed) until a write reconciles.
+fn clean_tip_count() -> u64 {
+    match raw_log_tip() {
+        None => 0,
+        Some(raw) => {
+            let raw_ok = LOG.with(|l| {
+                l.borrow()
+                    .get(&raw)
+                    .is_some_and(|e| !is_corrupt_record(raw, &e))
+            });
+            if raw_ok {
+                return raw.saturating_add(1);
+            }
+            match log_tip() {
+                Some(tip) => {
+                    let reconciles = root_cell_ok()
+                        && LOG.with(|l| l.borrow().get(&tip)).is_some_and(|e| {
+                            stored_entry_self_valid(tip, &e)
+                                && recomputed_entry_root(&e) == Some(current_root())
+                        });
+                    if reconciles {
+                        tip.saturating_add(1)
+                    } else {
+                        effective_count()
+                    }
+                }
+                None => {
+                    if root_cell_ok() && current_root() == genesis_root() {
+                        0
+                    } else {
+                        effective_count()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// F-30 (canister) + F-40: `end` may certify against ROOT only when it
+/// is the clean tip (`clean_tip_count()`): either the raw tip record
+/// is itself non-corrupt at `end-1`, or a corrupt raw suffix sits
+/// beyond a last valid entry that recomputes to ROOT (logically
+/// reconciled in `clean_tip_count`). An empty log is clean.
 fn tip_end_is_clean(end: u64) -> bool {
-    // F-2 (round-2): `effective_count` now counts the raw tip, so a
-    // corrupt raw tip would satisfy the length check alone — also
-    // require the raw tip record itself to be non-corrupt.
-    end == effective_count()
-        && raw_log_tip().map_or(end == 0, |raw| {
-            raw.saturating_add(1) == end
-                && LOG.with(|l| {
-                    l.borrow()
-                        .get(&raw)
-                        .is_some_and(|e| !is_corrupt_record(raw, &e))
-                })
-        })
+    if end != clean_tip_count() {
+        return false;
+    }
+    match raw_log_tip() {
+        None => end == 0,
+        Some(raw) if raw.saturating_add(1) == end => LOG.with(|l| {
+            l.borrow()
+                .get(&raw)
+                .is_some_and(|e| !is_corrupt_record(raw, &e))
+        }),
+        Some(_) => true,
+    }
+}
+
+/// F-40: drop corrupt LOG records beyond the last valid entry (plus
+/// their CERTIFIED/DEDUP promises and any overshooting checkpoint),
+/// so the next `attest` reallocates the torn tip index instead of
+/// panicking inconclusive forever. Non-corrupt records are kept.
+fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
+    let keep = valid_tip.map(|t| t.saturating_add(1)).unwrap_or(0);
+    LOG.with(|l| {
+        let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+        for k in keys {
+            if k >= keep
+                && l
+                    .borrow()
+                    .get(&k)
+                    .is_some_and(|e| is_corrupt_record(k, &e))
+            {
+                let _ = l.borrow_mut().remove(&k);
+            }
+        }
+    });
+    CERTIFIED.with(|c| {
+        let keys: Vec<u64> = c.borrow().iter().map(|(k, _)| k).collect();
+        for k in keys {
+            if k >= keep {
+                let _ = c.borrow_mut().remove(&k);
+            }
+        }
+    });
+    DEDUP.with(|d| {
+        let keys: Vec<String> = d.borrow().iter().map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            if d.borrow().get(&k).is_some_and(|v| dedup_log_index(v) >= keep) {
+                let _ = d.borrow_mut().remove(&k);
+            }
+        }
+    });
+    if checkpoint_anchor().0 > keep {
+        store_checkpoint(keep, valid_root);
+    }
 }
 
 fn last_valid_entry() -> Option<(u64, Attestation)> {
@@ -1139,6 +1221,16 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     // current ROOT, extends it by one entry (prev_hash == ROOT), or
     // the ROOT cell itself is short/corrupt (len != 32). Anything
     // else is inconclusive: leave COUNT/ROOT untouched, fail closed.
+    // F-40: a corrupt suffix beyond the last valid entry (or an
+    // all-corrupt log) is prunable: reconcile drops it and rewinds
+    // COUNT/ROOT to the last valid entry, so attest/verify recover
+    // instead of failing forever on the torn tip.
+    let corrupt_tail = {
+        let beyond_valid = matches!(&last_valid, Some((i, _)) if tip == Some(*i))
+            && raw_log_tip().is_some_and(|r| tip != Some(r));
+        let all_corrupt = last_valid.is_none() && tip.is_none() && raw_log_tip().is_some();
+        beyond_valid || all_corrupt
+    };
     if let Some((idx, entry)) = &last_valid {
         let cur = current_root();
         let root_cell_ok = ROOT.with(|r| r.borrow().get().len() == 32);
@@ -1167,9 +1259,16 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
             && derived.is_some()
             && certified_root(*idx) == derived
             && checkpoint_anchor() == (*idx + 1, derived.unwrap());
-        if !tied && !corrupt_repair {
+        if !tied && !corrupt_repair && !corrupt_tail {
             return None;
         }
+    }
+    if corrupt_tail {
+        let root = last_valid
+            .as_ref()
+            .and_then(|(_, e)| recomputed_entry_root(e))
+            .unwrap_or(genesis_root());
+        prune_corrupt_tail_beyond(last_valid.as_ref().map(|(i, _)| *i), root);
     }
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
@@ -1652,8 +1751,12 @@ fn controller_listed_count() -> u64 {
 
 fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
     let principal = canonical_principal(controller_principal);
+    // F-41: mirror `derive_init_controllers` — the management canister
+    // (`aaaaa-aa`) can never authenticate as a user identity, so it must
+    // not be installable as an app-level controller either.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => return Err("set_controller: invalid controller principal".to_string()),
     }
     if !is_controller_caller(caller) {
@@ -2160,13 +2263,14 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
 fn chain_certified(log_index: u64) -> bool {
     // F-32: bound by the effective tip so scan-visible orphans are judged
     // by the same tip (suffix must still reach the ROOT cell).
-    let n = effective_count();
+    let n = clean_tip_count();
     if log_index >= n {
         return false;
     }
-    // F-30 (canister): a corrupt/missing raw tip skipped by `log_tip`
-    // must not let a suffix ending at the last valid entry certify
-    // against ROOT as if it were the whole log.
+    // F-30/F-40: certify only at the clean tip — a corrupt raw suffix
+    // beyond a ROOT-matching last valid entry is logically dropped
+    // by `clean_tip_count`; any other corrupt tip fails closed here
+    // until a write-path reconcile prunes it (below).
     if !tip_end_is_clean(n) {
         return false;
     }
@@ -3107,11 +3211,38 @@ mod tests {
         // F-2 (round-2): effective bound counts the RAW corrupt tip.
         assert_eq!(effective_count(), 3);
         assert!(!tip_end_is_clean(3), "corrupt raw tip is never clean");
-        assert!(!tip_end_is_clean(2));
-        assert_eq!(effective_end_root(2, ""), "");
-        assert!(!chain_window(0, 2, &e1.entry_hash), "F-39: explicit-root untied window fails closed at corrupt tip");
-        assert!(!chain_window(0, 2, ""), "empty root cannot certify against corrupt tip");
-        assert!(!chain_certified(0));
+        // F-40: window [0,2) is the logically reconciled tip (ROOT=root1).
+        assert!(tip_end_is_clean(2), "last valid entry is the clean tip at corrupt raw tip");
+        assert_eq!(effective_end_root(2, ""), e1.entry_hash);
+        assert!(chain_window(0, 2, &e1.entry_hash));
+        assert!(chain_window(0, 2, ""));
+        assert!(chain_certified(0));
+        // Write-path reconcile prunes the corrupt record for real.
+        assert!(reconcile_state().is_some());
+        assert_eq!(raw_log_tip(), Some(1));
+        assert_eq!(effective_count(), 2);
+        assert_eq!(count(), 2);
+        assert!(!is_corrupt_attestation(2));
+        // F-40: ROOT naming the lost corrupt entry also reconciles —
+        // verify fails closed until reconcile rewinds ROOT, then attest
+        // reallocates the pruned index instead of panicking forever.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(with_ci("ct-a"), &reviewer, 100), 0);
+        assert_eq!(attest_with_caller(with_ci("ct-b"), &reviewer, 200), 1);
+        let a1 = get_attestation(1).unwrap();
+        let lost2 = record_ci(2, 300, root_of(&a1), "ct-c");
+        let mut corrupt2 = lost2.clone();
+        corrupt2.log_index = u64::MAX;
+        let a0 = get_attestation(0).unwrap();
+        plant(&[(0, a0), (1, a1.clone()), (2, corrupt2)], root_of(&lost2), 3);
+        assert!(!chain_certified(1), "ROOT naming lost corrupt entry fails closed pre-reconcile");
+        assert!(reconcile_state().is_some());
+        assert_eq!(count(), 2);
+        assert_eq!(log_root(), a1.entry_hash);
+        assert!(chain_certified(1));
+        assert_eq!(attest_with_caller(with_ci("ct-c"), &reviewer, 300), 2);
+        assert!(verify_attestation(2, "a".repeat(64)));
     }
 
     #[test]
@@ -3469,6 +3600,9 @@ mod tests {
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_err(), "removed controller cannot rotate back");
         assert!(set_controller_as("2vxsx-fae", &reviewer, true).is_err(), "anonymous caller never rotates");
         assert!(set_controller_as(&reviewer, &reviewer, false).is_err(), "last controller removal refused");
+        // F-41: management canister can never authenticate as a controller.
+        assert!(set_controller_as(&reviewer, "aaaaa-aa", true).is_err(), "management principal cannot be installed as controller");
+        assert!(set_controller_as(&reviewer, "aaaaa-aa", false).is_err(), "management principal rejected on removal path too");
         // F-26 (round-3): anonymous-deployer install seeds nobody and
         // is bricked by design — no first-caller claim path exists.
         reset_test_state();

@@ -35,6 +35,14 @@
 > caller derivation and fail-closed bootstrap on a real replica —
 > remains unproven at HEAD. Do not merge as W1/Phase-0 proof until that
 > fresh-install re-drill is run and receipted here.
+>
+> **Round-10 (F-42):** still NOT executed or receipted at reviewed HEAD
+> `684c0b0bfcfe28c896653c67acd09be223778fe8` in the round-10
+> review-fix session (no replica run available there). W1 exit
+> remains NOT receipted and merge remains blocked as Phase-0/W1
+> proof until install -> `set_reviewer_allowed` -> submit -> flush ->
+> verify is run on a fresh local replica at HEAD and receipted here;
+> the historical pre-fix transcript below is not that proof.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.
