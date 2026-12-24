@@ -70,63 +70,52 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The nodes directly inside the array or object at `at`.
-    fn children(self, at: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        let depth = match self.node(at) {
-            Some(node) => node.depth.saturating_add(1),
-            None => return out,
-        };
-        let mut index = at;
-        if let Some(rest) = self.nodes.get(at.saturating_add(1)..) {
-            for node in rest {
-                index = index.saturating_add(1);
-                if node.depth < depth {
-                    break;
-                }
-                if node.depth == depth {
-                    out.push(index);
-                }
-            }
-        }
-        out
-    }
-
     /// The keys and values of an object of at most `most` of them. Keys may not be written with a
-    /// backslash or be repeated.
+    /// backslash or be repeated. The walk stops as soon as the count is past `most`, so an
+    /// oversized object costs no allocation in proportion to its size.
     fn members(self, at: usize, most: usize) -> Option<Vec<Member<'a>>> {
         let node = self.node(at)?;
         if !matches!(node.kind, Kind::Object) {
             return None;
         }
-        let children = self.children(at);
-        // Each name is compared with those before it, so a sender does not get to choose how many
-        // there are.
-        if children.len() / 2 > most {
-            return None;
-        }
+        let depth = node.depth.saturating_add(1);
         let mut members: Vec<Member<'a>> = Vec::new();
         let mut name: Option<&'a [u8]> = None;
-        for child in children {
-            match name {
-                None => {
-                    let key = self.node(child)?;
-                    if key.escaped {
-                        return None;
-                    }
-                    let text = self.payload.get(key.start..key.end)?;
-                    if find(&members, text).is_some() {
-                        return None;
-                    }
-                    name = Some(text);
+        let mut index = at;
+        if let Some(rest) = self.nodes.get(at.saturating_add(1)..) {
+            for child in rest {
+                index = index.saturating_add(1);
+                if child.depth < depth {
+                    break;
                 }
-                Some(text) => {
-                    members.push(Member { name: text, value: child });
-                    name = None;
+                if child.depth == depth {
+                    match name {
+                        None => {
+                            if child.escaped {
+                                return None;
+                            }
+                            let text = self.payload.get(child.start..child.end)?;
+                            if find(&members, text).is_some() {
+                                return None;
+                            }
+                            name = Some(text);
+                        }
+                        Some(text) => {
+                            members.push(Member { name: text, value: index });
+                            if members.len() > most {
+                                return None;
+                            }
+                            name = None;
+                        }
+                    }
                 }
             }
         }
-        Some(members)
+        // A key with no value after it is not a member: the object is malformed.
+        match name {
+            Some(_text) => None,
+            None => Some(members),
+        }
     }
 
     /// The members of an object that has no name outside `known`.
@@ -152,9 +141,24 @@ impl<'a> Reader<'a> {
         if !matches!(node.kind, Kind::Array) {
             return None;
         }
-        let items = self.children(at);
-        if items.len() > most {
-            return None;
+        // The walk stops past `most`, so an oversized array costs no allocation in proportion
+        // to its size.
+        let depth = node.depth.saturating_add(1);
+        let mut items: Vec<usize> = Vec::new();
+        let mut index = at;
+        if let Some(rest) = self.nodes.get(at.saturating_add(1)..) {
+            for child in rest {
+                index = index.saturating_add(1);
+                if child.depth < depth {
+                    break;
+                }
+                if child.depth == depth {
+                    items.push(index);
+                    if items.len() > most {
+                        return None;
+                    }
+                }
+            }
         }
         Some(items)
     }
