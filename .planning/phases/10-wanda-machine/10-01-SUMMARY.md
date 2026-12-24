@@ -1,6 +1,6 @@
 # Plan 10-01 summary
 
-**Built, then run with Kata on the server. The first install failed at its last step; what it found is fixed below. The Asterinas guest through Nomad is left to the next install.**
+**Complete. Built, run with Kata on the server, and verified through Nomad with both guest kernels.**
 
 ## What was tried
 
@@ -30,7 +30,12 @@ On the Wanda server, 24 December 2026 (Sydney), Nomad 2.1.1 run as an ordinary u
 
 `guests_live_test` passes with the Linux kernel through Nomad. The holder and the clearing were also run under Docker with both kernels.
 
-## What the first run did not show
+## The second install (24 December 2026, UTC)
 
-- Docker's and Nomad's use of the Kata runtime, with either guest kernel (criterion 2 rests on the kernel's name reaching the job).
-- The install script as a whole; its last step, a guest of each kernel, was tried with `runc`.
+`deploy/guests/install.sh` ran end to end, its last step included (a guest of each kernel through Nomad), and `bazel test //host:guests_live_test` passed with both kernels:
+
+| Criterion | Evidence |
+|---|---|
+| Two sessions cannot see each other's files or processes | The live test, on each kernel |
+| Switching the guest kernel is a configuration change | The live test runs the same pool with `kernel: "asterinas"` and `"linux"` |
+| A guest has no network unless granted | Only `lo` in each guest |

@@ -20,6 +20,7 @@ The job fixes it, and the host cannot change it:
 - **A machine of its own.** The Docker runtime is `kata-asterinas` or `kata-linux`, and Nomad is set to allow only those two.
 - **Little power inside.** Every capability is dropped, no process may gain privileges, and there are at most 1,024 processes (the Asterinas kernel does not yet enforce that number).
 - **A fixed image.** The root filesystem is read-only, so a session cannot replace what the next attachment starts. A session writes to its work tree and to `/tmp`, which is in memory.
+- **One virtual CPU.** The job sets no hard CPU limit, so the machine keeps Kata's one virtual CPU: a busy or forking session takes no more of the server's processors for what it runs, whatever its guest kernel enforces.
 - **A fixed size.** 2,000 MHz and 2 GiB are set aside for it; the virtual machine is sized once, as it starts, at 512 MB and the 2 GiB. The Asterinas kernel fails a write to `memory.max`, so a guest with a memory limit does not start on it: the `kata-asterinas` shim takes the limit out of the container's description, and the machine's size alone is the limit. That size is set at install, so a change to the job's memory is a change to `guest_memory` in `install.sh` too.
 - **One work tree,** the allocation's shared folder, at `/alloc/data`. It is not the next guest's: a guest that is lost is not made again in its place. All work trees share one filesystem of a fixed size, apart from the machine's: 100 GB in `/data/wanda-guests` where there is a `/data`, unless `WANDA_WORK_SIZE` and `WANDA_WORK_DIR` say otherwise at install.
 
@@ -55,7 +56,9 @@ A guest that has ended on its own has nothing left to run that in, so `discard` 
 
 ## Access
 
-The host's token can list and read jobs in the namespace `wanda`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, so it cannot change what a guest is, and it reads no other namespace. It can do anything inside any guest, emptying and ending included: the host is what every session's work passes through, and the isolation is of sessions from each other, not from the host. The install writes it to `/etc/wanda/guests.env`, readable by the account that runs the host. The management token stays with root.
+The host's token can list and read jobs in the namespace `wanda`, dispatch the guest job and run commands in its guests. It cannot register or stop a job, so it cannot change what a guest is, and it reads no other namespace. It can do anything inside any guest, emptying and ending included: the host is what every session's work passes through, and the isolation is of sessions from each other, not from the host. The install writes it to `/etc/wanda/guests.env`, readable by the account that runs the host and not by its group. The management token stays with root.
+
+So whatever runs as that account can reach every guest. A `Wanda.Guest` executor on the host itself, which is [not a sandbox](EXECUTOR.md), runs as it: do not use one on a server that has sessions in guests.
 
 Nomad's API speaks TLS on 127.0.0.1 and asks every caller for a certificate that the install's own authority signed. So another process on the server can neither take Nomad's first token nor, by listening on its port while it is down, be handed the host's: `Wanda.Nomad` sends the token only to a server with a certificate of that authority. The host's account reads the client certificate's key, which the install gives it only after Nomad's first token is taken, and the token; anyone who can read both can run commands in every guest. The certificates last 825 days and the authority ten years; running the install again renews a certificate within 90 days of its end.
 
@@ -67,7 +70,7 @@ On the server, from a checkout:
 sudo deploy/guests/install.sh
 ```
 
-It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image, starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state included, and keeps the file that holds the work trees.
+It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image under a tag that names its contents (so a later install does not change what an existing guest restarts with), starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state included, and keeps the file that holds the work trees.
 
 Then, from the account that runs the host, try it with both kernels:
 
@@ -77,7 +80,7 @@ bazel test //host:guests_live_test --test_output=streamed
 
 ## Limits
 
-- **What has run with Kata.** `guests_live_test` passes with the Linux kernel through Nomad. The Asterinas kernel has run the holder and the clearing under Docker, and waits for the install to run again to be tried through Nomad.
+- **What has run with Kata.** `guests_live_test` passes through Nomad with both the Linux and the Asterinas kernel.
 - **Named pipes.** An Asterinas guest cannot make one in the work tree ([Phase 3](../.planning/phases/03-asterinas-guest-boot/03-01-SUMMARY.md)). Use the Linux kernel where a tool needs them.
 - **Disk.** The work trees have a filesystem of their own, but one guest can fill it for all.
 - **Ending guests.** A guest lasts until it is discarded. Nothing discards it yet when a session ends.

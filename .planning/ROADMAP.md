@@ -24,7 +24,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [x] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [x] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
-- [ ] **Phase 10: Wanda's own machine** - Kata guest per session under Nomad
+- [x] **Phase 10: Wanda's own machine** - Kata guest per session under Nomad
 - [ ] **Phase 11: Session Provider adapter** - First real task from KanbanOS or the Space
 - [ ] **Phase 12: Context and compaction** - Sessions longer than the window
 - [ ] **Phase 13: Memory and skills** - Curated memory, session search, safe skills
@@ -150,7 +150,6 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
   2. Switching the guest kernel is a configuration change
   3. A guest has no network unless granted
 **Plans**: 1 plan (10-01)
-**Needs from owner**: to run `deploy/guests/install.sh` with root (the separate IP address is not needed)
 
 #### Phase 11: Session Provider adapter
 **Goal**: Real model work through the Muse path, behind `Wanda.SessionProvider`
@@ -319,7 +318,7 @@ Wanda starts as a walking skeleton with its two biggest unknowns tested first: c
 | 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 10. Wanda's own machine | v2.0 | 0/1 | In progress | - |
+| 10. Wanda's own machine | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |
