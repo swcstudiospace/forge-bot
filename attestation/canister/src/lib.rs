@@ -509,7 +509,17 @@ fn healed_reviewer_count(current: u64, packed: u64) -> u64 {
     } else if promised == 0 {
         current
     } else {
-        current.saturating_add(1).max(promised)
+        // F-79: never current+1. promised is already the post-increment
+        // total for THIS entry; a trap after the increment but before
+        // the COUNTED rewrite (fresh append and orphan adoption alike)
+        // leaves current==promised with this entry already counted, so
+        // +1 overcounts and permanently burns quota (orphan retry via
+        // dedup heal pushed MAX-1 to MAX+1). max(current,promised) is
+        // exact for that trap and for trap-before-increment; the only
+        // ambiguity (another entry filled the promised slot) now
+        // cannot arise for new writes, which persist COUNTED before
+        // the increment (see attest append/adoption).
+        current.max(promised)
     }
 }
 
@@ -1214,6 +1224,19 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
         for k in keys {
             let _ = c.borrow_mut().remove(&k);
         }
+        // F-82: a kept non-corrupt entry at/after keep whose chain
+        // linkage ran through a pruned corrupt record (e.g. e2 kept
+        // while e1 pruned) must not retain certification — its
+        // recomputed root from its own prev_hash would match a stale
+        // cert despite the broken link. Drop certs for kept entries
+        // >=keep when any corrupt record was removed, and for any
+        // kept entry whose predecessor link does not recompute.
+        if !removed.is_empty() {
+            let kept: Vec<u64> = c.borrow().iter().map(|(k, _)| *k).filter(|k| *k >= keep).collect();
+            for k in kept {
+                let _ = c.borrow_mut().remove(&k);
+            }
+        }
     });
     // F-70: DEDUP is keyed by hash string, so filtering the whole map
     // by packed index made reconcile cost O(total distinct entries) on
@@ -1426,9 +1449,26 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
             }
             let n = effective_count();
             if idx.saturating_add(1) < n {
-                return get_attestation(idx + 1).is_some_and(|s| {
-                    s.log_index == idx + 1
-                        && s.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
+                // F-77/F-82: successor must recompute from this root to
+                // its own certification (not merely name prev_hash),
+                // and predecessor linkage must hold — a recertified
+                // pair / prune-broken link fails closed here.
+                let rec2 = recomputed_entry_root(entry);
+                let pred_ok = if idx == 0 {
+                    entry.prev_hash.eq_ignore_ascii_case(&hex::encode(genesis_root()))
+                } else {
+                    get_attestation(idx - 1).is_some_and(|p| {
+                        p.log_index == idx - 1
+                            && p.entry_hash.eq_ignore_ascii_case(&entry.prev_hash)
+                    })
+                };
+                return pred_ok && rec2.is_some_and(|r| {
+                    get_attestation(idx + 1).is_some_and(|s| {
+                        s.log_index == idx + 1
+                            && s.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
+                            && recompute_entry(&s, &r)
+                                .is_some_and(|sr| certified_root(idx + 1) == Some(sr))
+                    })
                 });
             }
             if idx.saturating_add(1) == n && cert == current_root() {
@@ -2352,31 +2392,14 @@ fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 
                 && pred >= a_next
                 && recomputed_pred
                     .is_some_and(|r| forward_walk_ties(a_next, pred + 1, r, a_root));
-            let genesis_tied = effective_count() > MAX_CHAIN_WALK_PER_CALL
-                && pred < MAX_CHAIN_WALK_PER_CALL
-                && match recomputed_pred {
-                    Some(rp) => {
-                        let mut r = genesis_root();
-                        let mut ok = true;
-                        for i in 0..=pred {
-                            match get_attestation(i) {
-                                Some(e) if e.log_index == i => match recompute_entry(&e, &r) {
-                                    Some(nr) => r = nr,
-                                    None => {
-                                        ok = false;
-                                        break;
-                                    }
-                                },
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        ok && r == rp
-                    }
-                    None => false,
-                };
+            // F-80: no genesis_tied clause. Walking genesis..=pred and
+            // comparing to a recomputed_pred derived from pred's own
+            // attacker-controlled prev_hash is tautological for any
+            // self-consistent fork prefix; it supplied a start root
+            // whose downstream tie could itself recurse into this
+            // clause. removed; covered/tip/certified/forward/anchor
+            // ties above are the only acceptances.
+            let genesis_tied = false;
             if !(covered || tip_tied || certified_tied || forward_tied || anchor_tied || genesis_tied)
             {
                 return None;
@@ -2596,13 +2619,45 @@ fn chain_certified(log_index: u64) -> bool {
     }
     // F-16: deep certified entry under a covering trusted anchor.
     if let Some(e) = get_attestation(log_index) {
-        let (a_next, _) = trusted_checkpoint_anchor();
+        let (a_next, a_root) = trusted_checkpoint_anchor();
+        // F-77/F-82: cert==recomputed alone never trusts a deep entry.
+        // Require a ROOT-tied anchor actually covering idx (a_next>0
+        // from trusted_checkpoint_anchor, which falls back to genesis
+        // when untied/>1 window behind tip — then this path is off and
+        // idx>100 behind tip/clean tip fails closed below), PLUS
+        // successor linkage: the next entry must recompute from rec
+        // to its own certification (or rec==a_root at the anchor), and
+        // predecessor linkage (prev recomputes to e.prev_hash, genesis
+        // for idx 0). A recertified tampered pair breaks the link to
+        // the next canonical entry; a prune-kept entry whose linkage
+        // broke (F-82) fails the predecessor check.
         if a_next > log_index {
-            if let (Some(cert), Some(rec)) =
-                (certified_root(log_index), recomputed_entry_root(&e))
-            {
-                if cert == rec {
-                    return true;
+            let pred_ok = if log_index == 0 {
+                e.prev_hash.eq_ignore_ascii_case(&hex::encode(genesis_root()))
+            } else {
+                get_attestation(log_index - 1).is_some_and(|p| {
+                    p.log_index == log_index - 1
+                        && p.entry_hash.eq_ignore_ascii_case(&e.prev_hash)
+                        && recomputed_entry_root(&p).is_some_and(|r| hex::encode(r).eq_ignore_ascii_case(&e.prev_hash))
+                })
+            };
+            if pred_ok {
+                if let (Some(cert), Some(rec)) =
+                    (certified_root(log_index), recomputed_entry_root(&e))
+                {
+                    if cert == rec {
+                        return if log_index + 1 == a_next {
+                            rec == a_root
+                        } else {
+                            get_attestation(log_index + 1).is_some_and(|s| {
+                                s.log_index == log_index + 1
+                                    && s.prev_hash.eq_ignore_ascii_case(&e.entry_hash)
+                                    && recompute_entry(&s, &rec).is_some_and(|sr| {
+                                        certified_root(log_index + 1) == Some(sr) || sr == a_root
+                                    })
+                            })
+                        };
+                    }
                 }
             }
         }
@@ -3149,7 +3204,9 @@ mod tests {
         assert!(!dedup_is_counted(promise));
         assert_eq!(dedup_counted_total(promise), 5);
         assert_eq!(dedup_log_index(promise), 2);
-        assert_eq!(healed_reviewer_count(5, promise), 6);
+        // F-79: current==promised means this entry was already counted
+        // (trap after increment, before COUNTED rewrite) — never +1.
+        assert_eq!(healed_reviewer_count(5, promise), 5, "F-79: already-counted heal must not overcount/burn quota");
         assert_eq!(healed_reviewer_count(4, promise), 5);
         // COUNTED entries and legacy zero-promise values are no-ops.
         let counted = dedup_packed_value(2, 5);

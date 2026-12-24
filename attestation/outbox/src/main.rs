@@ -151,7 +151,13 @@ pub enum AttestError {
 /// attempts=0 forever. Only submission-intrinsic rejections are Permanent.
 fn classify_attest_error(e: &AttestError) -> FailureKind {
     match e {
-        AttestError::NotAllowlisted | AttestError::Transient(_) => FailureKind::Transient,
+        // F-81: NotAllowlisted (delisted reviewer) is operator-intentional
+        // and monotonic until relist — Transient wedged the flush head
+        // forever (never quarantines, later verdicts starve). Counted
+        // burns attempts and quarantines at cap (reset recovers after
+        // relist), like quota. Transient (inconclusive reconcile) stays.
+        AttestError::NotAllowlisted => FailureKind::Counted,
+        AttestError::Transient(_) => FailureKind::Transient,
         AttestError::QuotaExceeded | AttestError::GlobalCapExceeded => FailureKind::Counted,
         AttestError::InvalidInput(_) | AttestError::CallerMismatch => FailureKind::Permanent,
     }
@@ -390,6 +396,10 @@ impl OutboxLock {
     /// inode) carrying our token. Fails if the lease was reclaimed while
     /// this holder was suspended, so a stale holder never writes entries.
     fn assert_held(&self) -> Result<()> {
+        // F-84: heartbeat-loss signal (stop set by heartbeat on lease loss).
+        if self.stop.load(Ordering::SeqCst) {
+            anyhow::bail!("outbox lock {} lost (heartbeat lease loss)", self.path.display());
+        }
         use std::os::unix::fs::MetadataExt;
         // F-22: pin the path's dev/ino before reading its content and
         // re-check after, so a successor's rename+hardlink swap landing
@@ -636,6 +646,10 @@ fn spawn_heartbeat(
                 checked
             };
             if !ours {
+                // F-84: signal lease loss to the main thread (stop flag)
+                // instead of exiting silently — flush must not keep
+                // delivering for 120s/entry believing it holds the lock.
+                stop.store(true, Ordering::SeqCst);
                 return;
             }
         }
@@ -878,6 +892,9 @@ struct SpillLock {
 impl SpillLock {
     /// F-80 fencing: path must still name our inode carrying our token.
     fn assert_held(&self) -> Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            anyhow::bail!("spill lock {} lost (heartbeat lease loss)", self.path.display());
+        }
         use std::os::unix::fs::MetadataExt;
         // F-49: token read through an O_NOFOLLOW fd pinned by inode.
         let content = {
@@ -1726,7 +1743,9 @@ async fn verify_first_window<F>(
 where
     F: Fn(u64, String) -> Result<Vec<u8>>,
 {
+    let mut last_stable_failure = false;
     for _attempt in 0..5 {
+        last_stable_failure = false;
         let (cnt, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= cnt {
             if fetch_chain_snapshot(agent, canister).await? == (cnt, root) {
@@ -1735,17 +1754,32 @@ where
             continue;
         }
         let end = window_end(index, cnt);
-        // F-33: explicit end root (tip: snapshot root; else fetched hash).
         let end_root = fetch_end_root(agent, canister, end, cnt, &root).await?;
+        // F-78: re-read snapshot immediately before the call; classify
+        // is_tip_window against THIS snapshot, not the stale one the
+        // end was computed from (log may have grown during end-root fetch).
+        let (cnt_now, root_now) = fetch_chain_snapshot(agent, canister).await?;
+        if (cnt_now, root_now.clone()) != (cnt, root.clone()) {
+            continue;
+        }
         let arg = make_arg(end, end_root)?;
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
         let ok = Decode!(b.as_slice(), bool)?;
         let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
-        match window_outcome(ok, end == cnt, stable) {
+        if stable && !ok {
+            last_stable_failure = true;
+        }
+        match window_outcome(ok, end == cnt_now, stable) {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
         }
+    }
+    // F-78: exhausted retries under a stable snapshot with a failing
+    // window are a genuine rejection (Ok(false)), not masked Err;
+    // only a snapshot that kept changing stays inconclusive (Err).
+    if last_stable_failure {
+        return Ok(false);
     }
     anyhow::bail!(
         "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
@@ -1761,6 +1795,7 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
     // (stable required for both pass and fail) keeps a stale pairing
     // from certifying. Exhausted retries are inconclusive (Err,
     // retry verify), never a false rejection.
+    let mut last_stable_failure = false;
     for _attempt in 0..5 {
         let (count, root) = fetch_chain_snapshot(agent, canister).await?;
         if index >= count {
@@ -1804,19 +1839,31 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
             start = end;
         }
         let stable = fetch_chain_snapshot(agent, canister).await? == (count, root);
-        let outcome = if inconclusive {
+        // F-78: a tip-window failure under a stable snapshot rejects
+        // even when an earlier intermediate window also failed;
+        // inconclusive only when tip passed (or snapshot unstable).
+        let outcome = if inconclusive && ok {
             ChainWalkOutcome::Retry
         } else {
             chain_walk_outcome(ok, stable)
         };
+        if stable && !ok {
+            last_stable_failure = true;
+        } else {
+            last_stable_failure = false;
+        }
         match outcome {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
         }
     }
+    // F-78: stable-snapshot failures exhausted = rejection, not Err mask.
+    if last_stable_failure {
+        return Ok(false);
+    }
     anyhow::bail!(
-        "verify: inconclusive after 5 attempts (snapshot kept changing, or intermediate windows failed under a stable snapshot — possible fork/tamper or lagging replica); NOT verified — treat as failed/alert and retry verify"
+        "verify: inconclusive after 5 attempts (snapshot kept changing); NOT verified — treat as failed/alert and retry verify"
     )
 }
 
@@ -2495,7 +2542,7 @@ mod tests {
         // quota/global-cap are terminal/monotonic, so Counted (burn
         // attempts, quarantine at cap, resettable); only
         // submission-intrinsic ones are Permanent.
-        assert_eq!(classify_attest_error(&AttestError::NotAllowlisted), FailureKind::Transient);
+        assert_eq!(classify_attest_error(&AttestError::NotAllowlisted), FailureKind::Counted, "F-81: delisted burns/quarantines via reset, never wedges head forever");
         assert_eq!(classify_attest_error(&AttestError::QuotaExceeded), FailureKind::Counted);
         assert_eq!(classify_attest_error(&AttestError::GlobalCapExceeded), FailureKind::Counted);
         assert_eq!(classify_attest_error(&AttestError::Transient("x".into())), FailureKind::Transient);

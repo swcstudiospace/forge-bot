@@ -32,14 +32,37 @@ if env | grep -Eq '^CARGO_TARGET_[A-Za-z0-9_]+_(LINKER|RUSTFLAGS)='; then
   echo "build-canister.sh: per-target CARGO_TARGET_*_LINKER/RUSTFLAGS from the environment is refused (supply-chain risk); unset it and rebuild" >&2
   exit 1
 fi
-if [ -n "${CARGO_HOME:-}" ] && [ "$CARGO_HOME" != "${HOME}/.cargo" ]; then
-  echo "build-canister.sh: CARGO_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
-  exit 1
+# F-76: validate HOME itself before deriving defaults from it — the
+# old equality-to-${HOME}/.cargo check passed trivially with
+# HOME=/tmp (CARGO_HOME=/tmp/.cargo), letting a poisoned /tmp
+# toolchain produce the deployed wasm. HOME must be absolute, outside
+# temp dirs and this tree, and not group/world-writable; the
+# effective CARGO_HOME/RUSTUP_HOME (explicit or HOME-derived) must
+# sit directly under it and likewise outside temp dirs.
+case "${HOME:-}" in
+  /*) ;;
+  *) echo "build-canister.sh: HOME must be set to an absolute path; refusing to build" >&2; exit 1 ;;
+esac
+case "${HOME}/" in
+  /tmp/*|/private/tmp/*|/var/tmp/*|/var/folders/*|"$PWD"/*)
+    echo "build-canister.sh: HOME inside a temp dir or the workspace ($HOME) is refused (poisoned-toolchain risk); refusing to build" >&2; exit 1 ;;
+esac
+if [ -d "$HOME" ] && [ -n "$(find "$HOME" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+  echo "build-canister.sh: HOME ($HOME) is group/world-writable; refusing to build (toolchain-tamper risk)" >&2; exit 1
 fi
-if [ -n "${RUSTUP_HOME:-}" ] && [ "$RUSTUP_HOME" != "${HOME}/.rustup" ]; then
-  echo "build-canister.sh: RUSTUP_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
-  exit 1
-fi
+_effective_cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+_effective_rustup_home="${RUSTUP_HOME:-${HOME}/.rustup}"
+for _pair in "${_effective_cargo_home}|${HOME}/.cargo" "${_effective_rustup_home}|${HOME}/.rustup"; do
+  _actual="${_pair%%|*}"; _expected="${_pair##*|}"
+  case "${_actual}/" in
+    /tmp/*|/private/tmp/*|/var/tmp/*|/var/folders/*|"$PWD"/*)
+      echo "build-canister.sh: toolchain home inside a temp dir or the workspace ($_actual) is refused; refusing to build" >&2; exit 1 ;;
+  esac
+  if [ "$_actual" != "$_expected" ]; then
+    echo "build-canister.sh: toolchain home outside the invoking user's home ($_actual != $_expected) is refused; unset it and rebuild" >&2; exit 1
+  fi
+done
+unset _pair _actual _expected _effective_cargo_home _effective_rustup_home
 # F-42/F-58/F-59/F-66: refuse .cargo/config redirection
 # (linker/rustc/rustflags/target) everywhere Cargo reads it: every
 # ancestor of this tree up to /, plus $CARGO_HOME (default
@@ -59,19 +82,36 @@ import re, sys
 path = sys.argv[1]
 raw = open(path, "rb").read()
 text = raw.decode("utf-8", "replace")
-banned = {"linker", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustflags"}
-def walk(node, in_build=False):
+# F-83: section-aware, not any-depth. Ban build-wiring keys only in the
+# sections Cargo actually reads them as wiring ([build], and per-target
+# linker/rustflags under [target.<triple>]), plus target-dir wherever
+# it sets the output tree, and top-level [patch]/[source]/[net] and any
+# proxy key (source replacement / patch / proxy can substitute crates
+# or closures --locked does not cover). Unrelated nested keys named
+# e.g. rustflags under a cfg table that Cargo does not read as build
+# wiring for this target are not the concern; [build]/[target.*]
+# wiring always is.
+def walk(node, section=None, in_build=False):
     if isinstance(node, dict):
         for k, v in node.items():
             lk = k.lower()
-            if lk in banned:
+            if section is None and lk in ("patch", "source", "net"):
                 return True
-            if lk == "target" and (in_build or isinstance(v, str)):
+            if lk == "proxy":
                 return True
-            if walk(v, in_build or lk == "build"):
+            if lk == "target-dir":
+                return True
+            if in_build and lk in ("linker", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustflags", "target"):
+                return True
+            if section == "target" and lk in ("linker", "rustflags", "rustc"):
+                return True
+            if section is None and lk in ("linker", "rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustflags"):
+                return True
+            child_section = lk if section is None else section
+            if walk(v, child_section, in_build or lk == "build"):
                 return True
     elif isinstance(node, list):
-        return any(walk(v, in_build) for v in node)
+        return any(walk(v, section, in_build) for v in node)
     return False
 try:
     import tomllib
@@ -84,7 +124,7 @@ if tomllib is not None:
         sys.exit(1)
     if walk(data):
         sys.exit(1)
-elif re.search(r'(?m)(?:^|[{,])\s*(?:[A-Za-z0-9_-]+\s*\.\s*)?["\']?(?:linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target)["\']?\s*(?:\.|=)', text):
+elif re.search(r'(?m)(?:^|[{,])\s*(?:[A-Za-z0-9_-]+\s*\.\s*)?["\']?(?:linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target|target-dir|patch|source|net|proxy)["\']?\s*(?:\.|=)', text):
     sys.exit(1)
 sys.exit(0)
 PYEOF
@@ -118,9 +158,16 @@ for _tool in cargo rustc python3; do
     *) echo "build-canister.sh: $_tool not resolved to an absolute path; refusing to build" >&2; exit 1 ;;
   esac
   case "$_resolved/" in
-    "$PWD"/*|/tmp/*|/private/tmp/*)
-      echo "build-canister.sh: $_tool resolves inside the workspace or a temp dir ($_resolved); refusing to build" >&2; exit 1 ;;
+    "$PWD"/*|/tmp/*|/private/tmp/*|/var/tmp/*|/var/folders/*|"${HOME}/.local/bin"/*)
+      echo "build-canister.sh: $_tool resolves inside the workspace, a temp dir, or ~/.local/bin ($_resolved); refusing to build" >&2; exit 1 ;;
   esac
+  # F-76: a tool under ~/.cargo/bin (rustup shims live there) or anywhere
+  # else that is group/world-writable — file or parent dir — trusts
+  # every local user to swap the compiler. Refuse; a normally installed
+  # toolchain (0755 files in a 0755 ~/.cargo/bin) passes.
+  if [ -n "$(find "$_resolved" -maxdepth 0 -perm /022 2>/dev/null)" ] || [ -n "$(find "$(dirname "$_resolved")" -maxdepth 0 -perm /002 2>/dev/null)" ]; then
+    echo "build-canister.sh: $_tool ($_resolved) or its directory is group/world-writable; refusing to build" >&2; exit 1
+  fi
 done
 unset _tool _resolved
 # F-12/F-27/F-43: disable globbing and never word-split $PWD. Validate
