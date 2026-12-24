@@ -215,9 +215,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 ## 11. Guest machine
 
-- **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. It has not been booted for Forge yet (Phase 3).
+- **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
 - **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
 - **Work tree:** one per session, snapshottable, discarded on request.
 
@@ -333,4 +333,4 @@ The guest has no public address. A separate public address, where one is used, i
 1. **Session Provider:** access to its source on the Muse machine.
 2. **Licence:** AGPL-3.0 as proposed.
 3. **Omega Prime's other roles:** whether Forge replaces its tool host or runs beside it.
-4. **Kata spike:** permission to install and boot the pinned Kata bundle on a server.
+4. **Host install:** permission to install Kata and Nomad on the server, which needs root.

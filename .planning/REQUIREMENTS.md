@@ -14,7 +14,7 @@
 ### Risk spikes
 
 - [ ] **SPK-01**: One prompt reaches Muse through the Session Provider path and its reply returns to a program the owner controls, with the steps recorded
-- [ ] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
+- [x] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
 
 ### Core
 
@@ -105,7 +105,7 @@
 |---|---|---|
 | FND-01, FND-02, FND-03 | 1 | Pending |
 | SPK-01 | 2 | Pending |
-| SPK-02 | 3 | Pending |
+| SPK-02 | 3 | Done |
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Done |
