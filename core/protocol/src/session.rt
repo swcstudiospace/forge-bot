@@ -7,6 +7,7 @@ use crate::body::{self, Body};
 use crate::effect::{self, refusal_name};
 use crate::envelope::{self, Envelope, Reject};
 use crate::json;
+use forge_edit::{Verdict, Why};
 use forge_turn::machine::Machine;
 use forge_turn::types::{Effect, Event, Refusal};
 
@@ -75,10 +76,41 @@ impl Session {
                     }
                     None => Answer::Echo,
                 },
+                b"edit.check" => one(self.edit_check(payload, &nodes, envelope)),
                 _ => self.event(payload, &nodes, envelope),
             },
             Err(Reject::Version) => Answer::Fatal(self.error(b"", Reason::UnsupportedVersion)),
             Err(Reject::Shape) => one(self.error(b"", Reason::InvalidEnvelope)),
+        }
+    }
+
+    /// The planner's verdict on an edit. It neither needs a turn nor touches one.
+    fn edit_check(&mut self, payload: &[u8], nodes: &[json::Node], envelope: Envelope<'_>) -> Vec<u8> {
+        let run_id = envelope.run_id;
+        let asked = match body::read_edit(payload, nodes, envelope.body) {
+            Some(asked) => asked,
+            None => return self.error(run_id, Reason::InvalidEvent),
+        };
+        match forge_edit::check(asked.lines, &asked.shown, &asked.edits) {
+            Verdict::Accepted => self.frame(b"edit.accepted", run_id, b"{}"),
+            Verdict::Refused { why, edit, line } => {
+                let reason: &[u8] = match why {
+                    Why::NoEdits => b"no_edits",
+                    Why::TooMany => b"too_many",
+                    Why::OutOfRange => b"out_of_range",
+                    Why::Unseen => b"unseen_lines",
+                    Why::Overlap => b"overlap",
+                };
+                let mut body = Vec::new();
+                body.extend_from_slice(b"{\"reason\":\"");
+                body.extend_from_slice(reason);
+                body.extend_from_slice(b"\",\"edit\":");
+                push_decimal(&mut body, edit as u64);
+                body.extend_from_slice(b",\"line\":");
+                push_decimal(&mut body, line);
+                body.push(b'}');
+                self.frame(b"edit.refused", run_id, &body)
+            }
         }
     }
 

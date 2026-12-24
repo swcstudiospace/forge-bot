@@ -7,6 +7,7 @@ rattle_library(
     name = "forge_protocol",
     visibility = ["//visibility:public"],
     deps = [
+        "//core/edit:forge_edit",
         "//core/turn:forge_turn",
         "@rattle//library/std",
     ],

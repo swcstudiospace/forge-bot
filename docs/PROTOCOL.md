@@ -1,6 +1,6 @@
 # Core protocol, version 1
 
-How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 to 6 built.
+How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 to 8 built.
 
 ## Frames
 
@@ -42,6 +42,14 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 - **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides.
 - **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
+
+## The edit check
+
+`edit.check` asks whether an edit may be applied (SPEC section 6.2). It is not an event of the turn: it is answered in any state and changes nothing. The host starts a core for the question.
+
+Its body is `lines` (how many the file has), `shown` (at most 4,096 runs of lines that the model was shown) and `edits` (at most 256 parts). Each run and part is `[start, end]`: lines counted from 0, the end left out. A part with `start == end` inserts before line `start`, and any other replaces its lines.
+
+The core answers `edit.accepted` (`{}`) only if every part is inside the file, the parts are in the order of the file and do not overlap (two insertions at one place do), every replaced line is in one run of `shown`, and each insertion has the line before it, or for the start the first line, shown. The runs are given joined, since a part must lie in one. Otherwise it answers `edit.refused` with `reason` (`no_edits`, `out_of_range`, `unseen_lines`, `overlap`), `edit` (which part, from 0) and `line` (from 0). A body past its limits is answered as any body that does not fit, with `invalid_event`. A part is in one run or in none, so the host sends only the runs that hold a part's first line, or the line before an insertion.
 
 ## Effects
 
@@ -110,7 +118,7 @@ The parser reads RFC 8259 JSON. It refuses more than that standard in two ways: 
 
 ## What is proved
 
-The crates in `core/protocol` (parser, envelope, event bodies and effects) and `core/turn` (the turn loop) are `#![total]`. Building them proves that no function in them panics and that each one ends, for every input. The proof does not cover:
+The crates in `core/protocol` (parser, envelope, event bodies and effects), `core/turn` (the turn loop) and `core/edit` (the edit check) are `#![total]`. Building them proves that no function in them panics and that each one ends, for every input. The proof does not cover:
 
 - running out of memory. A payload is at most 1 MiB, and the parser does not recurse;
 - the frame loop in `core/main`, which does IO and is not total;

@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -121,20 +122,38 @@ type readResult struct {
 	Size int64  `json:"size"`
 	Hash string `json:"hash"`
 	EOF  bool   `json:"eof"`
+	// Set for a read by lines.
+	*window
+}
+
+// window is what a read by lines says of the lines that it gives. The first line is 1.
+type window struct {
+	From  int64 `json:"from_line"`
+	Lines int64 `json:"lines"`
+	Total int64 `json:"total_lines"`
+	// The one line given is too long for the limit, and only its start is here.
+	Cut bool `json:"cut"`
 }
 
 func (s *Server) read(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
-		Path   string `json:"path"`
-		Offset int64  `json:"offset"`
-		Limit  int64  `json:"limit"`
+		Path     string `json:"path"`
+		Offset   int64  `json:"offset"`
+		Limit    int64  `json:"limit"`
+		FromLine int64  `json:"from_line"`
+		MaxLines int64  `json:"max_lines"`
 	}
 	if err := decode(frame, &request); err != nil {
 		return nil, fail("bad_request", "not a read request")
 	}
 	if request.Offset < 0 || request.Offset > maxFile || request.Limit < 0 || request.Limit > maxRead {
 		return nil, fail("bad_request", "offset or limit is out of range")
+	}
+	// From a byte or by lines, not both.
+	if request.FromLine < 0 || request.MaxLines < 0 || (request.FromLine > 0 && request.Offset > 0) ||
+		(request.FromLine == 0 && request.MaxLines > 0) {
+		return nil, fail("bad_request", "from_line or max_lines is out of range")
 	}
 	limit := request.Limit
 	if limit == 0 {
@@ -150,6 +169,9 @@ func (s *Server) read(ctx context.Context, frame []byte) (any, *opError) {
 	}
 	defer file.Close()
 
+	if request.FromLine > 0 {
+		return readLines(ctx, file, request.FromLine, request.MaxLines, int(limit))
+	}
 	from, to := request.Offset, request.Offset+limit
 	data := []byte{}
 	hash, size, failure := scan(ctx, file, func(offset int64, piece []byte) {
@@ -163,6 +185,59 @@ func (s *Server) read(ctx context.Context, frame []byte) (any, *opError) {
 		return nil, failure
 	}
 	return readResult{Data: data, Size: size, Hash: hash, EOF: from+int64(len(data)) >= size}, nil
+}
+
+// readLines gives whole lines of a file from the line first, up to most of them (0 for no limit of
+// their number) and limit bytes. A line ends after its "\n"; the last one may have none.
+func readLines(ctx context.Context, file io.Reader, first, most int64, limit int) (any, *opError) {
+	data := []byte{}
+	var line, total int64 = 1, 0
+	var offset, start int64 = 0, -1
+	last := byte('\n')
+	hash, size, failure := scan(ctx, file, func(_ int64, piece []byte) {
+		last = piece[len(piece)-1]
+		for len(piece) > 0 {
+			end := bytes.IndexByte(piece, '\n') + 1
+			part := piece
+			if end > 0 {
+				part = piece[:end]
+			}
+			if line >= first && (most == 0 || line-first < most) {
+				if start < 0 {
+					start = offset
+				}
+				// One byte more than the limit shows that there was more.
+				data = append(data, part[:min(len(part), limit+1-len(data))]...)
+			}
+			offset += int64(len(part))
+			piece = piece[len(part):]
+			if end > 0 {
+				line++
+				total++
+			}
+		}
+	})
+	if failure != nil {
+		return nil, failure
+	}
+	if size > 0 && last != '\n' {
+		total++
+	}
+	cut := false
+	if len(data) > limit {
+		if end := bytes.LastIndexByte(data[:limit], '\n'); end >= 0 {
+			data = data[:end+1]
+		} else {
+			data, cut = data[:limit], true
+		}
+	}
+	lines := int64(bytes.Count(data, []byte{'\n'}))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		lines++
+	}
+	eof := start < 0 || start+int64(len(data)) >= size
+	view := &window{From: first, Lines: lines, Total: total, Cut: cut}
+	return readResult{Data: data, Size: size, Hash: hash, EOF: eof, window: view}, nil
 }
 
 type writeResult struct {
@@ -237,6 +312,10 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	if err != nil {
 		return nil, classify(err)
 	}
+	// The new name is on disk too before the write is answered.
+	if err := s.syncDirectory(filepath.Dir(path)); err != nil {
+		return nil, fail("internal", "the file was written, but may not be on disk: "+reason(err))
+	}
 	sum := sha256.Sum256(data)
 	return writeResult{Hash: hex.EncodeToString(sum[:]), Size: len(data)}, nil
 }
@@ -291,12 +370,21 @@ func (s *Server) stage(directory string, data []byte) (*os.File, string, *opErro
 	if err != nil {
 		return nil, "", classify(err)
 	}
-	if _, err := file.Write(data); err != nil {
+	_, err = file.Write(data)
+	if err := errors.Join(err, file.Sync()); err != nil {
 		_ = file.Close()
 		_ = s.root.Remove(temporary)
 		return nil, "", classify(err)
 	}
 	return file, temporary, nil
+}
+
+func (s *Server) syncDirectory(path string) error {
+	directory, err := s.root.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 type entry struct {
@@ -326,7 +414,7 @@ type pathRequest struct {
 }
 
 // stat describes what is at a path. A link is described itself, not what it names.
-func (s *Server) stat(frame []byte) (any, *opError) {
+func (s *Server) stat(ctx context.Context, frame []byte) (any, *opError) {
 	var request pathRequest
 	if err := decode(frame, &request); err != nil || request.Limit != 0 {
 		return nil, fail("bad_request", "not a stat request")
@@ -334,6 +422,9 @@ func (s *Server) stat(frame []byte) (any, *opError) {
 	path, failure := cleanPath(request.Path)
 	if failure != nil {
 		return nil, failure
+	}
+	if ctx.Err() != nil {
+		return nil, stopped()
 	}
 	info, err := s.root.Lstat(path)
 	if err != nil {
@@ -349,7 +440,7 @@ type listResult struct {
 
 // list gives the entries of a directory by name. With more than the limit, it gives some of them
 // and says so.
-func (s *Server) list(frame []byte) (any, *opError) {
+func (s *Server) list(ctx context.Context, frame []byte) (any, *opError) {
 	var request pathRequest
 	if err := decode(frame, &request); err != nil || request.Limit < 0 || request.Limit > maxList {
 		return nil, fail("bad_request", "not a list request")
@@ -376,6 +467,9 @@ func (s *Server) list(frame []byte) (any, *opError) {
 	names = names[:min(len(names), limit)]
 	slices.Sort(names)
 	for _, name := range names {
+		if ctx.Err() != nil {
+			return nil, stopped()
+		}
 		// Looked up through the tree. One that went away meanwhile is left out.
 		if info, err := s.root.Lstat(filepath.Join(path, name)); err == nil {
 			result.Entries = append(result.Entries, describe(name, info))

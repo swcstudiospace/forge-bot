@@ -87,3 +87,35 @@ fn an_open_with_duplicate_tool_names_is_refused()
         _ => assert!(false),
     }
 }
+
+fn replies(session: &mut Session, frame: &[u8], expected: &[u8]) -> bool {
+    match session.handle(frame) {
+        Answer::Reply(frames) => match frames.first() {
+            Some(first) => frames.len() == 1 && first.as_slice() == expected,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+#[test]
+fn an_edit_check_is_answered_in_any_state()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    assert!(replies(
+        &mut session,
+        b"{\"v\":1,\"seq\":0,\"type\":\"edit.check\",\"run_id\":\"edit\",\"body\":{\"lines\":9,\"shown\":[[0,4]],\"edits\":[[1,2],[3,3]]}}",
+        b"{\"v\":1,\"seq\":0,\"type\":\"edit.accepted\",\"run_id\":\"edit\",\"body\":{}}",
+    ));
+    assert!(replies(
+        &mut session,
+        b"{\"v\":1,\"seq\":1,\"type\":\"edit.check\",\"run_id\":\"edit\",\"body\":{\"lines\":9,\"shown\":[[0,4]],\"edits\":[[0,1],[3,6]]}}",
+        b"{\"v\":1,\"seq\":1,\"type\":\"edit.refused\",\"run_id\":\"edit\",\"body\":{\"reason\":\"unseen_lines\",\"edit\":1,\"line\":4}}",
+    ));
+    assert!(replies(
+        &mut session,
+        b"{\"v\":1,\"seq\":2,\"type\":\"edit.check\",\"run_id\":\"edit\",\"body\":{\"lines\":9,\"shown\":[[0]],\"edits\":[]}}",
+        b"{\"v\":1,\"seq\":2,\"type\":\"error\",\"run_id\":\"edit\",\"body\":{\"reason\":\"invalid_event\"}}",
+    ));
+}

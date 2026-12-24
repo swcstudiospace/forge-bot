@@ -12,6 +12,18 @@ elixir_test(
 )
 
 # One session from a prompt to a result, with its tools in the guest executor (Phase 7).
+# The coding tools against a guest and the core that decides edits (Phase 8).
+elixir_test(
+    name = "coding_tools_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = [
+        "//core/main:forge_core",
+        "//guest:forge-executor",
+    ],
+    tests = ["test/coding_tools_test.exs"],
+)
+
 elixir_test(
     name = "guest_session_test",
     size = "medium",
@@ -27,6 +39,7 @@ elixir_test(
     name = "format_test",
     size = "small",
     data = [
+        "test/coding_tools_test.exs",
         "test/guest_session_test.exs",
         "test/session_test.exs",
     ],
