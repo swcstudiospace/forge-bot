@@ -509,17 +509,17 @@ fn healed_reviewer_count(current: u64, packed: u64) -> u64 {
     } else if promised == 0 {
         current
     } else {
-        // F-79: never current+1. promised is already the post-increment
-        // total for THIS entry; a trap after the increment but before
-        // the COUNTED rewrite (fresh append and orphan adoption alike)
-        // leaves current==promised with this entry already counted, so
-        // +1 overcounts and permanently burns quota (orphan retry via
-        // dedup heal pushed MAX-1 to MAX+1). max(current,promised) is
-        // exact for that trap and for trap-before-increment; the only
-        // ambiguity (another entry filled the promised slot) now
-        // cannot arise for new writes, which persist COUNTED before
-        // the increment (see attest append/adoption).
-        current.max(promised)
+        // F-44: append and orphan adoption write the promise, then the
+        // increment, then COUNTED. A trap before the increment followed
+        // by a different entry raising the count to `promised` is
+        // indistinguishable at heal time from a trap after the
+        // increment, so max(current, promised) can permanently
+        // undercount this entry (repeatable per trap/interleave).
+        // Heal to at least current+1 instead: exact when this entry
+        // was never counted (with or without an interleave), and at
+        // most one over when it already was — the fail-safe direction
+        // for a quota cap.
+        promised.max(current.saturating_add(1))
     }
 }
 
@@ -1197,6 +1197,7 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
     // suffix, not the log. DEDUP (below) is likewise bounded by the
     // pruned suffix: its keys are recomputed from the removed entries.
     let mut removed: Vec<Attestation> = Vec::new();
+    let mut removed_indices: Vec<u64> = Vec::new();
     LOG.with(|l| {
         let keys: Vec<u64> = l
             .borrow()
@@ -1208,6 +1209,7 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
         for k in keys {
             let entry = l.borrow().get(&k);
             if entry.as_ref().is_some_and(|e| is_corrupt_record(k, e)) {
+                removed_indices.push(k);
                 removed.push(entry.unwrap());
                 let _ = l.borrow_mut().remove(&k);
             }
@@ -1238,24 +1240,27 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
             }
         }
     });
-    // F-70: DEDUP is keyed by hash string, so filtering the whole map
-    // by packed index made reconcile cost O(total distinct entries) on
-    // every call. Recompute each removed entry's dedup key instead —
-    // cost O(pruned suffix) — and remove only a promise still naming a
-    // pruned index (a torn sentinel record recomputes to a key that
-    // simply misses, an O(1) no-op).
-    DEDUP.with(|d| {
-        for e in &removed {
-            let k = dedup_key(&entry_input(e), &e.attested_by);
-            if d
+    // F-43: delete DEDUP promises by the packed index of the records
+    // actually removed, not by a key recomputed from the removed
+    // record: a torn record decodes to the placeholder sentinel, whose
+    // recomputed key misses the original key, leaving a stale promise
+    // that makes every resubmission fail revalidation as Transient
+    // forever. Scanning DEDUP is O(total distinct entries) but runs
+    // only when a corrupt suffix was actually pruned; kept entries'
+    // promises (indices not in removed_indices) survive.
+    if !removed_indices.is_empty() {
+        DEDUP.with(|d| {
+            let keys: Vec<String> = d
                 .borrow()
-                .get(&k)
-                .is_some_and(|v| dedup_log_index(v) >= keep)
-            {
+                .iter()
+                .filter(|(_, v)| removed_indices.contains(&dedup_log_index(*v)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
                 let _ = d.borrow_mut().remove(&k);
             }
-        }
-    });
+        });
+    }
     if checkpoint_anchor().0 > keep {
         store_checkpoint(keep, valid_root);
     }
@@ -1462,6 +1467,14 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
                             && p.entry_hash.eq_ignore_ascii_case(&entry.prev_hash)
                     })
                 };
+                // F-45: certification alone never trusts a non-tip
+                // entry — advance_checkpoint certifies any
+                // self-consistent fork prefix from genesis, including
+                // prefixes trusted_checkpoint_anchor rejects as
+                // untied to ROOT. Require a ROOT-tied trusted anchor
+                // covering idx (mirroring chain_certified); otherwise
+                // fall through to the successor-walk-to-ROOT paths.
+                if trusted_checkpoint_anchor().0 > idx {
                 return pred_ok && rec2.is_some_and(|r| {
                     get_attestation(idx + 1).is_some_and(|s| {
                         s.log_index == idx + 1
@@ -1470,6 +1483,7 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
                                 .is_some_and(|sr| certified_root(idx + 1) == Some(sr))
                     })
                 });
+                }
             }
             if idx.saturating_add(1) == n && cert == current_root() {
                 return true;
@@ -3204,10 +3218,14 @@ mod tests {
         assert!(!dedup_is_counted(promise));
         assert_eq!(dedup_counted_total(promise), 5);
         assert_eq!(dedup_log_index(promise), 2);
-        // F-79: current==promised means this entry was already counted
-        // (trap after increment, before COUNTED rewrite) — never +1.
-        assert_eq!(healed_reviewer_count(5, promise), 5, "F-79: already-counted heal must not overcount/burn quota");
+        // F-44: current==promised is ambiguous (already counted, or a
+        // different entry filled the promised slot after a trap before
+        // the increment) — heal must never undercount this entry, so
+        // it goes to current+1 (at most one over in the already-counted
+        // case, the fail-safe direction for the quota cap).
+        assert_eq!(healed_reviewer_count(5, promise), 6, "F-44: interleave-filled promised slot must still count this entry");
         assert_eq!(healed_reviewer_count(4, promise), 5);
+        assert_eq!(healed_reviewer_count(3, promise), 5);
         // COUNTED entries and legacy zero-promise values are no-ops.
         let counted = dedup_packed_value(2, 5);
         assert!(dedup_is_counted(counted));
@@ -3248,6 +3266,39 @@ mod tests {
         assert!(DEDUP.with(|d| d.borrow().get(&key1)).is_none(), "pruned entry's promise removed");
         assert!(DEDUP.with(|d| d.borrow().get(&key0)).is_some(), "kept entry's promise survives");
         assert!(DEDUP.with(|d| d.borrow().get(&key2)).is_some(), "non-corrupt entry's promise survives");
+    }
+
+    #[test]
+    fn prune_torn_sentinel_tail_removes_stale_dedup_promise() {
+        // F-43: a torn record decodes to the sentinel, whose recomputed
+        // dedup key misses the original — the stale promise for the
+        // pruned index must still be removed (by packed index), or
+        // resubmission fails revalidation as Transient forever.
+        reset_test_state();
+        let e0 = record_at(0, 100, genesis_root());
+        let e1 = record_at(1, 101, root_of(&e0));
+        let key1 = dedup_key(&entry_input(&e1), &e1.attested_by);
+        let mut sentinel = e1.clone();
+        sentinel.log_index = u64::MAX;
+        sentinel.repo = "<corrupt-record>".to_string();
+        sentinel.commit_sha = String::new();
+        sentinel.reviewer_principal = String::new();
+        sentinel.score = String::new();
+        sentinel.verdict = String::new();
+        sentinel.findings_hash = String::new();
+        sentinel.ci_run_id = String::new();
+        sentinel.attested_by = String::new();
+        LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            let _ = l.insert(0, e0);
+            let _ = l.insert(1, sentinel);
+        });
+        DEDUP.with(|d| {
+            let _ = d.borrow_mut().insert(key1.clone(), dedup_packed_value(1, 1));
+        });
+        prune_corrupt_tail_beyond(Some(0), root_of(&LOG.with(|l| l.borrow().get(&0).unwrap())));
+        assert!(LOG.with(|l| l.borrow().get(&1)).is_none(), "torn tail pruned");
+        assert!(DEDUP.with(|d| d.borrow().get(&key1)).is_none(), "F-43: stale promise for pruned index removed");
     }
 
     #[test]
@@ -3974,6 +4025,32 @@ mod tests {
         ROOT.with(|r| { let _ = r.borrow_mut().set(vec![0u8; 3]); });
         assert!(!root_cell_ok());
         assert!(!dedup_entry_trusted(0, &bad));
+    }
+
+    #[test]
+    fn certified_fork_pair_without_trusted_anchor_not_dedup_trusted() {
+        // F-45: advance_checkpoint certifies a self-consistent fork
+        // prefix from genesis; without a ROOT-tied trusted anchor
+        // covering it, the certified fast path must not ack it on
+        // dedup resubmission even when verify rejects the same entry.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "canon-a");
+        let e1 = record_ci(1, 101, root_of(&e0), "canon-b");
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
+        // Canonical ROOT/checkpoint state, forked LOG contents.
+        plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
+        store_checkpoint(2, root_of(&e1));
+        LOG.with(|l| {
+            let mut l = l.borrow_mut();
+            let _ = l.insert(0, f0.clone());
+            let _ = l.insert(1, f1.clone());
+        });
+        certify_entry(0, root_of(&f0));
+        certify_entry(1, root_of(&f1));
+        assert!(stored_entry_self_valid(0, &f0));
+        assert!(!dedup_entry_trusted(0, &f0), "F-45: certified fork entry untied to ROOT must not ack on dedup");
+        assert!(!verify_attestation(0, f0.findings_hash.clone()));
     }
 
     #[test]

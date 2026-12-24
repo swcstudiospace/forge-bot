@@ -42,11 +42,12 @@ it also refuses compiler/toolchain-redirection env such as `RUSTFLAGS`/`RUSTC_WR
 redirection, walks only repo-local path components so symlinked system prefixes
 (macOS `/tmp`, `/home`, Nix/Homebrew) still build, uses an
 unpredictable tmp name, and honors an optional `FORGE_ATTESTATION_WASM_SHA256` pin, F-1/F-42/F-43).
-`attest` returns `result nat64 : AttestError` (F-45/F-68): `NotAllowlisted`/
-`Transient` are retryable (the outbox leaves the entry pending without burning
-delivery attempts); `QuotaExceeded`/`GlobalCapExceeded` are terminal/monotonic,
-so they are Counted (burn one attempt per flush, quarantine at the cap,
-resettable); only `InvalidInput`/`CallerMismatch` are permanent.
+`attest` returns `result nat64 : AttestError` (F-45/F-68): `Transient` is
+retryable (the outbox leaves the entry pending without burning delivery
+attempts); `NotAllowlisted`/`QuotaExceeded`/`GlobalCapExceeded` are Counted
+(burn one attempt per flush, quarantine at `MAX_DELIVERY_ATTEMPTS`, resettable
+via outbox `reset` after relisting/fixing the reviewer);
+only `InvalidInput`/`CallerMismatch` are permanent.
 Build the outbox likewise with `cargo build --locked --release -p forge-attestation-outbox` (F-12).
 
 ## Deployment & bootstrap (F-24)

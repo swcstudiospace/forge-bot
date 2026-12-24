@@ -216,7 +216,7 @@ def walk(node, section=None, in_build=False):
     if isinstance(node, dict):
         for k, v in node.items():
             lk = k.lower()
-            if section is None and lk in ("patch", "source", "net"):
+            if section is None and lk in ("patch", "source", "net", "paths"):
                 return True
             if lk == "proxy":
                 return True
@@ -269,7 +269,24 @@ while :; do
   fi
   _dir="$(dirname "$_dir")"
 done
-unset _cfg _dir _cargo_home
+# F-46: rustup proxy also selects the toolchain from rust-toolchain.toml /
+# rust-toolchain in the cwd or any ancestor — same redirection as the
+# refused RUSTUP_TOOLCHAIN env var above. Refuse either file anywhere
+# Cargo/rustup would read it (the same ancestor walk as .cargo/config).
+_dir="$PWD"
+while :; do
+  for _tc in "$_dir/rust-toolchain.toml" "$_dir/rust-toolchain"; do
+    if [ -e "$_tc" ] || [ -L "$_tc" ]; then
+      echo "build-canister.sh: $_tc selects a toolchain (rustup proxy redirection); refusing to build (supply-chain risk)" >&2
+      exit 1
+    fi
+  done
+  if [ "$_dir" = "/" ]; then
+    break
+  fi
+  _dir="$(dirname "$_dir")"
+done
+unset _cfg _tc _dir _cargo_home
 unset -f _refuse_cargo_config
 export CARGO_BUILD_TARGET=wasm32-unknown-unknown
 # F-42/F-76/F-88: tool validation moved above the first python3 use
