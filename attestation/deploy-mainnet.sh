@@ -4,7 +4,7 @@
 # Preconditions (ALL must hold; the script refuses otherwise):
 #   1. Ove has funded Forge's ICP ledger account (the D1 owner act):
 #        account (legacy AccountIdentifier, ic-agent canonical):
-#          6690e8ee7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f1b93bb36
+#          1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f
 #        belonging to Forge principal
 #          6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe
 #      Recommended funding: 3 ICP (creation converts ~2 ICP via CMC at
@@ -32,7 +32,7 @@
 set -euo pipefail
 
 FORGE_PRINCIPAL="6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe"
-FORGE_ACCOUNT="6690e8ee7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f1b93bb36"
+FORGE_ACCOUNT="1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f"
 LEDGER="ryjl3-tyaaa-aaaaa-aaaba-cai"
 ICP_CLI="${ICP_CLI:-$HOME/bin/icp}"
 cd "$(dirname "$0")"

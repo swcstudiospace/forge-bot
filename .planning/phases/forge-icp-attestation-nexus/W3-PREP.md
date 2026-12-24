@@ -13,7 +13,7 @@ transfer + his principal for D3 sole control).
 - ICP ledger account (legacy AccountIdentifier, canonical ic-agent
   algorithm — SHA-256 domain "account-id" over principal + zero
   subaccount, CRC32-prefixed):
-  `6690e8ee7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f1b93bb36`
+  `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
 - Key custody: secp256k1 PEM at `~/forge-icp-mainnet/forge-mainnet.pem`
   on Texas (0600, outside any repo); also imported into icp-cli as
   identity `forge-mainnet` (plaintext storage — the identity holds no
@@ -32,14 +32,18 @@ SHA-224(SPKI)‖0x02 (spike: `t2ikl-…`). W1's certified drill results are
 unaffected (verification is over entry hashes); only the identity
 label was imprecise. Mainnet values above use the authoritative form.
 
-### Open item for deploy day
+### Reconciled account-id note
 
-`icp identity account-id` (icp-cli 1.11.0) displays a different value
-(`1da4e8cb…`, 32 bytes) whose construction matches none of the
-canonical candidates tested. The deploy script therefore checks the
-legacy account's balance **on the ledger canister itself** before any
-spend and refuses below threshold — ground truth governs, and a wrong
-destination would fail safe (funds unspent), never silently.
+`icp identity account-id` (icp-cli 1.11.0) displays the same canonical
+truncated identifier (`1da4e8cb…`, 32 bytes) reconciled here: the
+earlier 36-byte form kept the CRC32 over the full 32-byte hash, whereas
+the canonical AccountIdentifier is CRC32 over the truncated 28-byte
+hash followed by that truncated hash (64 hex chars) — recomputing the
+CRC32 over the truncated hash yields the `1da4e8cb` prefix icp-cli
+shows. The deploy script therefore checks the legacy account's balance
+**on the ledger canister itself** before any spend and refuses below
+threshold — ground truth governs, and a wrong destination would fail
+safe (funds unspent), never silently.
 
 ## Deployment artefacts
 
@@ -57,7 +61,7 @@ destination would fail safe (funds unspent), never silently.
 ## THE SWITCH (owner-only, D1 + D3)
 
 1. Ove sends **3 ICP** to
-   `6690e8ee7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f1b93bb36`
+   `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
 2. Ove provides **his ICP principal** (from his NNS/wallet) to set as
    sole controller.
 

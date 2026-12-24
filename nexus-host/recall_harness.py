@@ -119,7 +119,7 @@ def kip(url: str, key: str, command: str) -> dict:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read())
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-            OSError, json.JSONDecodeError) as e:
+            OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
         raise RuntimeError(f"/kip request failed: {e}") from e
 
 

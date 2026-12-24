@@ -84,6 +84,18 @@ class KipErrorTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
 
+    def test_non_utf8_response_body_becomes_runtime_error(self):
+        # F-84: json.loads on a non-UTF-8 body raises UnicodeDecodeError
+        # (a ValueError sibling of JSONDecodeError); kip() must wrap it
+        # as RuntimeError so main() reports FAIL, not a traceback.
+        resp = mock.MagicMock()
+        resp.read.return_value = b"\xff\xff\xff"
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        with mock.patch.object(urllib.request, "urlopen", return_value=resp):
+            with self.assertRaises(RuntimeError):
+                rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
+
 
 class UrlAndKeyGuardTests(unittest.TestCase):
     def test_validate_url_refuses_cleartext_nonlocal_and_bad_schemes(self):
