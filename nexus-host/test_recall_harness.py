@@ -144,6 +144,23 @@ class UrlAndKeyGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rh.kip("http://203.0.113.9:8094", "k", "FIND(?p.id) WHERE {}")
 
+    def test_non_utf8_key_file_is_fail_not_traceback(self):
+        # F-92: a non-UTF-8 key file raises UnicodeDecodeError (not
+        # OSError) on text-mode read; main() must report FAIL.
+        import io, os, tempfile
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "key")
+            with open(p, "wb") as fh:
+                fh.write(b"\xff\xfe\xff")
+            os.chmod(p, 0o600)
+            out = io.StringIO()
+            with mock.patch.object(rh, "load_off_corpus", return_value=[]), \
+                 mock.patch("sys.argv", ["recall_harness.py", "--key-file", p]), \
+                 redirect_stdout(out):
+                self.assertEqual(rh.main(), 1)
+            self.assertIn("FAIL: cannot read --key-file", out.getvalue())
+
     def test_key_file_permissions_require_owner_only(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as d:

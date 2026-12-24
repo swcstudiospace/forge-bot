@@ -282,7 +282,7 @@ mkdir -p "$(dirname "$LOG")"
 SERVER_LOCK_HELD=0
 acquire_server_lock() {
   mkdir -p "$D"
-  local attempt pid
+  local attempt pid trash reaped
   for attempt in 1 2; do
     if ( set -C; : > "$D/.anda-nexus-writer.lock" ) 2>/dev/null; then
       printf '%s\n' "$$" > "$D/.anda-nexus-writer.lock"
@@ -308,7 +308,22 @@ acquire_server_lock() {
       return 1
     fi
     echo "WARNING: removing stale server lock $D/.anda-nexus-writer.lock — recorded pid $pid is not running (crashed holder)" >&2
-    rm -f "$D/.anda-nexus-writer.lock"
+    # Reclaim by atomic rename to a unique trash path, then verify
+    # the renamed file still carries the dead pid we targeted before
+    # deleting it (as the writer-lockdir reclaim above). If it
+    # carries any other pid, a successor starter recreated the lock
+    # after our read: restore it (only into the still-absent lock
+    # path) and refuse instead of deleting a live successor's lock.
+    trash="$D/.anda-nexus-writer.lock.reclaim.$$.$attempt"
+    if mv "$D/.anda-nexus-writer.lock" "$trash" 2>/dev/null; then
+      reaped=$(tr -d '[:space:]' < "$trash" 2>/dev/null || true)
+      if [ "$reaped" = "$pid" ]; then
+        rm -f "$trash"; continue
+      fi
+      if [ ! -e "$D/.anda-nexus-writer.lock" ]; then mv "$trash" "$D/.anda-nexus-writer.lock" 2>/dev/null || true; fi
+      echo "ERROR: stale server lock $D/.anda-nexus-writer.lock changed during reclaim (reaped pid ${reaped:-<empty>}, expected dead pid $pid) — refusing to remove a possibly live successor lock; stop any server and re-run" >&2
+      return 1
+    fi
   done
   return 1
 }

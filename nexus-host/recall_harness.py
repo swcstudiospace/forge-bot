@@ -312,7 +312,7 @@ def main() -> int:
     try:
         with open(args.key_file) as fh:
             key = fh.read().strip()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         print(f"FAIL: cannot read --key-file: {e}")
         return 1
     on_hits = []

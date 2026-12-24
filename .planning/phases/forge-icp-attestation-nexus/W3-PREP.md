@@ -48,7 +48,7 @@ safe (funds unspent), never silently.
 ## Deployment artefacts
 
 - `attestation/deploy-mainnet.sh` (this repo): refuses unless
-  OVE_PRINCIPAL is set and the ledger balance ≥ 2.1 ICP; creates the
+  OVE_PRINCIPAL is set and the ledger balance ≥ 3 ICP; creates the
   canister with `--with-icp 2` (CMC conversion inside icp-cli),
   `--controller $OVE_PRINCIPAL` as the ONLY controller (D3), installs
   the W1 wasm, smoke-tests `count()` + `log_root()`.
