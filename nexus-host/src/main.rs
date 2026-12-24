@@ -245,6 +245,14 @@ fn acquire_host_writer_lock(db_path: &str) -> Result<HostWriterLock> {
     }
 }
 
+/// Exact read-back match: returned principal/actor must equal the
+/// requested pair whole — substring matching would let C-1 match
+/// C-10 and a requested principal match a longer principal
+/// containing it as a prefix.
+fn binding_matches(returned_principal: &str, returned_actor: &str, want_principal: &str, want_actor: &str) -> bool {
+    returned_principal == want_principal && returned_actor == want_actor
+}
+
 fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     if allowed.contains(&short) {
         Ok(())
@@ -556,11 +564,11 @@ async fn main() -> Result<()> {
                     SYSTEM_PRINCIPAL,
                 )
                 .await?;
-            // Read-back: the returned binding must name the requested
-            // principal and actor, not merely echo request values.
-            let binding_debug = format!("{binding:?}");
-            if !binding_debug.contains(&principal_id(&short)) || !binding_debug.contains(&actor) {
-                bail!("created binding does not match requested {} -> actor {actor}: {binding_debug}", principal_id(&short));
+            // Read-back: compare binding fields exactly (fields, not
+            // Debug substrings — C-1 must not match C-10, nor a
+            // requested principal a longer principal containing it).
+            if !binding_matches(&binding.principal_id, &binding.actor_key, &principal_id(&short), &actor) {
+                bail!("created binding does not match requested {} -> actor {actor}: {binding:?}", principal_id(&short));
             }
             println!(
                 "binding created: {} -> actor {} (binding id {})",

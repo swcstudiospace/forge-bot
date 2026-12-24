@@ -182,7 +182,12 @@ class OffCorpusLoadTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rh.load_off_corpus(os.path.join(d, "absent.json"))
             # Unconfigured default absent (no env override): empty.
-            with mock.patch.dict(os.environ, {}, clear=True):
+            # Point the import-captured default at the temp dir too,
+            # or a real ~/.forge/local-memory.json on this machine
+            # would make the empty-default assertion fail ambiently.
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(rh, "DEFAULT_OFF_CORPUS_PATH",
+                                   rh.Path(d) / "no-default.json"):
                 self.assertEqual(rh.load_off_corpus(), [])
             present = os.path.join(d, "corpus.json")
             with open(present, "w") as fh:

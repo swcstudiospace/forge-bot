@@ -64,6 +64,12 @@ safe (funds unspent), never silently.
    `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
 2. Ove provides **his ICP principal** (from his NNS/wallet) to set as
    sole controller.
+3. Coordinator's `icp-cli` is **exactly 1.11.0** (the pinned build);
+   `deploy-mainnet.sh` exits 4 otherwise (after the balance check and build).
+4. Coordinator sets **`ICP_CONTROLLER_SOLE_VERIFIED=1`** after verifying
+   in icp-cli 1.11.0's docs/source that `--controller` is the SOLE
+   controller (replacing, not supplementing, the Forge caller);
+   the script exits 4 without this attestation.
 
 On both landing, the coordinator runs `deploy-mainnet.sh`, receipts
 the mainnet verification drill, and the 30-day shadow pilot clock

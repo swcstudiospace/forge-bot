@@ -52,6 +52,14 @@ REPO_ROOT=$(dirname "$SCRIPT_DIR")
 if ! command -v realpath >/dev/null 2>&1; then
   echo "ERROR: realpath is required to canonicalise FORGE_NEXUS_DB/FORGE_NEXUS_LOG before the wipe; refusing to run with textual-only path checks" >&2; exit 1
 fi
+# Absoluteness MUST be checked before realpath -m: canonicalising a
+# relative override first would silently resolve it against the
+# invocation cwd, making the /* checks below unreachable for it and
+# the rm -rf target cwd-dependent.
+case $D in
+  /*) ;;
+  *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
+esac
 if [ -n "$D" ]; then D=$(realpath -m "$D"); fi
 SCRIPT_DIR=$(realpath -m "$SCRIPT_DIR")
 REPO_ROOT=$(realpath -m "$REPO_ROOT")
@@ -59,6 +67,10 @@ HOME=$(realpath -m "$HOME")
 if [ -z "$LOG" ]; then
   echo "ERROR: FORGE_NEXUS_LOG must be a non-empty path" >&2; exit 1
 fi
+case $LOG in
+  /*) ;;
+  *) echo "ERROR: FORGE_NEXUS_LOG must be a non-empty absolute path (got: $LOG)" >&2; exit 1 ;;
+esac
 LOG=$(realpath -m "$LOG")
 case $D in
   /*) ;;

@@ -16,6 +16,13 @@
 #      (OVE_IDENTITY=<name>; verified pre-spend to match OVE_PRINCIPAL)
 #      or, when OVE_IDENTITY is unset, by Ove himself afterwards from
 #      the handoff commands this script prints. Forge never installs.
+#   3. icp-cli is exactly 1.11.0 (the pinned build whose
+#      --controller semantics were attested; the script exits 4
+#      otherwise, after the balance check and build).
+#   4. ICP_CONTROLLER_SOLE_VERIFIED=1, attesting that icp-cli
+#      1.11.0's --controller makes Ove the SOLE controller
+#      (replacing, not supplementing, the Forge caller) — verified
+#      in that version's docs/source; the script exits 4 without it.
 #
 # What it does:
 #   - Verifies the ledger balance of Forge's account ON THE LEDGER
@@ -354,7 +361,11 @@ echo "create reply: $CREATE_OUT"
 # `canister_id`/`canisterId` JSON field): the first principal-shaped
 # token anywhere in the reply could be an earlier controller/warning
 # principal, and verify/install/delete would then target it instead.
-CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -iE 'canister[ _-]?id' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
+# Anchor to the text AFTER the label: on a compact one-line JSON reply
+# an earlier principal (e.g. the controller) can precede the label on
+# the same line, so strip everything through the label plus its
+# separator (`:`, `":"`, `=`, spaces) before extracting.
+CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -iE 'canister[ _-]?id' | sed -E 's/^.*[Cc][Aa][Nn][Ii][Ss][Tt][Ee][Rr][ _-]?[Ii][Dd][^[:alnum:]]*//' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
 if [ -z "${CANISTER_ID:-}" ]; then
   # Detached create may print just the bare canister id on its own
   # line (no `canister id` label): accept it only when the whole
