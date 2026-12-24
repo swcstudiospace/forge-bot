@@ -343,12 +343,13 @@ defmodule Wanda.Session do
 
   # What a model or a hook wrote can be past the core's limits, such as arguments nested too deep.
   # The core changes nothing when it refuses, so the step is answered as failed.
-  defp refused(state, "model.done", _body, reason, events) do
+  defp refused(state, "model.done", _reply, reason, events) do
     Logger.warning("session #{state.id}: the core refused the model's reply: #{reason}")
     drive(%{state | reply: nil}, [{"model.error", %{}} | events])
   end
 
-  defp refused(state, "hook.result", body, _reason, events) do
+  defp refused(state, "hook.result", body, reason, events) do
+    Logger.warning("session #{state.id}: the core refused a hook's answer: #{reason}")
     stop = body |> Map.take(["id"]) |> Map.put("stop", true)
     drive(state, [{"hook.result", stop} | events])
   end

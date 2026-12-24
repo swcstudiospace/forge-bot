@@ -40,9 +40,9 @@ pub enum Verdict {
 }
 
 /// Decides one edit of a file of `total` lines. `shown` is the runs of lines that the model was
-/// shown, in order and without overlap, and `edits` is the parts of the edit in the order of the
-/// file. A part is accepted only if the runs hold every line that it replaces. An insertion needs
-/// the line before it, or the first line, to have been shown.
+/// shown, best in order and joined (any order gives the same verdict), and `edits` is the parts of
+/// the edit in the order of the file. A part is accepted only if the runs hold every line that it
+/// replaces. An insertion needs the line before it, or the first line, to have been shown.
 pub fn check(total: u64, shown: &[Span], edits: &[Span]) -> Verdict {
     if edits.is_empty() {
         return Verdict::Refused { why: Why::NoEdits, edit: 0, line: 0 };
@@ -88,11 +88,19 @@ fn unseen(total: u64, shown: &[Span], edit: Span) -> Option<u64> {
         let anchor = edit.start.saturating_sub(1);
         (anchor, anchor.saturating_add(1))
     };
-    // Runs that touch are walked through, so the line that is named is one that was not shown.
+    // Runs that touch or overlap are walked through in any order, so the line that is named is one
+    // that was not shown. Each pass but the last gets past a run, so one more than there are is
+    // enough, and runs in order need two.
     let mut at = start;
-    for &span in shown {
-        if span.start <= at && at < span.end {
-            at = span.end;
+    for _pass in 0..=shown.len() {
+        let before = at;
+        for &span in shown {
+            if span.start <= at && at < span.end {
+                at = span.end;
+            }
+        }
+        if at == before || at >= end {
+            break;
         }
     }
     if at < end { Some(at) } else { None }

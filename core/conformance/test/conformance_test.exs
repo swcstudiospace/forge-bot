@@ -297,8 +297,8 @@ defmodule Wanda.ConformanceTest do
         # No other append may intervene: the nearest append before the wrong ack must still
         # be the pending one, not one superseded by a later append that was never acked.
         other_append_between? =
-          Enum.any?(between(steps, append_at + 1, at - 1), fn {_event, out} ->
-            effects([{nil, out}], "journal.append") != []
+          Enum.any?(between(steps, append_at + 1, at - 1), fn {_event, answers} ->
+            effects([{nil, answers}], "journal.append") != []
           end)
 
         # Everything after the pending append and before the correct ack's own step,
@@ -344,7 +344,7 @@ defmodule Wanda.ConformanceTest do
              index > tool_at and event["type"] == "tool.result" and
                event["body"]["id"] in exec_ids
            end),
-         input <-
+         {input, _answers} <-
            between(steps, tool_at + 1, (result_at || tool_at + 1) - 1)
            |> Enum.find(&match?({%{"type" => "input"}, _}, &1)) do
       journalled = rows(Enum.drop(steps, tool_at))
@@ -355,8 +355,7 @@ defmodule Wanda.ConformanceTest do
       input_row_at =
         Enum.find_index(
           journalled,
-          &(&1["row"] == "input" and
-              &1["id"] == input |> elem(0) |> Map.get("body") |> Map.get("id"))
+          &(&1["row"] == "input" and &1["id"] == input["body"]["id"])
         )
 
       not is_nil(result_at) and not is_nil(result_row_at) and not is_nil(input_row_at) and
