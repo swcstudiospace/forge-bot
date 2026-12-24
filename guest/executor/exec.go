@@ -243,7 +243,7 @@ func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
 		// cannot wait without reaping: cleaning up late is better than not at all, by the number
 		// only while no other process has taken it.
 		p.mu.Lock()
-		p.reaped = true
+		p.reaped = true // a cancel from here on does nothing
 		p.mu.Unlock()
 		if errors.Is(syscall.Kill(leader, 0), syscall.ESRCH) {
 			_ = killAll(leader, p.mark)
