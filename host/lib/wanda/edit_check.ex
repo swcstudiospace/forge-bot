@@ -26,23 +26,33 @@ defmodule Wanda.EditCheck do
   @spec check(Wanda.Core.command(), non_neg_integer(), [span()], [span()]) ::
           :ok | {:refused, refusal()} | {:error, term()}
   def check(command, lines, shown, edits) do
-    deadline = System.monotonic_time(:millisecond) + @timeout
+    # A holder takes no second slot: a nested check from a process already holding one
+    # would otherwise take another (up to the bound) instead of failing at once.
+    if Process.get({__MODULE__, :slot}) do
+      {:error, :timeout}
+    else
+      deadline = System.monotonic_time(:millisecond) + @timeout
 
-    case take_slot(deadline, 1) do
-      nil ->
-        {:error, :timeout}
+      case take_slot(deadline, 1) do
+        nil ->
+          {:error, :timeout}
 
-      lock ->
-        try do
-          # The slot wait and the core's answer share the one deadline.
-          ask(command, lines, shown, edits, max(deadline - System.monotonic_time(:millisecond), 0))
-        after
+        lock ->
+          Process.put({__MODULE__, :slot}, lock)
+
           try do
-            :global.del_lock(lock, [node()])
-          catch
-            :exit, _reason -> :ok
+            # The slot wait and the core's answer share the one deadline.
+            ask(command, lines, shown, edits, max(deadline - System.monotonic_time(:millisecond), 0))
+          after
+            Process.delete({__MODULE__, :slot})
+
+            try do
+              :global.del_lock(lock, [node()])
+            catch
+              :exit, _reason -> :ok
+            end
           end
-        end
+      end
     end
   end
 

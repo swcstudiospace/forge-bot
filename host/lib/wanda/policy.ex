@@ -73,12 +73,21 @@ defmodule Wanda.Policy do
         for {level, message} <- problems -- Map.get(reported, source, []),
             do: Logger.log(level, message)
 
+        # A healthy source keeps no entry: storing `[]` for every distinct source would
+        # fill the bound with silence and reset it, re-logging staying problems.
         reported =
-          if map_size(reported) >= @reported_max and not is_map_key(reported, source),
-            do: %{},
-            else: reported
+          cond do
+            problems == [] ->
+              Map.delete(reported, source)
 
-        :persistent_term.put(key, Map.put(reported, source, problems))
+            map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
+              %{source => problems}
+
+            true ->
+              Map.put(reported, source, problems)
+          end
+
+        :persistent_term.put(key, reported)
       after
         :global.del_lock(lock, [node()])
       end

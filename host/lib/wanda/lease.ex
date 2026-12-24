@@ -97,7 +97,7 @@ defmodule Wanda.Lease do
       result
     end
   else
-    {:error, reason} when best_effort and reason in [:eacces, :eperm, :einval] -> :ok
+    {:error, reason} when best_effort and reason in [:eacces, :eperm, :einval, :enoent] -> :ok
     other -> other
   end
 

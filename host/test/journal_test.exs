@@ -142,6 +142,23 @@ defmodule Wanda.JournalTest do
     assert numbers(commits) == [1, 2, 3]
   end
 
+  test "a legacy frame after a new-format frame is refused, not reinterpreted", context do
+    context |> written(1) |> Journal.close()
+    file = Journal.path(context.dir)
+
+    payload =
+      JSON.encode!(%{"seq" => 1, "parent" => 0, "at" => 0, "entries" => [%{"n" => 2}]})
+
+    size = byte_size(payload)
+    legacy = [<<size::32, :erlang.crc32(payload)::32>>, payload]
+    File.write!(file, legacy, [:append])
+    damaged = File.read!(file)
+
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    assert Journal.read(context.dir) == {:error, :corrupt}
+    assert File.read!(file) == damaged
+  end
+
   test "a damaged length in the middle cuts nothing", context do
     context |> written(3) |> Journal.close()
     file = Journal.path(context.dir)

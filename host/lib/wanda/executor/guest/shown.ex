@@ -83,8 +83,11 @@ defmodule Wanda.Executor.Guest.Shown do
     with [%{"calls" => calls} | _] <- from_reply,
          {earlier, [_this | _]} <- Enum.split_while(calls, &(&1["id"] != id)) do
       # Only binary ids name a call: a missing id (nil) must never collide with another.
+      # Tool rows carry the call's id as `"id"` (`Wanda.Projection` takes it from the
+      # result row); `"call_id"` is kept for rows that spell it so. Only tool rows count.
       answered =
         for message <- since,
+            message["role"] == "tool",
             answered_id <- [message["id"], message["call_id"]],
             is_binary(answered_id),
             into: MapSet.new(),

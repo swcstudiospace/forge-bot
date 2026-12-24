@@ -16,7 +16,7 @@ defmodule Wanda.ToolLayerTest do
     def init(answer), do: {:ok, answer}
 
     @impl true
-    def handle_call({:request, op, fields}, {caller, _tag}, answer) do
+    def handle_call({:request, op, fields, _ref}, {caller, _tag}, answer) do
       id = "r#{System.unique_integer([:positive])}"
       {pieces, result} = answer.(op, fields)
 
@@ -74,7 +74,9 @@ defmodule Wanda.ToolLayerTest do
           "/.git",
           ".git%2fconfig",
           "%2525252egit/config",
-          "a/.git:stream"
+          "a/.git:stream",
+          ".git%3astream",
+          "a/.git%3a%73tream/config"
         ] do
       assert {:error, "nothing under .git" <> _} =
                run(guest, "write", %{"path" => path, "content" => "x"})
@@ -218,5 +220,27 @@ defmodule Wanda.ToolLayerTest do
     # Once the first has answered in the context, the second goes on from where it ended.
     answered = %{"role" => "tool", "id" => "c1", "name" => "job_poll", "content" => given}
     assert {:ok, %{"stdout_next" => _}} = look.(second, [reply, answered])
+  end
+
+  test "an older guest without offsets: a cut character is read again at the next look" do
+    guest =
+      guest(fn "job_wait", fields ->
+        if fields["stdout_from"] == 0 do
+          {[{"stdout", <<"caf", 0xC3>>}], {:ok, %{"state" => "running", "more" => false}}}
+        else
+          {[{"stdout", <<0xC3, 0xA9, "!">>}], {:ok, %{"state" => "exited", "more" => false}}}
+        end
+      end)
+
+    look = fn from ->
+      run(guest, "job_poll", %{"job" => "j"}, %{context: %{stdout: from, stderr: 0}})
+    end
+
+    # `live/1` stores the raw piece (cut bytes included), so the fallback offset is the
+    # raw count backed off by the cut byte: 4 - 1 = 3, and the next look re-reads it.
+    assert {:ok, %{"stdout" => "caf", "stdout_next" => 3}} = look.(0)
+    assert emitted() == [{"stdout", "caf"}]
+    assert {:ok, %{"stdout" => "é!", "stdout_next" => 6}} = look.(3)
+    assert emitted() == [{"stdout", "é!"}]
   end
 end

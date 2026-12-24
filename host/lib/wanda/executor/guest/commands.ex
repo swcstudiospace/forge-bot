@@ -193,7 +193,7 @@ defmodule Wanda.Executor.Guest.Commands do
   # `chunk/3` backs off a cut character from there; the cut bytes are part of the raw
   # bytes, so counting them again here would count them twice.
   defp raw_next(from, output, name) do
-    from + byte_size(IO.iodata_to_binary(output[name]))
+    from + byte_size(IO.iodata_to_binary(output[name] || []))
   end
 
   # Without `stdout_next` and `stderr_next`, so that it does not move where the next look starts.

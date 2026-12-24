@@ -134,9 +134,12 @@ defmodule Wanda.Journal do
   defp parse(<<>>, at, commits, _hint), do: {:ok, Enum.reverse(commits), at}
 
   # A whole frame is taken under either header, so a journal written before the length
-  # carried a checksum (and one appended to since) still opens. The format of the frames
-  # before a cut one only judges that cut: the bytes of a header a crash stopped halfway
-  # cannot prove which checksum they were leading up to.
+  # carried a checksum (and one appended to since) still opens. But a legacy header is
+  # never taken after a new-format frame, nor when the length's checksum claims the new
+  # format: a damaged new frame must be torn or corrupt, not reinterpreted as a legacy
+  # frame shifted by four bytes. The format of the frames before a cut one only judges
+  # that cut: the bytes of a header a crash stopped halfway cannot prove which checksum
+  # they were leading up to.
   defp parse(<<size::32, second::32, third::32, rest::binary>> = frame, at, commits, hint) do
     legacy_rest = <<third::32, rest::binary>>
 
@@ -154,7 +157,7 @@ defmodule Wanda.Journal do
               {:error, :corrupt} -> {:error, :corrupt}
             end
 
-          {_new, _new_whole, {:ok, payload, later}} ->
+          {false, _new_whole, {:ok, payload, later}} when hint != :new ->
             case decode(payload, length_of(commits)) do
               {:ok, commit} ->
                 parse(later, at + @legacy_header + size, [commit | commits], :legacy)
@@ -287,7 +290,7 @@ defmodule Wanda.Journal do
   end
 
   defp keep(file, bytes) do
-    with {:ok, fd} <- :file.open(file, [:append, :raw, :binary]) do
+    with {:ok, fd} <- :file.open(file, [:write, :raw, :binary]) do
       result = with :ok <- :file.write(fd, bytes), do: :file.datasync(fd)
       _ = :file.close(fd)
       result

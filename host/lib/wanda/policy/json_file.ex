@@ -28,13 +28,25 @@ defmodule Wanda.Policy.JsonFile do
   end
 
   # The cap holds for the bytes that are read: a file may grow after any look at its size.
+  # The path is looked at again after the read, so a file replaced by something that is not
+  # a regular file while it was read is not trusted. A replacement by a FIFO before the
+  # open would still block it; `Wanda.Policy.read/1` bounds that with its task timeout
+  # and denies every tool rather than hang the turn.
   defp read(path) do
     # `File.open/3` gives back what the reader returns: the text, `:eof` for an empty
     # file, or the reader's own `{:error, reason}` — and `{:error, reason}` itself when
     # the file cannot be opened at all.
-    case File.open(path, [:read, :binary], &IO.binread(&1, @max_bytes + 1)) do
-      text when is_binary(text) and byte_size(text) > @max_bytes -> {:error, :too_large}
-      text when is_binary(text) -> {:ok, text}
+    reader = fn fd ->
+      case IO.binread(fd, @max_bytes + 1) do
+        text when is_binary(text) -> {:read, text, File.stat(path)}
+        other -> other
+      end
+    end
+
+    case File.open(path, [:read, :binary], reader) do
+      {:read, text, _stat} when byte_size(text) > @max_bytes -> {:error, :too_large}
+      {:read, text, {:ok, %File.Stat{type: :regular}}} -> {:ok, text}
+      {:read, _text, _stat} -> {:error, :malformed}
       :eof -> {:ok, ""}
       {:error, reason} -> {:error, reason}
     end

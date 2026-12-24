@@ -497,9 +497,9 @@ defmodule Wanda.Executor.Guest.Files do
   # precedes a `:` names the file on a stream-spelling system (`a/.git:stream` is `.git`).
   defp git_name(name) do
     name
+    |> decoded()
     |> String.split(":", parts: 2)
     |> hd()
-    |> decoded()
     |> String.trim_trailing(" \t.")
     |> String.downcase(:ascii)
   end
