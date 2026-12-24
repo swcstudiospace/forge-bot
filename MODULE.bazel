@@ -29,6 +29,9 @@ go_sdk.download(
     version = "1.27.5",
 )
 
+# Runs go vet's analyzers as Go targets of this repository build, so a finding fails the build.
+go_sdk.nogo(nogo = "//guest:vet")
+
 beam_toolchain = use_repo_rule("//toolchain:beam.bzl", "beam_toolchain")
 
 beam_toolchain(name = "beam")
