@@ -273,9 +273,12 @@ defmodule Wanda.Session do
         refused(%{state | core: core}, type, body, reason, events)
 
       # A stray or late hook answer names no call the core is waiting for. The core changed
-      # nothing. If a hook is still pending, the core is in fact waiting for its answer, so it
-      # is sent again in the shape that point takes (pending is cleared first, so a second
-      # refusal drops rather than loops); with none pending, the answer is simply dropped.
+      # nothing. The answer is re-sent as a stop in the shape the pending point takes;
+      # `pending_hook` is kept (only `core` is updated) so that retry can carry the pending
+      # hook's id. It is dropped only when the retry already equals the refused body
+      # (`retry == body`), not because pending was cleared. With no hook pending,
+      # `refused_stop` can still build a retry carrying the body's id, so the answer is
+      # likewise dropped only in that `retry == body` case.
       {:ok, [%{type: "error", body: %{"reason" => "unknown_call"}}], core}
       when type == "hook.result" ->
         state = %{state | core: core}
