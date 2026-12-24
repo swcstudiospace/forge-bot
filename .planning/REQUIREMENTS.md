@@ -32,8 +32,8 @@
 
 ### Guest
 
-- [ ] **EXEC-01**: The executor answers every request with exactly one final frame and streams output as it arrives
-- [ ] **EXEC-02**: No request reads or writes outside its work tree, including through links
+- [x] **EXEC-01**: The executor answers every request with exactly one final frame and streams output as it arrives
+- [x] **EXEC-02**: No request reads or writes outside its work tree, including through links
 - [ ] **EXEC-03**: Each session's tools run in its own guest with no network unless granted
 - [ ] **EXEC-04**: The guest kernel is selected by configuration (Asterinas or Linux) with no code change
 
@@ -109,7 +109,7 @@
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Done |
-| EXEC-01, EXEC-02 | 7 | Pending |
+| EXEC-01, EXEC-02 | 7 | Done |
 | TOOL-01, TOOL-02, TOOL-03 | 8 | Pending |
 | TOOL-04, TOOL-05 | 9 | Pending |
 | EXEC-03, EXEC-04 | 10 | Pending |

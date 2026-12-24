@@ -2,7 +2,7 @@
 
 One bot that rebuilds Omega Prime from the ground up and merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. Rattle core, Erlang/OTP and Elixir host, Bazel, and a guest machine of its own for tool calls.
 
-**Status:** Phase 4, the core protocol: a Rattle core that reads and writes frames, and the host's end of its pipe. No agent logic yet.
+**Status:** Phase 7 of 25. A scripted session reads, edits and runs commands through the Rattle turn core, the Elixir host and its journal, and the Go executor, and survives being killed. There is no real model yet, and no guest machine: commands run on the host's own.
 
 ## Build and test
 
@@ -25,5 +25,6 @@ A pull request merges only with every check green and a Muse review of 5/5. Ever
 - [Specification](docs/SPEC.md)
 - [Core protocol](docs/PROTOCOL.md)
 - [The host: journal and recovery](docs/HOST.md)
+- [The executor protocol and tools](docs/EXECUTOR.md)
 - [Roadmap: 6 milestones, 25 phases](.planning/ROADMAP.md)
 - [Requirements](.planning/REQUIREMENTS.md)

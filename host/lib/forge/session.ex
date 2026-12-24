@@ -123,6 +123,14 @@ defmodule Forge.Session do
     {:noreply, state}
   end
 
+  def handle_info({:forge_output, pid, output}, state) do
+    # Only a call that is running now is passed on.
+    for {_ref, {:tool, id, %{pid: ^pid}}} <- state.tasks,
+        do: broadcast(state, {:output, id, output})
+
+    {:noreply, state}
+  end
+
   def handle_info(:stable, state) do
     state =
       if state.projection.failures > 0,
@@ -291,7 +299,14 @@ defmodule Forge.Session do
     state =
       Enum.reduce(calls, state, fn call, state ->
         request = request(call)
-        start_task(state, :tool, call["id"], fn -> executor.run(request, opts) end)
+        session = self()
+
+        emit = fn output ->
+          send(session, {:forge_output, self(), output})
+          :ok
+        end
+
+        start_task(state, :tool, call["id"], fn -> executor.run(request, emit, opts) end)
       end)
 
     {state, []}

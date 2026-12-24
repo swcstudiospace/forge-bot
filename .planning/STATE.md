@@ -16,16 +16,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-22)
 
 **Core value:** A session given to Forge is carried through to the end, on its own machine, surviving any crash without losing or repeating work.
-**Current focus:** Phase 7
+**Current focus:** Phase 8
 
 ## Current Position
 
-Phase: 7 of 25 (Guest executor and end to end)
+Phase: 8 of 25 (Coding tools)
 Plan: none yet
 Status: Ready to plan
-Last activity: 2026-12-24 — phase 6: sessions, their journal and recovery after a kill
+Last activity: 2026-12-24 — phase 7: the guest executor, and a session that reads, edits and runs commands
 
-Progress: [██░░░░░░░░] 16%
+Progress: [██░░░░░░░░] 20%
 
 ## Accumulated Context
 
@@ -43,5 +43,5 @@ See PROJECT.md Key Decisions.
 ## Session Continuity
 
 Last session: 2026-12-24
-Stopped at: phase 6 complete; phase 7 not planned
+Stopped at: phase 7 complete; phase 8 not planned
 Resume file: None

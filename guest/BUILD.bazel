@@ -1,0 +1,19 @@
+# Origin: forge
+load("@rules_go//go:def.bzl", "go_binary")
+
+# For the format check.
+exports_files(
+    ["main.go"],
+    visibility = ["//guest/executor:__pkg__"],
+)
+
+# Linked statically, so that it runs in a guest that holds nothing else.
+go_binary(
+    name = "forge-executor",
+    srcs = ["main.go"],
+    out = "forge-executor",
+    pure = "on",
+    static = "on",
+    visibility = ["//visibility:public"],
+    deps = ["//guest/executor"],
+)

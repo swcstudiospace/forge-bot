@@ -29,7 +29,7 @@ defmodule Forge.SessionTest.Executor do
   @behaviour Forge.Executor
 
   @impl true
-  def run(call, opts) do
+  def run(call, _emit, opts) do
     Agent.update(opts[:runs], &[call | &1])
 
     # What the journal held when the call started.
