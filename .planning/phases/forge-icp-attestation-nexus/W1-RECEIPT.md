@@ -54,6 +54,17 @@
 > pre-fix drill transcript do not prove it. W1 exit remains NOT
 > receipted and merge remains blocked as Phase-0/W1 proof until that
 > fresh-install re-drill is executed and receipted here.
+>
+> **Round-3 (F-57):** still NOT executed or receipted at reviewed HEAD
+> `9907695062540f0cbc4579de87f580abd82d1522` in this review-fix session
+> (no replica/network run available; shell execution disabled). Install
+> with explicit `(vec principal)` (incl. init candid-decode failures)
+> -> fail-closed empty allowlist -> `set_reviewer_allowed` -> submit ->
+> flush -> verify on a real replica remains unproven; host unit tests
+> and the historical pre-fix transcript do not prove the bootstrap path
+> this PR introduces. W1 exit remains NOT receipted and merge remains
+> blocked as Phase-0/W1 proof until that drill is executed and
+> receipted here. See `attestation/drill/findings-fresh-install.md`.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

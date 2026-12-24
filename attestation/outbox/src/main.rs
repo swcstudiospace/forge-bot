@@ -554,14 +554,22 @@ fn make_private(f: &std::fs::File) {
     let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
 }
 
-/// F-21: create-new private write (0600) for quarantine copies.
-fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+/// F-60: create a new private file O_EXCL|O_NOFOLLOW, so a pre-planted
+/// symlink/file at a predictable tmp path fails closed instead of being
+/// followed/truncated/chmodded through `make_private`.
+fn create_private_new_nofollow(path: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    Ok(std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?)
+}
+
+/// F-21: create-new private write (0600) for quarantine copies.
+fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = create_private_new_nofollow(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -806,12 +814,10 @@ fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) ->
             text.push('\n');
         }
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            // F-60: O_EXCL|O_NOFOLLOW via helper — even if the
+            // lock_token fallback made `tmp` predictable, a planted
+            // symlink now errors instead of being followed.
+            let mut f = create_private_new_nofollow(&tmp)?;
             make_private(&f);
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
@@ -2699,6 +2705,26 @@ mod tests {
         assert!(append_spill_entry(&dir, &entry).is_err(), "symlinked spill must be refused");
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me", "target must not be appended to");
         assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644, "target must not be chmodded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_create_new_nofollow_refuses_symlink() {
+        // F-60: pre-planted symlink at the tmp path must fail closed;
+        // its target is neither written nor chmodded.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("tmplink");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let tmp = dir.join("outbox.jsonl.tmp.planted");
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+        assert!(create_private_new_nofollow(&tmp).is_err(), "F-60: symlinked tmp must be refused (O_EXCL|O_NOFOLLOW)");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644);
+        // Existing regular file is likewise refused; fresh path is 0600-capable.
+        assert!(create_private_new_nofollow(&outside).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

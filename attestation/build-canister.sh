@@ -40,16 +40,32 @@ if [ -n "${RUSTUP_HOME:-}" ] && [ "$RUSTUP_HOME" != "${HOME}/.rustup" ]; then
   echo "build-canister.sh: RUSTUP_HOME outside the invoking user's home is refused; unset it and rebuild" >&2
   exit 1
 fi
-# F-42: refuse .cargo/config redirection (linker/rustc/rustflags/target)
-# in this tree or its parent — config files redirect cargo exactly like
-# the refused env vars above.
-for _cfg in ./.cargo/config ./.cargo/config.toml ../.cargo/config ../.cargo/config.toml; do
-  if [ -f "$_cfg" ] && grep -Eq '^[[:space:]]*(linker|rustc|rustflags|target)[[:space:]]*=' "$_cfg"; then
-    echo "build-canister.sh: $_cfg sets a linker/rustc/rustflags/target redirection; refusing to build (supply-chain risk)" >&2
+# F-42/F-58/F-59: refuse .cargo/config redirection
+# (linker/rustc/rustflags/target) everywhere Cargo reads it: every
+# ancestor of this tree up to /, plus $CARGO_HOME (default
+# $HOME/.cargo) — checking only ./ and ../ missed both.
+_refuse_cargo_config() {
+  if [ -f "$1" ] && grep -Eq '^[[:space:]]*((linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target)[[:space:]]*=|(build|target)[.][A-Za-z0-9_.-]*[[:space:]]*=)' "$1"; then
+    echo "build-canister.sh: $1 sets a linker/rustc/rustflags/target redirection; refusing to build (supply-chain risk)" >&2
     exit 1
   fi
+}
+_cargo_home="${CARGO_HOME:-${HOME:-}/.cargo}"
+for _cfg in "$_cargo_home/config" "$_cargo_home/config.toml"; do
+  _refuse_cargo_config "$_cfg"
 done
-unset _cfg
+_dir="$PWD"
+while :; do
+  for _cfg in "$_dir/.cargo/config" "$_dir/.cargo/config.toml"; do
+    _refuse_cargo_config "$_cfg"
+  done
+  if [ "$_dir" = "/" ]; then
+    break
+  fi
+  _dir="$(dirname "$_dir")"
+done
+unset _cfg _dir _cargo_home
+unset -f _refuse_cargo_config
 export CARGO_BUILD_TARGET=wasm32-unknown-unknown
 # F-42: resolved build tools must be absolute and outside this tree//tmp.
 for _tool in cargo rustc python3; do

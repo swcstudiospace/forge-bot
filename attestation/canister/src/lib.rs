@@ -2702,10 +2702,13 @@ fn expected_matches(target: &Attestation, log_index: u64, expected: &Attestation
         && target.repo == expected.repo
         && target.pr == expected.pr
         && target.commit_sha.eq_ignore_ascii_case(&expected.commit_sha)
-        // F-57: compare canonical principal forms so legacy variant
-        // spellings of the same principal still verify.
-        && canonical_principal(&target.reviewer_principal)
-            == canonical_principal(&expected.reviewer_principal)
+        // F-61: exact stored-spelling match (expected is normalized
+        // to canonical by callers), agreeing with binding_ok below —
+        // a legacy variant spelling fails here too, not only in
+        // binding/recompute, so full verification is not
+        // spelling-dependent beyond the documented fail-closed rule.
+        && target.reviewer_principal == canonical_principal(&expected.reviewer_principal)
+        && target.reviewer_principal == canonical_principal(&target.reviewer_principal)
         && target.score == expected.score
         && target.verdict == expected.verdict
         && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
@@ -2974,6 +2977,12 @@ mod tests {
         legacy.reviewer_principal = variant;
         assert!(!binding_ok(&legacy), "non-canonical spelling must not bind");
         assert!(recompute_entry(&legacy, &genesis_root()).is_none());
+        // F-61: expected_matches must agree with binding_ok — variant
+        // spelling fails the full-field check itself, canonical passes.
+        let mut exp = sample();
+        normalize_input(&mut exp);
+        assert!(!expected_matches(&legacy, 0, &exp), "F-61: variant spelling must fail expected_matches");
+        assert!(expected_matches(&record_at(0, 100, genesis_root()), 0, &exp));
         let canonical_entry = record_at(0, 100, genesis_root());
         assert!(binding_ok(&canonical_entry));
         // F-45: structured result path — delisted reviewer is an
