@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Origin: forge
 """Recall on/off measurement harness — Forge x ICP programme, W2.
 
 Scenario: a reviewer is about to review a change touching `canonical_order`

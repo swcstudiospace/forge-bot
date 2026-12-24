@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Origin: forge
 """Focused regression checks for recall_harness (F-10, F-15).
 
 Run: python3 -m unittest test_recall_harness -v   (from nexus-host/)
@@ -66,6 +67,7 @@ class StructuralHitTests(unittest.TestCase):
         from contextlib import redirect_stdout
         with tempfile.NamedTemporaryFile("w", delete=False) as fh:
             fh.write("k"); path = fh.name
+        os.chmod(path, 0o600)
         try:
             argv = ["recall_harness.py", "--key-file", path]
             for bad in ([], "x", 42, None):
@@ -74,8 +76,9 @@ class StructuralHitTests(unittest.TestCase):
                 with mock.patch.object(rh, "kip", return_value=bad), \
                      mock.patch.object(rh, "load_off_corpus", return_value=[]), \
                      mock.patch("sys.argv", argv), \
-                     redirect_stdout(io.StringIO()):
+                     redirect_stdout(io.StringIO()) as out:
                     self.assertEqual(rh.main(), 1, repr(bad))
+                self.assertIn("malformed /kip response", out.getvalue())
         finally:
             os.unlink(path)
 
@@ -152,9 +155,9 @@ class KipErrorTests(unittest.TestCase):
 
 class UrlAndKeyGuardTests(unittest.TestCase):
     def test_validate_url_refuses_cleartext_nonlocal_and_bad_schemes(self):
-        for bad in ["http://203.0.113.9:8094", "http://forge.example:8094",
+        for bad in ["http://nexus.example:8094", "http://forge.example:8094",
                     "https://forge.example:8094",
-                    "https://203.0.113.9:8094",
+                    "https://nexus.example:8094",
                     "http://user:pass@127.0.0.1:8094",
                     "ftp://127.0.0.1:8094", "127.0.0.1:8094"]:
             with self.assertRaises(ValueError, msg=bad):
@@ -163,7 +166,7 @@ class UrlAndKeyGuardTests(unittest.TestCase):
                    "https://127.0.0.1:8094", "https://[::1]:8094"]:
             rh.validate_url(ok)
         with self.assertRaises(ValueError):
-            rh.kip("http://203.0.113.9:8094", "k", "FIND(?p.id) WHERE {}")
+            rh.kip("http://nexus.example:8094", "k", "FIND(?p.id) WHERE {}")
 
     def test_non_utf8_key_file_is_fail_not_traceback(self):
         # F-92: a non-UTF-8 key file raises UnicodeDecodeError (not

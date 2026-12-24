@@ -15,7 +15,7 @@ himself from the script's handoff commands; see THE SWITCH).
 - ICP ledger account (legacy AccountIdentifier, canonical ic-agent
   algorithm — SHA-256 domain "account-id" over principal + zero
   subaccount, CRC32-prefixed):
-  `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
+  `1da4e8cb7e5731677fc145d78272c1218dc7dd5cea9e85dd6f449b7dad43e080`
 - Key custody: secp256k1 PEM held outside any repo (0600) on the
   coordinator host; imported into icp-cli as identity
   `forge-mainnet`, which is never a canister controller.
@@ -33,18 +33,14 @@ SHA-224(SPKI)‖0x02 (spike: `t2ikl-…`). W1's certified drill results are
 unaffected (verification is over entry hashes); only the identity
 label was imprecise. Mainnet values above use the authoritative form.
 
-### Reconciled account-id note
+### Account-id correction
 
-`icp identity account-id` (icp-cli 1.11.0) displays the same canonical
-truncated identifier (`1da4e8cb…`, 32 bytes) reconciled here: the
-earlier 36-byte form kept the CRC32 over the full 32-byte hash, whereas
-the canonical AccountIdentifier is CRC32 over the truncated 28-byte
-hash followed by that truncated hash (64 hex chars) — recomputing the
-CRC32 over the truncated hash yields the `1da4e8cb` prefix icp-cli
-shows. The deploy script therefore checks the legacy account's balance
-**on the ledger canister itself** before any spend and refuses below
-threshold — ground truth governs, and a wrong destination would fail
-safe (funds unspent), never silently.
+An earlier version of this record and of `deploy-mainnet.sh` gave a different
+account string (same `1da4e8cb` prefix, wrong remainder; its CRC32 does not
+match). **Do not send funds to it.** The account above is what
+`icp identity account-id` (icp-cli 1.11.0) reports for `forge-mainnet` and what
+SHA-224 derivation from the principal gives; the script refuses unless they
+agree, and `test-deploy-parsers.sh` re-derives it.
 
 ## Deployment artefacts
 
@@ -66,7 +62,7 @@ safe (funds unspent), never silently.
 ## THE SWITCH (owner-only, D1 + D3)
 
 1. Ove sends **3 ICP** to
-   `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
+   `1da4e8cb7e5731677fc145d78272c1218dc7dd5cea9e85dd6f449b7dad43e080`
 2. Ove provides **his ICP principal** (from his NNS/wallet) to set as
    sole controller.
 3. Coordinator's `icp-cli` is **exactly 1.11.0** (the pinned build);

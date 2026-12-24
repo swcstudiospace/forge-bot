@@ -1,10 +1,11 @@
 #!/bin/bash
+# Origin: forge
 # Forge x ICP — W3 mainnet deployment of the attestation canister.
 #
 # Preconditions (ALL must hold; the script refuses otherwise):
 #   1. Ove has funded Forge's ICP ledger account (the D1 owner act):
 #        account (legacy AccountIdentifier, ic-agent canonical):
-#          1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f
+#          1da4e8cb7e5731677fc145d78272c1218dc7dd5cea9e85dd6f449b7dad43e080
 #        belonging to Forge principal
 #          6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe
 #      Recommended funding: 3 ICP (creation converts ~2 ICP via CMC at
@@ -39,7 +40,7 @@
 set -euo pipefail
 
 FORGE_PRINCIPAL="6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe"
-FORGE_ACCOUNT="1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f"
+FORGE_ACCOUNT="1da4e8cb7e5731677fc145d78272c1218dc7dd5cea9e85dd6f449b7dad43e080"
 LEDGER="ryjl3-tyaaa-aaaaa-aaaba-cai"
 ICP_CLI="${ICP_CLI:-$HOME/bin/icp}"
 cd "$(dirname "$0")"
@@ -48,7 +49,7 @@ cd "$(dirname "$0")"
 # decoded bytes are the big-endian CRC32 (IEEE) of the rest. Shape
 # alone (regex below) accepts checksum-invalid typos; verify the CRC.
 principal_crc_ok() {
-  local joined=${1//-/} acc=0 accbits=0 i c v byte crc=4294967295 n k c2 idx expected canon="" chunk pos
+  local joined=${1//-/} acc=0 accbits=0 i c v byte crc=4294967295 n k c2 idx expected canon="" chunk pos before
   local -a bytes=() table=()
   # RFC4648 base32 alphabet index (a=0..z=25, 2=26..7=31) by pure-bash
   # prefix length: locale-independent, unlike printf '%d' "'$c"
@@ -57,7 +58,8 @@ principal_crc_ok() {
   local alphabet="abcdefghijklmnopqrstuvwxyz234567"
   for ((i = 0; i < ${#joined}; i++)); do
     c=${joined:i:1}
-    v=${#alphabet%%"$c"*}
+    before=${alphabet%%"$c"*}
+    v=${#before}
     [ "$v" -lt 32 ] || return 1
     # Invariant: accbits < 8 here (loop below drains to <8 each
     # iteration), so accbits+5 < 13 and the mask cannot overflow.
@@ -189,27 +191,30 @@ parse_ledger_e8s() {
 icp_version_token() {
   local version=$1 token
   token=$(printf '%s\n' "$version" | grep -iE '\bicp\b' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
-  if [ -z "$token" ]; then
-    token=$(printf '%s\n' "$version" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
-  fi
   printf '%s' "$token"
 }
 
-# Extract the canister id from a create reply: only the text after an
-# explicit canister-id label (an earlier controller principal on the
-# same line must not win), or, for label-less --detached output, iff
-# the reply holds exactly one distinct CRC-valid principal token.
+# Extract the canister id from a create reply. A labelled id counts only when it
+# follows the label directly (a warning that mentions "canister id" and then another
+# principal must not win); label-less --detached output must hold exactly one
+# principal. Forge's and Ove's own principals are never the new canister.
 extract_canister_id() {
-  local out=$1 id ids n_ids
-  id=$(printf '%s\n' "$out" | grep -iE 'canister[ _-]?id' | sed -E 's/^.*[Cc][Aa][Nn][Ii][Ss][Tt][Ee][Rr][ _-]?[Ii][Dd][^[:alnum:]]*//' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
-  if [ -n "$id" ]; then
-    printf '%s' "$id"
-    return 0
+  local out=$1 principal='[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' ids
+  ids=$(printf '%s\n' "$out" | grep -oiE "canister[ _-]?id[\"']?[[:space:]]*[:=]?[[:space:]]*[\"']?$principal" | grep -oE "$principal\$" || true)
+  if [ -z "$ids" ]; then
+    ids=$(printf '%s\n' "$out" | grep -oE "$principal" || true)
   fi
-  ids=$(printf '%s\n' "$out" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done || true)
-  n_ids=$(printf '%s\n' "$ids" | grep -c . || true)
-  if [ "$n_ids" != "1" ]; then return 1; fi
+  ids=$(printf '%s\n' "$ids" | sort -u | grep -vxF -e "${FORGE_PRINCIPAL:-none}" -e "${OVE_PRINCIPAL:-none}" \
+    | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done || true)
+  if [ "$(printf '%s\n' "$ids" | grep -c . || true)" != "1" ]; then return 1; fi
   printf '%s' "$ids"
+}
+
+# A freshly installed canister holds no entries and the all-zero genesis root.
+fresh_canister_replies() {
+  local count=${1//[[:space:],]/} root=${2//[[:space:],]/} zeros
+  zeros=$(printf '%064d' 0)
+  [ "$count" = "(0:nat64)" ] && [ "$root" = "(\"$zeros\")" ]
 }
 
 verify_sole_controller() {
@@ -253,11 +258,10 @@ verify_sole_controller() {
       in_list=0; next
     }
     in_list && /^[^[:space:]]/ {in_list=0}
-  ' | grep -oE '([a-z2-7]{5}(-[a-z2-7]{5})*(-[a-z2-7]{1,5})?|[a-z2-7]{7,53})' || true)
-  # Exactly one controller token, and it must be a CRC-valid
-  # principal: grep -oE alone can match a truncated 7-53 char slice
-  # of a longer principal string, so validate every extracted token
-  # whole (canonical spelling + CRC) and refuse on any extra token.
+  ' | tr -s '[:space:],' '\n' | grep -E '[a-z2-7]{5}-|[a-z2-7]{7}' || true)
+  # Exactly one controller token, and it must be a CRC-valid principal. Whole
+  # words are checked, so a principal with anything glued to it is refused
+  # rather than cut down to a valid-looking slice.
   local _n=0 _tok
   for _tok in $controllers; do
     _n=$((_n + 1))
@@ -293,7 +297,7 @@ verify_sole_controller() {
 # one of its actual controllers.
 abort_unverified_controller() {
   echo "REFUSED: deleting unverified canister $CANISTER_ID (best-effort; converted ICP is not recoverable)." >&2
-  local deleted=1 candidate
+  local deleted=1 candidate _cand_principal
   local -a candidates=()
   if [ -n "${OVE_IDENTITY:-}" ]; then candidates+=("$OVE_IDENTITY"); fi
   candidates+=("forge-mainnet")
@@ -350,6 +354,13 @@ if [ "$ACTUAL" != "$FORGE_PRINCIPAL" ]; then
   exit 2
 fi
 echo "identity ok: $ACTUAL"
+# The funded account must be the one this identity spends from: a wrong
+# FORGE_ACCOUNT would send Ove's transfer, and check its balance, elsewhere.
+DERIVED_ACCOUNT=$("$ICP_CLI" identity account-id)
+if [ "$DERIVED_ACCOUNT" != "$FORGE_ACCOUNT" ]; then
+  echo "REFUSED: icp-cli derives account $DERIVED_ACCOUNT for this identity, not FORGE_ACCOUNT=$FORGE_ACCOUNT. Do not fund either until they agree." >&2
+  exit 2
+fi
 
 # If install will run via a local Ove identity, prove NOW (pre-spend)
 # that it exists and matches OVE_PRINCIPAL — discovering a mismatch
@@ -361,7 +372,10 @@ if [ -n "${OVE_IDENTITY:-}" ]; then
     echo "REFUSED: OVE_IDENTITY '$OVE_IDENTITY' is not an available icp-cli identity; install_code needs the sole controller (or unset OVE_IDENTITY for the Ove handoff path)." >&2
     exit 2
   fi
-  OVE_ACTUAL=$("$ICP_CLI" identity principal)
+  if ! OVE_ACTUAL=$("$ICP_CLI" identity principal); then
+    echo "REFUSED: could not read the principal of OVE_IDENTITY '$OVE_IDENTITY'." >&2
+    exit 2
+  fi
   "$ICP_CLI" identity default forge-mainnet >/dev/null
   if [ "$OVE_ACTUAL" != "$OVE_PRINCIPAL" ]; then
     echo "REFUSED: OVE_IDENTITY principal $OVE_ACTUAL != OVE_PRINCIPAL; install_code would be rejected by the sole controller." >&2
@@ -428,24 +442,20 @@ if [ "${ICP_CONTROLLER_SOLE_VERIFIED:-}" != "1" ]; then
   echo "REFUSED: set ICP_CONTROLLER_SOLE_VERIFIED=1 to attest you verified icp-cli 1.11.0 treats --controller as the SOLE controller (replacing, not supplementing, the Forge caller) in its docs/source for 1.11.0. --help presence does not prove this and post-create verification is too late to prevent the ~2 ICP spend." >&2
   exit 4
 fi
+# The create reply is the only record of the new canister id, so keep it on disk:
+# if parsing fails, the paid canister can still be found. Prove it is writable first.
+CREATE_LOG="${ICP_CREATE_LOG:-$HOME/forge-icp-stage/create-reply-$(date -u +%Y%m%dT%H%M%SZ).log}"
+mkdir -p "$(dirname "$CREATE_LOG")"
+: >> "$CREATE_LOG"
 # Create detached so install targets the verified new canister id, never a
 # name-resolved (possibly pre-existing, differently-controlled) canister.
 # No `|| true`: under set -e a failed create aborts here.
 CREATE_OUT=$("$ICP_CLI" canister create --network ic --detached \
   --controller "$OVE_PRINCIPAL" \
-  --with-icp 2)
-echo "create reply: $CREATE_OUT"
-# Parse only the explicit canister-id field/line of the pinned
-# icp-cli 1.11.0 create reply (e.g. `canister id: <id>` or a
-# `canister_id`/`canisterId` JSON field): the first principal-shaped
-# token anywhere in the reply could be an earlier controller/warning
-# principal, and verify/install/delete would then target it instead.
-# Anchor to the text AFTER the label: on a compact one-line JSON reply
-# an earlier principal (e.g. the controller) can precede the label on
-# the same line, so strip everything through the label plus its
-# separator (`:`, `":"`, `=`, spaces) before extracting.
+  --with-icp 2 | tee -a "$CREATE_LOG")
+echo "create reply (saved to $CREATE_LOG): $CREATE_OUT"
 if ! CANISTER_ID=$(extract_canister_id "$CREATE_OUT") || ! principal_crc_ok "$CANISTER_ID"; then
-  echo "REFUSED: could not parse a valid canister id from the create reply (explicit canister-id field, or a sole bare CRC-valid principal for --detached output); the created canister cannot be addressed by this script — record/delete it manually from the create reply above." >&2
+  echo "REFUSED: could not parse a valid canister id from the create reply (explicit canister-id field, or a sole bare CRC-valid principal for --detached output); the created canister cannot be addressed by this script — recover its id from $CREATE_LOG and delete or hand it to Ove manually." >&2
   exit 4
 fi
 echo "created canister: $CANISTER_ID"
@@ -473,6 +483,13 @@ fi
 require_sole_controller
 
 echo "--- smoke test ---"
-"$ICP_CLI" canister call --network ic "$CANISTER_ID" count '()'
-"$ICP_CLI" canister call --network ic "$CANISTER_ID" log_root '()'
+COUNT_REPLY=$("$ICP_CLI" canister call --network ic "$CANISTER_ID" count '()')
+ROOT_REPLY=$("$ICP_CLI" canister call --network ic "$CANISTER_ID" log_root '()')
+echo "count: $COUNT_REPLY"
+echo "log_root: $ROOT_REPLY"
+if ! fresh_canister_replies "$COUNT_REPLY" "$ROOT_REPLY"; then
+  echo "REFUSED: smoke test replies are not those of a fresh canister (count 0, all-zero root); canister $CANISTER_ID is left installed for inspection." >&2
+  exit 5
+fi
+echo "NOTE: Ove's key is still in this host's icp-cli store; remove it now: icp identity delete $OVE_IDENTITY"
 echo "DEPLOY DONE — canister id $CANISTER_ID; record it in the W3 receipt."

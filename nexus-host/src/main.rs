@@ -1,3 +1,4 @@
+// Origin: forge
 //! forge-nexus-host — pilot host tooling for the self-hosted Cognitive Nexus
 //! (Forge × ICP programme, W2). Governance (principals, grants, actor
 //! bindings) is a control plane reachable only from a host program, never
@@ -13,7 +14,7 @@
 //!       no ensure/read API can verify an existing grant's actions.
 //!   bind --db <path> --principal <forge|cosmo|ove> --actor <concept-id>
 //!       Bind a principal to its semantic actor Concept.
-//!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip>
+//!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip> [--params <p.json>]
 //!       Execute one KIP statement under the chosen session; print the
 //!       response status + first result as JSON. Exits non-zero unless
 //!       the response status is Succeeded.
@@ -47,29 +48,14 @@ fn principal_id(short: &str) -> String {
     format!("kip:principal:{short}")
 }
 
-/// True only for a positive "grant already present" duplicate error.
-/// Fail closed on negations ("does not exist", "not found") and on
-/// unrelated errors that merely contain "already" ("already locked").
-fn is_already_present_grant_error(msg_lower: &str) -> bool {
-    const NEGATIONS: &[&str] = &[
-        "does not exist",
-        "doesn't exist",
-        "not exist",
-        "no such",
-        "not found",
-        "already locked",
-        "locked",
-        "timeout",
-        "timed out",
-        "denied",
-        "invalid",
-    ];
-    if NEGATIONS.iter().any(|n| msg_lower.contains(n)) {
-        return false;
+/// The fixed pilot bindings created by `bind` (run-pilot.sh).
+fn pilot_actor(short: &str) -> Option<&'static str> {
+    match short {
+        "forge" => Some("C-1"),
+        "cosmo" => Some("C-2"),
+        "ove" => Some("C-3"),
+        _ => None,
     }
-    ["already exists", "already present", "duplicate grant", "duplicate"]
-        .iter()
-        .any(|p| msg_lower.contains(p))
 }
 
 /// Parse a --params file: it must be a JSON object. Any other valid
@@ -97,135 +83,28 @@ fn parse_params(
     }
 }
 
-/// Probe executes only operations[0]; reject multi-operation files
-/// instead of silently skipping every statement after the first.
-fn ensure_single_operation(count: usize) -> Result<()> {
-    if count == 1 {
-        Ok(())
-    } else {
-        bail!("probe expects exactly one KIP operation in --file, got {count}; split multi-statement files into single-operation probes")
-    }
-}
-
-/// Single-writer lock guard held across the DB open and for the
-/// host process's whole command. A bare exists() check before
-/// connect() is a check-then-open TOCTOU: a pilot server (or another
-/// host process) starting after the check would open the same DB
-/// concurrently. Acquiring the very lockfile the server uses with
-/// create_new (O_EXCL) is atomic — exactly one contender wins — and
-/// holding the created file (and its presence at the server's lock
-/// path) for the command's lifetime means a server starting later
-/// sees the held lock and refuses instead of opening concurrently.
-/// Removed on drop; a killed host leaves the file behind, which
-/// fails closed (a human must confirm the server is stopped and
-/// remove it) rather than silently allowing a concurrent open.
-struct HostWriterLock {
-    path: std::path::PathBuf,
-    _file: std::fs::File,
-}
-
-impl Drop for HostWriterLock {
-    fn drop(&mut self) {
-        // Only unlink our own lock: if the path was removed and
-        // recreated by a successor holder, its recorded pid is not
-        // ours and removing it would permit a concurrent DB open.
-        let ours = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|c| lock_owner_pid(&c));
-        if ours == Some(std::process::id()) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Host lockfiles carry a bare numeric pid (see below); anything else
-/// is foreign/server content whose owner cannot be proven stale.
-fn lock_owner_pid(content: &str) -> Option<u32> {
-    let t = content.trim();
-    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-        t.parse().ok()
-    } else {
-        None
-    }
-}
-
-/// Classify a `kill -0` result: success means alive; failure with
-/// EPERM (another uid's live pid) also means alive — only ESRCH-style
-/// failure (no /proc entry, no permission error) proves the pid dead.
-/// Mirrors run-pilot.sh's pid_provably_dead. Unknown spawn failures
-/// fail closed (alive) so a lock is never mislabelled stale.
-fn pid_alive_from(kill_success: bool, proc_exists: bool, stderr: &str) -> bool {
-    if kill_success || proc_exists {
-        return true;
-    }
-    stderr.contains("Operation not permitted")
-        || stderr.contains("Permission denied")
-        || stderr.contains("EPERM")
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    match std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-    {
-        Ok(out) => pid_alive_from(
-            out.status.success(),
-            std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            &String::from_utf8_lossy(&out.stderr),
-        ),
-        Err(_) => true,
-    }
-}
-
-fn acquire_host_writer_lock(db_path: &str) -> Result<HostWriterLock> {
-    let dir = std::path::Path::new(db_path);
-    std::fs::create_dir_all(dir)
+/// The pilot server holds an OS file lock on `.anda-nexus-writer.lock` until it exits.
+/// Taking the same lock keeps host and server out of one DB whichever starts first, and
+/// the kernel drops it when a holder dies, so there is never a stale lock to reclaim.
+/// The file itself stays: unlinking it would let a newcomer lock a different inode.
+fn acquire_host_writer_lock(db_path: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(db_path)
         .with_context(|| format!("could not create DB dir {db_path} to acquire writer lock"))?;
-    let lock_path = dir.join(".anda-nexus-writer.lock");
-    match std::fs::OpenOptions::new()
+    let lock_path = std::path::Path::new(db_path).join(".anda-nexus-writer.lock");
+    let lock = std::fs::File::options()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(&lock_path)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            let _ = writeln!(file, "{}", std::process::id());
-            Ok(HostWriterLock {
-                path: lock_path,
-                _file: file,
-            })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Distinguish a stale host-owned pid lock from a live
-            // server/other holder so the safe recovery is obvious:
-            // never blindly `rm` a lock that may belong to the live
-            // server. Only a dead host pid proves staleness.
-            let owner = std::fs::read_to_string(&lock_path)
-                .ok()
-                .and_then(|c| lock_owner_pid(&c));
-            bail!(match owner {
-                Some(pid) if pid_is_alive(pid) => format!(
-                    "refusing to open DB at {db_path}: {} held by live pid {pid} (forge-nexus-host or pilot server) — stop that process first; do not remove the lock while it is alive",
-                    lock_path.display()
-                ),
-                Some(pid) => format!(
-                    "refusing to open DB at {db_path}: {} is a stale forge-nexus-host lock (pid {pid} is not running; a killed host left it) — after confirming the pilot server is stopped, remove {} manually and retry",
-                    lock_path.display(),
-                    lock_path.display()
-                ),
-                None => format!(
-                    "refusing to open DB at {db_path}: {} present but carries no recognisable forge-nexus-host pid (pilot server lock or foreign content) — stop the pilot server first; only then remove {} manually if no server is running",
-                    lock_path.display(),
-                    lock_path.display()
-                ),
-            })
-        }
-        Err(e) => Err(e)
-            .with_context(|| format!("could not acquire writer lock {}", lock_path.display())),
-    }
+        .with_context(|| format!("could not open writer lock {}", lock_path.display()))?;
+    lock.try_lock().map_err(|err| {
+        anyhow::anyhow!(
+            "refusing to open DB at {db_path}: cannot lock {} ({err}); stop the pilot server or other host first",
+            lock_path.display()
+        )
+    })?;
+    Ok(lock)
 }
 
 /// Exact read-back match: returned principal/actor must equal the
@@ -244,11 +123,8 @@ fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     }
 }
 
-async fn connect(db_path: &str) -> Result<(HostWriterLock, CognitiveNexus)> {
-    // Atomically acquire the single-writer lock BEFORE opening and
-    // return its guard so the caller holds it for the whole command;
-    // a check-then-open with no lock held across the open would let
-    // a server starting after the check open the DB concurrently.
+async fn connect(db_path: &str) -> Result<(std::fs::File, CognitiveNexus)> {
+    // Lock before opening, and hand the lock to the caller for the whole command.
     let lock_guard = acquire_host_writer_lock(db_path)?;
     // Mirror anda_cognitive_nexus_server's storage stack exactly (its
     // main.rs build_object_store + DBConfig): a plain LocalFileSystem
@@ -256,8 +132,7 @@ async fn connect(db_path: &str) -> Result<(HostWriterLock, CognitiveNexus)> {
     // (capacity 100_000) with fsync, and configures the DB storage as
     // below. The host must open the DB the same way or bootstrap fails
     // and, worse, could diverge from the server's view of the data.
-    // The writer-lock guard acquired above and held by the caller
-    // (not lock: None below) is what enforces server-stopped.
+    // The file lock above (not `lock: None` below) is what keeps writers exclusive.
     let local = LocalFileSystem::new_with_prefix(db_path)?.with_fsync(true);
     let store = MetaStoreBuilder::new(local, 100_000).build();
     let db = AndaDB::connect(
@@ -277,9 +152,8 @@ async fn connect(db_path: &str) -> Result<(HostWriterLock, CognitiveNexus)> {
         },
     )
     .await?;
-    // Lock guard first in the tuple so callers bind it first and it
-    // drops last (reverse-declaration drop order): nexus/DB close
-    // before the writer lockfile is removed.
+    // Lock first in the tuple so callers bind it first and it drops last:
+    // the DB closes before the lock is released.
     Ok((lock_guard, CognitiveNexus::connect(Arc::new(db)).await?))
 }
 
@@ -322,68 +196,28 @@ fn validate_args(args: &[String]) -> Result<()> {
 }
 
 fn flag_value(args: &[String], name: &str) -> Result<Option<String>> {
+    // After this every known flag has a usable value and nothing else is present.
     validate_args(args)?;
+    let mut found = None;
     let mut i = 0;
-    let mut found: Option<String> = None;
     while i < args.len() {
-        let tok = &args[i];
-        if tok == name {
-            if found.is_some() {
+        let (flag, inline) = match args[i].split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (args[i].as_str(), None),
+        };
+        if KNOWN_FLAGS.contains(&flag) {
+            let value = match inline {
+                Some(value) => value,
+                None => {
+                    i += 1;
+                    args[i].as_str()
+                }
+            };
+            if flag == name && found.replace(value.to_string()).is_some() {
                 bail!("duplicate flag {name}");
             }
-            let v = args
-                .get(i + 1)
-                .with_context(|| format!("missing value for {name}"))?;
-            // Reject `--db --as forge`: the token after a flag must be
-            // its value, never another flag silently taken as the value.
-            if v.starts_with("--") {
-                bail!("missing value for {name} (next token {v:?} looks like a flag)");
-            }
-            found = Some(v.clone());
-            i += 2;
-            continue;
         }
-        if let Some(v) = tok.strip_prefix(&format!("{name}=")) {
-            if found.is_some() {
-                bail!("duplicate flag {name}");
-            }
-            if v.is_empty() {
-                bail!("missing value for {name} (--name= with empty value)");
-            }
-            // Same rule as the space form: a `--`-prefixed value is a
-            // missing value, never accepted via `=` while rejected spaced.
-            if v.starts_with("--") {
-                bail!("missing value for {name} (value {v:?} looks like a flag)");
-            }
-            found = Some(v.to_string());
-            i += 1;
-            continue;
-        }
-        if KNOWN_FLAGS.contains(&tok.as_str()) {
-            // A known flag skipped as another flag's name must still
-            // have a value token; a trailing valueless flag is an
-            // error, not silently "searched flag absent".
-            if i + 1 >= args.len() {
-                bail!("missing value for {tok}");
-            }
-            i += 2; // skip this flag and its value token
-        } else if KNOWN_FLAGS.iter().any(|k| tok.starts_with(&format!("{k}="))) {
-            // Another known flag in --name=value form: validate it
-            // like the searched flag's `=` form, then skip it.
-            let v = tok.splitn(2, '=').nth(1).unwrap_or("");
-            if v.is_empty() || v.starts_with("--") {
-                bail!("missing value for {tok:?} (empty or flag-like value)");
-            }
-            i += 1;
-        } else if tok.starts_with('-') {
-            // Unknown flag (e.g. a --paramsx/--dbb typo): fail closed
-            // instead of treating the intended flag as absent.
-            bail!("unknown flag {tok:?}; known flags are {}", KNOWN_FLAGS.join(", "));
-        } else if i == 0 {
-            i += 1; // command name (bootstrap|bind|probe)
-        } else {
-            bail!("unexpected positional argument {tok:?}");
-        }
+        i += 1;
     }
     Ok(found)
 }
@@ -396,21 +230,15 @@ fn optional_arg(args: &[String], name: &str) -> Result<Option<String>> {
     flag_value(args, name)
 }
 
-/// Pilot bindings created by `bind` (run-pilot.sh): forge=C-1,
-/// cosmo=C-2, ove=C-3. A copied --params file must not let one
-/// principal assert as another's actor; the governance API offers
-/// no binding-read to check against, so enforce the pilot binding
-/// for the named actor id when `--as` is not system.
-/// Pilot actor concept ids (forge=C-1, cosmo=C-2, ove=C-3). A
-/// statement may bind its target actor under any parameter name
-/// (:who, :actor_ref, ...), so the binding check walks the whole
-/// params tree: any string value or nested `id` naming a pilot
-/// actor concept other than `--as`'s own refuses (fail closed).
+/// A copied --params file must not let one principal assert as another's actor, and the
+/// governance API offers no binding read to check against, so the pilot bindings are
+/// enforced here. A statement may bind its actor under any parameter name (:who,
+/// :actor_ref, ...), so this walks the whole params tree. Case and padding are ignored.
 fn find_foreign_actor_binding(value: &serde_json::Value, expected: &str) -> Option<String> {
-    const ACTORS: [&str; 3] = ["C-1", "C-2", "C-3"];
     match value {
-        serde_json::Value::String(s) if ACTORS.contains(&s.as_str()) && s != expected => {
-            Some(s.clone())
+        serde_json::Value::String(s) => {
+            let id = s.trim().to_ascii_uppercase();
+            (["C-1", "C-2", "C-3"].contains(&id.as_str()) && id != expected).then_some(id)
         }
         serde_json::Value::Array(items) => items
             .iter()
@@ -422,38 +250,26 @@ fn find_foreign_actor_binding(value: &serde_json::Value, expected: &str) -> Opti
     }
 }
 
-/// Statement-literal foreign actor ids (`by: "C-2"` written directly
-/// in the .kip instead of via :parameter) bypass the params walk, so
-/// scan the statement text for whole-token C-1/C-2/C-3 references and
-/// refuse any other than `--as`'s own (system exempt). Whole-token:
-/// a neighbouring alphanumeric/`-`/`_` (C-10, xC-1) does not match.
+/// An actor id written literally in the .kip (`by: "C-2"`) skips the params walk, so
+/// scan the statement for whole-token C-1/C-2/C-3 references other than `--as`'s own
+/// (system exempt). This also refuses a mention inside a payload string: it fails closed
+/// rather than parse KIP here.
 fn validate_statement_actor(as_who: &str, statement: &str) -> Result<()> {
-    if as_who == "system" {
+    let Some(expected) = pilot_actor(as_who) else {
         return Ok(());
-    }
-    let expected = match as_who {
-        "forge" => "C-1",
-        "cosmo" => "C-2",
-        "ove" => "C-3",
-        _ => return Ok(()),
     };
+    let upper = statement.to_ascii_uppercase();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let bytes = upper.as_bytes();
     for foreign in ["C-1", "C-2", "C-3"] {
         if foreign == expected {
             continue;
         }
-        let bytes = statement.as_bytes();
-        let mut start = 0;
-        while let Some(rel) = statement[start..].find(foreign) {
-            let pos = start + rel;
+        for (pos, _) in upper.match_indices(foreign) {
             let end = pos + foreign.len();
-            let before_ok = pos == 0
-                || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'-' || bytes[pos - 1] == b'_');
-            let after_ok = end >= bytes.len()
-                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_');
-            if before_ok && after_ok {
+            if (pos == 0 || !is_word(bytes[pos - 1])) && (end >= bytes.len() || !is_word(bytes[end])) {
                 bail!("statement names foreign actor {foreign} which does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor");
             }
-            start = pos + 1;
         }
     }
     Ok(())
@@ -463,27 +279,20 @@ fn validate_params_actor(
     as_who: &str,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
-    if as_who == "system" {
+    let Some(expected) = pilot_actor(as_who) else {
         return Ok(());
-    }
-    let expected = match as_who {
-        "forge" => "C-1",
-        "cosmo" => "C-2",
-        "ove" => "C-3",
-        _ => return Ok(()),
     };
-    // Preserve the shape contract for the canonical "actor" key: a
-    // present-but-malformed actor is an error, never silently ignored.
+    // A present-but-malformed `actor` is an error, never silently ignored.
     if let Some(actor) = params.get("actor") {
         actor
             .get("id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("--params actor must be an object with a string id"))?;
     }
-    if let Some(foreign) = find_foreign_actor_binding(
-        &serde_json::Value::Object(params.clone()),
-        expected,
-    ) {
+    if let Some(foreign) = params
+        .values()
+        .find_map(|v| find_foreign_actor_binding(v, expected))
+    {
         bail!(
             "--params binds actor {foreign} which does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor"
         );
@@ -522,12 +331,9 @@ async fn main() -> Result<()> {
                     })
                     .await?;
                 println!("principal ensured: {pid} ({class})");
-                // No ensure_grant/read API is offered, so bootstrap is
-                // NOT idempotent for grants: an already-present grant
-                // fails closed below (its actions cannot be verified
-                // against PILOT_ACTIONS). Re-running bootstrap requires
-                // a fresh DB (as run-pilot.sh provides by wiping).
-                match nexus
+                // There is no ensure or read API for grants, so bootstrap needs a
+                // fresh DB (run-pilot.sh wipes it) and any grant error fails the run.
+                nexus
                     .governance()
                     .create_grant(
                         GrantDraft {
@@ -539,23 +345,8 @@ async fn main() -> Result<()> {
                         SYSTEM_PRINCIPAL,
                     )
                     .await
-                {
-                    Ok(_) => println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len()),
-                    Err(e) => {
-                        let msg = format!("{e:#}").to_lowercase();
-                        if is_already_present_grant_error(&msg) {
-                            // Fail closed: no pinned-rev API used here
-                            // exposes the existing grant, so its actions
-                            // cannot be verified against PILOT_ACTIONS.
-                            // Never report unverified success.
-                            bail!(
-                                "grant already present for {pid} but its actions could not be verified against PILOT_ACTIONS; refusing unverified success: {e:#}"
-                            );
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                }
+                    .with_context(|| format!("grant creation failed for {pid}"))?;
+                println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len());
             }
             Ok(())
         }
@@ -564,18 +355,11 @@ async fn main() -> Result<()> {
             let short = arg(&args, "--principal")?;
             validate_principal(&short, &["forge", "cosmo", "ove"], "--principal")?;
             let actor = arg(&args, "--actor")?;
-            // Pilot mapping is fixed (forge=C-1, cosmo=C-2, ove=C-3):
-            // refuse a mismatched/unknown actor before connecting, so
-            // an operator typo cannot silently bind a principal to
-            // another's actor concept if governance permits it.
-            let expected_actor = match short.as_str() {
-                "forge" => "C-1",
-                "cosmo" => "C-2",
-                "ove" => "C-3",
-                _ => unreachable!("validate_principal already restricted --principal"),
-            };
-            if actor != expected_actor {
-                bail!("--actor {actor:?} does not match the pilot binding for --principal {short} ({expected_actor}); refusing to bind a mismatched actor");
+            // Refuse before connecting, so an operator typo cannot bind a principal
+            // to another's actor concept if governance would permit it.
+            let expected_actor = pilot_actor(&short);
+            if expected_actor != Some(actor.as_str()) {
+                bail!("--actor {actor:?} does not match the pilot binding for --principal {short} ({expected_actor:?}); refusing to bind a mismatched actor");
             }
             let (_host_lock, nexus) = connect(&db).await?;
             let binding = nexus
@@ -598,7 +382,8 @@ async fn main() -> Result<()> {
             // Read-back: compare binding fields exactly (fields, not
             // Debug substrings — C-1 must not match C-10, nor a
             // requested principal a longer principal containing it).
-            if !binding_matches(&binding.principal_id, &binding.actor_key, &principal_id(&short), &actor) {
+            // `actor_ref` is the id as given; `actor_key` is a normalised endpoint key.
+            if !binding_matches(&binding.principal_id, &binding.actor_ref, &principal_id(&short), &actor) {
                 bail!("created binding does not match requested {} -> actor {actor}: {binding:?}", principal_id(&short));
             }
             println!(
@@ -629,38 +414,20 @@ async fn main() -> Result<()> {
                 validate_params_actor(&as_who, p)?;
             }
             validate_statement_actor(&as_who, &statement)?;
-            let parsed = anda_kip::parse_kip(&statement)?;
-            // Validate BOTH operation lists before connect/execute:
-            // parse_kip may normalise differently (comments-only or
-            // whitespace second statements) from Request::single's
-            // text-derived list, and the two can diverge. Execution
-            // indexes request.operations[0], so that vector must be
-            // checked too — and must carry the same single operation
-            // as the parsed tree — or an empty/divergent request
-            // would panic or execute the wrong operation.
-            ensure_single_operation(parsed.operations.len())?;
+            // One file is one command: parse_kip rejects trailing input, so a second
+            // statement fails here instead of being skipped.
+            let command = anda_kip::parse_kip(&statement)?;
             let mut request = anda_kip::Request::single(statement.as_str());
-            // Optional :name parameter bindings (already validated above).
-            if let Some(p) = params {
-                request.parameters = Some(p);
-            }
-            ensure_single_operation(request.operations.len())?;
-            // No Debug-string equality between the two trees: Debug
-            // output can reflect HashMap iteration order, so identical
-            // operations could spuriously diverge. Both lists are
-            // proven single-operation above, and execution below uses
-            // request.operations[0] consistently as `operation`.
+            request.parameters = params;
             let (_host_lock, nexus) = connect(&db).await?;
             let session = if as_who == "system" {
                 nexus.system_session()
             } else {
                 nexus.session(AuthContext::principal(&principal_id(&as_who)))
             };
-            let operation = request
-                .operations
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("probe request carries no operation"))?;
-            let response = session.execute(parsed, &request, operation).await;
+            let response = session
+                .execute(command, &request, &request.operations[0])
+                .await;
             println!("status: {:?}", response.status);
             match response.first_result() {
                 Some(v) => println!("{}", serde_json::to_string_pretty(v)?),
@@ -669,7 +436,7 @@ async fn main() -> Result<()> {
             // Typed variant check, not Debug-string comparison: a
             // rename/removal of Succeeded is a compile error here, and
             // any new status variant falls through to failure.
-            if !matches!(response.status, anda_kip::ResponseStatus::Succeeded) {
+            if !matches!(response.status, anda_kip::TopLevelStatus::Succeeded) {
                 bail!("probe failed with status {:?}: {:#?}", response.status, response.results);
             }
             Ok(())
@@ -684,26 +451,14 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_host_writer_lock, arg, ensure_single_operation,
-        is_already_present_grant_error, lock_owner_pid, optional_arg, parse_params, pid_alive_from,
-        validate_params_actor, validate_principal, validate_statement_actor,
+        acquire_host_writer_lock, arg, optional_arg, parse_params, validate_params_actor,
+        validate_principal, validate_statement_actor,
     };
 
     #[test]
-    fn grant_error_classification_is_fail_closed() {
-        assert!(is_already_present_grant_error("grant already exists"));
-        assert!(is_already_present_grant_error("duplicate grant"));
-        assert!(!is_already_present_grant_error("grant does not exist"));
-        assert!(!is_already_present_grant_error("principal not found"));
-        assert!(!is_already_present_grant_error("already locked"));
-        assert!(!is_already_present_grant_error("permission denied"));
-    }
-
-    #[test]
-    fn probe_requires_exactly_one_operation() {
-        assert!(ensure_single_operation(1).is_ok());
-        assert!(ensure_single_operation(0).is_err());
-        assert!(ensure_single_operation(2).is_err());
+    fn one_file_holds_exactly_one_command() {
+        assert!(anda_kip::parse_kip("DESCRIBE PROTOCOL").is_ok());
+        assert!(anda_kip::parse_kip("DESCRIBE PROTOCOL\nDESCRIBE PROTOCOL").is_err());
     }
 
     #[test]
@@ -743,19 +498,12 @@ mod tests {
         assert!(validate_statement_actor("cosmo", "x \"C-2\" y").is_ok());
         assert!(validate_statement_actor("system", "x \"C-2\" y").is_ok());
         assert!(validate_statement_actor("forge", "x C-10 y").is_ok());
-    }
-
-    #[test]
-    fn lock_owner_pid_parses_only_bare_host_pids() {
-        assert_eq!(lock_owner_pid("1234\n"), Some(1234));
-        assert_eq!(lock_owner_pid("1234 server"), None);
-        assert_eq!(lock_owner_pid(""), None);
-        assert_eq!(lock_owner_pid("server"), None);
+        assert!(validate_statement_actor("forge", "x \"c-2\" y").is_err());
     }
 
     #[test]
     fn params_actor_must_match_as_principal_binding() {
-        let p = |id: &str| parse_params(&format!(r#"{{"actor":{{"id":"{id}"}}}}"#, "p.json").unwrap();
+        let p = |id: &str| parse_params(&format!(r#"{{"actor":{{"id":"{id}"}}}}"#), "p.json").unwrap();
         assert!(validate_params_actor("forge", &p("C-1")).is_ok());
         assert!(validate_params_actor("forge", &p("C-2")).is_err());
         assert!(validate_params_actor("ove", &p("C-3")).is_ok());
@@ -769,18 +517,7 @@ mod tests {
         assert!(validate_params_actor("cosmo", &q(r#"{"wrap":[{"id":"C-1"}]}"#)).is_err());
         assert!(validate_params_actor("forge", &q(r#"{"who":{"id":"C-1"},"cls":{"id":"C-4"}}"#)).is_ok());
         assert!(validate_params_actor("forge", &q(r#"{"actor":"C-1"}"#)).is_err());
-    }
-
-    #[test]
-    fn pid_alive_distinguishes_eperm_from_esrch() {
-        // F-76: EPERM / a live /proc entry means another uid's live
-        // pid, never provably dead; only ESRCH-style failure is dead.
-        assert!(pid_alive_from(true, false, ""));
-        assert!(pid_alive_from(false, true, "kill: (1): No such process"));
-        assert!(pid_alive_from(false, false, "kill: (1): Operation not permitted"));
-        assert!(pid_alive_from(false, false, "EPERM"));
-        assert!(!pid_alive_from(false, false, "kill: (1): No such process"));
-        assert!(!pid_alive_from(false, false, ""));
+        assert!(validate_params_actor("forge", &q(r#"{"who":" c-2 "}"#)).is_err());
     }
 
     #[test]
@@ -811,63 +548,27 @@ mod tests {
     }
 
     #[test]
-    fn foreign_server_lockfile_content_blocks_acquire() {
-        // F-104: the real path's foreign/server-content branch (no
-        // recognisable host pid in the lockfile) must refuse.
-        let dir = temp_lock_dir("foreign");
-        std::fs::write(dir.join(".anda-nexus-writer.lock"), "server lock\n").unwrap();
-        match acquire_host_writer_lock(dir.to_str().unwrap()) {
-            Ok(_) => panic!("foreign lockfile content must block acquire"),
-            Err(e) => assert!(
-                format!("{e:#}").contains("no recognisable"),
-                "{e:#}"
-            ),
-        }
+    fn a_server_holding_the_lock_blocks_the_host_and_a_leftover_file_does_not() {
+        let dir = temp_lock_dir("server");
+        let path = dir.to_str().unwrap();
+        // What the pilot server does: open the file and hold an OS lock on it.
+        let server = std::fs::File::create(dir.join(".anda-nexus-writer.lock")).unwrap();
+        server.try_lock().unwrap();
+        assert!(acquire_host_writer_lock(path).is_err());
+        // A stopped or killed server leaves the file behind, unlocked.
+        drop(server);
+        assert!(acquire_host_writer_lock(path).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn stale_host_lockfile_content_blocks_acquire() {
-        // F-104: a dead host pid in the lockfile is the stale branch;
-        // it refuses with manual-removal guidance, never auto-removes.
-        let dir = temp_lock_dir("stale");
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        std::fs::write(
-            dir.join(".anda-nexus-writer.lock"),
-            format!("{pid}\n"),
-        )
-        .unwrap();
-        match acquire_host_writer_lock(dir.to_str().unwrap()) {
-            Ok(_) => panic!("stale lockfile content must block acquire"),
-            Err(e) => assert!(
-                format!("{e:#}").contains("stale forge-nexus-host lock"),
-                "{e:#}"
-            ),
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn host_writer_lock_is_exclusive_while_held_and_released_on_drop() {
-        let dir = std::env::temp_dir().join(format!(
-            "forge-nexus-host-acquire-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let path = dir.to_str().unwrap().to_string();
-        {
-            let _guard = acquire_host_writer_lock(&path).unwrap();
-            // A second contender (server or host) cannot also hold it.
-            assert!(acquire_host_writer_lock(&path).is_err());
-        }
-        // Drop released it: a fresh acquire succeeds.
-        let _guard = acquire_host_writer_lock(&path).unwrap();
-        drop(_guard);
+    fn host_writer_lock_keeps_a_later_server_out_until_dropped() {
+        let dir = temp_lock_dir("host");
+        let guard = acquire_host_writer_lock(dir.to_str().unwrap()).unwrap();
+        let server = std::fs::File::open(dir.join(".anda-nexus-writer.lock")).unwrap();
+        assert!(server.try_lock().is_err());
+        drop(guard);
+        assert!(server.try_lock().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

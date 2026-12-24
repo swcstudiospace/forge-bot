@@ -1,4 +1,5 @@
 #!/bin/bash
+# Origin: forge
 # Fixture tests for the security-critical parsers in deploy-mainnet.sh
 # (principal_crc_ok, ledger e8s, icp-cli version token, canister-id
 # extraction). Extracts the parser functions verbatim from
@@ -10,7 +11,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 PARSERS="$TMP_DIR/parsers.sh"
 : > "$PARSERS"
-for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id verify_sole_controller; do
+for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller; do
   awk -v fn="$fn" '
     $0 ~ ("^" fn "\\(\\)") { in_fn = 1 }
     in_fn { print }
@@ -19,6 +20,9 @@ for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_toke
 done
 # shellcheck disable=SC1090
 . "$PARSERS"
+for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller; do
+  declare -F "$fn" >/dev/null || { echo "FAIL: $fn not found in deploy-mainnet.sh" >&2; exit 1; }
+done
 
 fails=0
 check_eq() {
@@ -62,6 +66,19 @@ check_eq "version rc suffix kept" "1.11.0-rc1" "$(icp_version_token 'icp 1.11.0-
 check_eq "version 11.11.0 token" "11.11.0" "$(icp_version_token 'icp 11.11.0')"
 VERSION_FIXTURE=$(printf 'other tool 9.9.9\nicp version 1.11.0\n')
 check_eq "version anchored to icp line" "1.11.0" "$(icp_version_token "$VERSION_FIXTURE")"
+check_eq "version from another tool is ignored" "" "$(icp_version_token 'other 1.11.0')"
+
+# FORGE_ACCOUNT must be the ledger account of FORGE_PRINCIPAL:
+# CRC32(h) || h, h = SHA-224("\x0Aaccount-id" || principal || 32 zero bytes).
+DERIVED=$(python3 -I - "$FORGE_P" <<'EOS'
+import base64, hashlib, sys, zlib
+text = sys.argv[1].replace("-", "").upper()
+principal = base64.b32decode(text + "=" * (-len(text) % 8))[4:]
+digest = hashlib.sha224(b"\x0aaccount-id" + principal + bytes(32)).digest()
+print(zlib.crc32(digest).to_bytes(4, "big").hex() + digest.hex())
+EOS
+)
+check_eq "FORGE_ACCOUNT derives from FORGE_PRINCIPAL" "$DERIVED" "$(sed -n 's/^FORGE_ACCOUNT="\(.*\)"$/\1/p' deploy-mainnet.sh)"
 
 # extract_canister_id
 check_eq "canister id labelled" "$LEDGER_ID" "$(extract_canister_id "canister id: $LEDGER_ID")"
@@ -70,6 +87,14 @@ check_eq "canister id JSON after controller" "$LEDGER_ID" "$(extract_canister_id
 check_eq "canister id bare sole token" "$LEDGER_ID" "$(extract_canister_id "$LEDGER_ID")"
 check_fail "canister id bare two tokens" extract_canister_id "$LEDGER_ID $FORGE_P"
 check_fail "canister id empty reply" extract_canister_id ""
+check_eq "canister id skips a principal after a warning" "$LEDGER_ID" \
+  "$(extract_canister_id "$(printf 'warning: canister id lookup slow for %s\ncanister id: %s\n' "$FORGE_P" "$LEDGER_ID")")"
+
+# fresh_canister_replies
+ZERO_ROOT=$(printf '%064d' 0)
+check_ok "fresh replies accepted" fresh_canister_replies '(0 : nat64)' "(\"$ZERO_ROOT\")"
+check_fail "non-zero count refused" fresh_canister_replies '(10 : nat64)' "(\"$ZERO_ROOT\")"
+check_fail "non-genesis root refused" fresh_canister_replies '(0 : nat64)' "(\"${ZERO_ROOT%0}1\")"
 
 # verify_sole_controller against a stub icp-cli replaying a status fixture.
 cat > "$TMP_DIR/fake-icp" <<'EOS'
@@ -87,6 +112,9 @@ check_ok "sole controller inline header ignores indented lines" verify_sole_cont
 printf 'Controllers:\n  %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-two"
 export FAKE_STATUS_FILE="$TMP_DIR/status-two"
 check_fail "sole controller block with two controllers refused" verify_sole_controller
+printf 'Controller: %sABC\n' "$FORGE_P" > "$TMP_DIR/status-glued"
+export FAKE_STATUS_FILE="$TMP_DIR/status-glued"
+check_fail "sole controller with glued text refused" verify_sole_controller
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails fixture check(s) FAILED" >&2

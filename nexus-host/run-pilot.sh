@@ -1,4 +1,5 @@
 #!/bin/bash
+# Origin: forge
 # Forge x ICP W2 — Cognitive Nexus pilot bring-up, one clean pass.
 # Idempotent by construction: wipes the pilot DB and rebuilds it.
 # set -e/pipefail: any failed step (bootstrap, probe, bind, seed) aborts
@@ -167,193 +168,34 @@ check_home_path() {
 }
 check_home_path FORGE_NEXUS_DB "$D" 2
 check_home_path FORGE_NEXUS_LOG "$LOG" 2
+# Path rules cannot tell a pilot DB from any other folder, so only wipe one that is
+# absent, empty, or marked by an earlier run.
+MARKER=.forge-nexus-pilot-db
+if [ -d "$D" ] && [ ! -f "$D/$MARKER" ]; then
+  other=$(find "$D" -mindepth 1 -maxdepth 1 ! -name .anda-nexus-writer.lock -print -quit)
+  if [ -n "$other" ]; then
+    echo "ERROR: refusing to wipe $D: it is not empty and has no $MARKER marker. If it is a pilot DB, run: touch '$D/$MARKER'" >&2
+    exit 1
+  fi
+fi
 mkdir -p "$(dirname "$D")"
 
-# Atomic writer lock held for the whole wipe+bootstrap sequence
-# beside $D (not inside $D, so the wipe cannot delete it and each host
-# invocation still sees only the server lock). flock on an fd held for
-# the whole run is atomic and kernel-released on holder death, so no
-# stale-lock reclaim race exists: two starters cannot both acquire,
-# and a crashed holder never leaves a lock to race over. The lockfile
-# itself is deliberately left behind on release — unlinking a flock
-# file while/after holding it would let a new opener lock a fresh
-# inode concurrently. Falls back to mkdir only where flock is absent,
-# refusing (never racing to reclaim) a lock whose pid cannot be
-# proven dead-and-still-that-lockdir.
+# Both locks are flock(2) locks on an fd: atomic, and the kernel drops them when the
+# holder dies, so there is never a stale lock to reclaim. Neither file is unlinked,
+# which would let a newcomer lock a different inode. The writer lock sits beside $D,
+# keeps two run-pilot runs apart and is held to the end.
+command -v flock >/dev/null 2>&1 || { echo "ERROR: flock is required to lock the pilot DB" >&2; exit 1; }
 WRITER_LOCKFILE="$(dirname "$D")/.forge-nexus-host-writer.lock"
-WRITER_LOCKDIR="$(dirname "$D")/.forge-nexus-host-writer.lockdir"
-pid_provably_dead() {
-  # kill -0 fails with EPERM for a live pid owned by another uid as
-  # well as with ESRCH for a dead one; only treat the pid as dead
-  # when it is provably gone (no /proc/<pid> on Linux, else a
-  # non-EPERM kill error), never on EPERM alone.
-  local pid=$1 err
-  if kill -0 "$pid" 2>/dev/null; then return 1; fi
-  if [ -d /proc ]; then [ ! -e "/proc/$pid" ]; return; fi
-  err=$(kill -0 "$pid" 2>&1 >/dev/null || true)
-  case $err in
-    *"Operation not permitted"*|*"Permission denied"*|*"EPERM"*) return 1 ;;
-  esac
-  return 0
-}
-WRITER_LOCK_FD=""
-acquire_writer_lock() {
-  if command -v flock >/dev/null 2>&1; then
-    # Append mode, not >: truncating on open would erase the current
-    # holder's pid before the flock attempt, so a contender could
-    # never report who holds the lock. Truncate only once held.
-    # Dynamic {fd} allocation (not fixed fd 9): bash marks these
-    # close-on-exec, so host children spawned by the body do not
-    # inherit the lock fd / open file description.
-    exec {WRITER_LOCK_FD}>>"$WRITER_LOCKFILE"
-    if ! flock -n "$WRITER_LOCK_FD"; then
-      echo "ERROR: writer lock $WRITER_LOCKFILE held by pid $(cat "$WRITER_LOCKFILE" 2>/dev/null || echo '<unknown>') — another run-pilot/host run is active; stop it first" >&2
-      exec {WRITER_LOCK_FD}>&-; WRITER_LOCK_FD=""
-      return 1
-    fi
-    : > "$WRITER_LOCKFILE"
-    printf '%s\n' "$$" >&"$WRITER_LOCK_FD"
-    return 0
-  fi
-  local attempt pid trash reaped
-  for attempt in 1 2; do
-    if mkdir "$WRITER_LOCKDIR" 2>/dev/null; then
-      printf '%s\n' "$$" > "$WRITER_LOCKDIR/pid"; return 0
-    fi
-    pid=$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)
-    case $pid in
-      ''|*[!0-9]*) ;;
-      *) if pid_provably_dead "$pid"; then
-           # Reclaim by atomic rename to a unique trash path, then
-           # verify the renamed dir still carries the dead pid we
-           # targeted before deleting it. If it carries any other
-           # pid, a competing starter recreated the lockdir after
-           # our read: restore it (only into the still-absent
-           # lockdir) and refuse instead of deleting a live lock.
-           trash="$WRITER_LOCKDIR.reclaim.$$.$attempt"
-           if mv "$WRITER_LOCKDIR" "$trash" 2>/dev/null; then
-             reaped=$(cat "$trash/pid" 2>/dev/null || true)
-             if [ "$reaped" = "$pid" ]; then
-               rm -rf "$trash"; continue
-             fi
-             if [ ! -e "$WRITER_LOCKDIR" ]; then mv "$trash" "$WRITER_LOCKDIR" 2>/dev/null || true; fi
-           fi
-         fi ;;
-    esac
-    echo "ERROR: writer lock $WRITER_LOCKDIR held by pid ${pid:-<unknown>} — another run-pilot/host run is active; stop it first" >&2
-    return 1
-  done
-  echo "ERROR: could not acquire writer lock $WRITER_LOCKDIR" >&2; return 1
-}
-release_writer_lock() {
-  # The body below runs in a pipeline subshell (piped to tee), where
-  # SERVER_LOCK_HELD is its own copy; also reclaim a server lockfile
-  # carrying this script's own pid (written by acquire_server_lock).
-  local _spid=""
-  if [ -f "$D/.anda-nexus-writer.lock" ]; then
-    _spid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
-    if [ "$_spid" = "$$" ]; then rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true; fi
-  fi
-  if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
-    rm -f "$D/.anda-nexus-writer.lock" 2>/dev/null || true
-    SERVER_LOCK_HELD=0
-  fi
-  if [ -n "${WRITER_LOCK_FD:-}" ]; then
-    flock -u "$WRITER_LOCK_FD" 2>/dev/null || true
-    exec {WRITER_LOCK_FD}>&- 2>/dev/null || true
-    WRITER_LOCK_FD=""
-  elif ! command -v flock >/dev/null 2>&1 && [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
-    rm -rf "$WRITER_LOCKDIR"
-  fi
-}
-acquire_writer_lock
-trap release_writer_lock EXIT
-# Open (truncate) the log only now, after the writer lock: opening
-# it earlier let a run refused for a lock conflict destroy the
-# active run's log, and a mistyped override truncate an unrelated
-# writable file even though this run then refused to proceed.
+exec {WRITER_LOCK_FD}>>"$WRITER_LOCKFILE"
+if ! flock -n "$WRITER_LOCK_FD"; then
+  echo "ERROR: writer lock $WRITER_LOCKFILE is held: another run-pilot run is active; stop it first" >&2
+  exit 1
+fi
+# Open (truncate) the log only now, after the writer lock: opening it earlier let a run
+# refused for a lock conflict destroy the active run's log.
 mkdir -p "$(dirname "$LOG")"
-# No `exec > >(tee ...)`: process-substitution tee is async and can
-# lose the tail (and race lock release) at exit. The body runs as
-# run_pilot_body piped to tee below; bash waits for tee to flush
-# before the EXIT trap releases any lock.
-
-# The host must run only while the pilot server is stopped: the server
-# holds the single-writer lock (.anda-nexus-writer.lock) in $D, and
-# wiping/writing under a live server risks corruption or divergence.
-# Acquire that very lockfile atomically (create_new via noclobber)
-# BEFORE the wipe and hold it across it: a mere existence check
-# immediately before rm -rf is a check-then-delete race — a server
-# starting between check and wipe would have its lockfile and DB
-# deleted beneath it, and bootstrap's create_new would then succeed
-# concurrently on the same path. Holding the created lockfile across
-# the wipe excludes server startup for the whole check+wipe; it is
-# released immediately before bootstrap, whose own create_new in
-# connect() then re-acquires it atomically (a server winning that
-# instant makes bootstrap fail closed, never run concurrently).
-SERVER_LOCK_HELD=0
-acquire_server_lock() {
-  mkdir -p "$D"
-  local attempt pid trash reaped
-  for attempt in 1 2; do
-    if ( set -C; : > "$D/.anda-nexus-writer.lock" ) 2>/dev/null; then
-      printf '%s\n' "$$" > "$D/.anda-nexus-writer.lock"
-      SERVER_LOCK_HELD=1
-      return 0
-    fi
-    # Stale-lock recovery: a crashed holder (SIGKILL skips cleanup)
-    # leaves the pidfile behind. Reclaim only when the recorded pid
-    # is numeric and provably not running; a live pid (possibly a
-    # recycled unrelated process) or unrecognised content refuses.
-    pid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
-    case $pid in
-      ''|*[!0-9]*)
-        echo "ERROR: $D/.anda-nexus-writer.lock present with no recognisable pid (server lock or foreign content) — refusing to remove it; stop the pilot server, then remove the file manually only if no server is running" >&2
-        return 1 ;;
-    esac
-    if ! pid_provably_dead "$pid"; then
-      echo "ERROR: $D/.anda-nexus-writer.lock held by live pid $pid — pilot server appears running; stop it before re-running run-pilot.sh" >&2
-      return 1
-    fi
-    if [ "$attempt" = "2" ]; then
-      echo "ERROR: stale lock $D/.anda-nexus-writer.lock (dead pid $pid) reappeared after reclaim; refusing to proceed" >&2
-      return 1
-    fi
-    echo "WARNING: removing stale server lock $D/.anda-nexus-writer.lock — recorded pid $pid is not running (crashed holder)" >&2
-    # Reclaim by atomic rename to a unique trash path, then verify
-    # the renamed file still carries the dead pid we targeted before
-    # deleting it (as the writer-lockdir reclaim above). If it
-    # carries any other pid, a successor starter recreated the lock
-    # after our read: restore it (only into the still-absent lock
-    # path) and refuse instead of deleting a live successor's lock.
-    trash="$D/.anda-nexus-writer.lock.reclaim.$$.$attempt"
-    if mv "$D/.anda-nexus-writer.lock" "$trash" 2>/dev/null; then
-      reaped=$(tr -d '[:space:]' < "$trash" 2>/dev/null || true)
-      if [ "$reaped" = "$pid" ]; then
-        rm -f "$trash"; continue
-      fi
-      if [ ! -e "$D/.anda-nexus-writer.lock" ]; then mv "$trash" "$D/.anda-nexus-writer.lock" 2>/dev/null || true; fi
-      echo "ERROR: stale server lock $D/.anda-nexus-writer.lock changed during reclaim (reaped pid ${reaped:-<empty>}, expected dead pid $pid) — refusing to remove a possibly live successor lock; stop any server and re-run" >&2
-      return 1
-    fi
-  done
-  return 1
-}
-release_server_lock() {
-  # Pidfile fallback: the body runs in a pipeline subshell, so a
-  # caller in the parent shell sees its own SERVER_LOCK_HELD copy
-  # (still 0) while the subshell that acquired the lock set its
-  # copy to 1. The lockfile carries $$ (parent pid, unchanged in
-  # subshells), so reclaim by pid match when the flag is absent.
-  local _pid=""
-  if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
-    rm -f "$D/.anda-nexus-writer.lock"
-    SERVER_LOCK_HELD=0
-  elif [ -f "$D/.anda-nexus-writer.lock" ]; then
-    _pid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
-    if [ "$_pid" = "$$" ]; then rm -f "$D/.anda-nexus-writer.lock"; fi
-  fi
-}
+# No `exec > >(tee ...)`: process-substitution tee is async and can lose the tail at
+# exit. The body runs as run_pilot_body piped to tee below.
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so verify
 # each CREATE CONCEPT probe actually yielded its expected id before
@@ -441,13 +283,18 @@ EOF
 
 run_pilot_body() {
 echo "=== wipe + bootstrap ==="
-acquire_server_lock
-# Release in this (sub)shell, where SERVER_LOCK_HELD=1 is visible,
-# if the wipe below fails before the explicit release; the parent
-# EXIT trap only sees its own copy (0) and falls back to the pidfile.
-trap release_server_lock EXIT
-find "$D" -mindepth 1 -maxdepth 1 ! -name '.anda-nexus-writer.lock' -exec rm -rf -- {} +
-release_server_lock
+mkdir -p "$D"
+# The pilot server holds an OS lock on this file while it runs (and forge-nexus-host
+# takes the same one), so holding it across the wipe keeps both out.
+exec {SERVER_LOCK_FD}>>"$D/.anda-nexus-writer.lock"
+if ! flock -n "$SERVER_LOCK_FD"; then
+  echo "ERROR: $D/.anda-nexus-writer.lock is held: the pilot server appears to be running; stop it first" >&2
+  exit 1
+fi
+find "$D" -mindepth 1 -maxdepth 1 ! -name .anda-nexus-writer.lock ! -name "$MARKER" -exec rm -rf -- {} +
+: > "$D/$MARKER"
+# Released so bootstrap can take it; a server winning that instant makes bootstrap fail closed.
+exec {SERVER_LOCK_FD}>&-
 "$H" bootstrap --db "$D"
 
 echo "=== actor concepts ==="
