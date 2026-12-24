@@ -156,9 +156,32 @@ defmodule Wanda.Host do
          config = config!(host),
          :ok <- known(config, session),
          {:ok, warden} <- ensure(config, session) do
-      GenServer.call(warden, :revive, @wait_ms)
+      revive_call(warden)
     end
   end
+
+  # A warden still starting a long journal must not crash the reviving caller.
+  defp revive_call(warden) do
+    GenServer.call(warden, :revive, @wait_ms)
+  catch
+    :exit, _reason -> {:error, :restarting}
+  end
+
+  @doc false
+  # Re-resolved at each turn (see Wanda.Session): true unless a JsonFile policy now
+  # resolves inside the work tree (or not at all).
+  def policy_allowed?(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
+    case Map.fetch(config, :work_tree) do
+      :error -> not guest_executor?(config.executor)
+      {:ok, tree} ->
+        resolved_path = resolve(path)
+        resolved_tree = resolve(tree)
+        resolved_path != :unresolved and resolved_tree != :unresolved and
+          not inside?(resolved_path, resolved_tree)
+    end
+  end
+
+  def policy_allowed?(_config), do: true
 
   # A session that could not be started may have a warden and no journal.
   defp known(config, session) do
@@ -229,7 +252,19 @@ defmodule Wanda.Host do
 
   # Only @options are taken from a stored config map: internal keys (registry/events/
   # sessions/ends_turn, atom or string) and any other extras are re-derived, not refused.
+  @internal [:registry, :events, :sessions, :ends_turn]
+
   defp pick_options(given) do
+    allowed = Enum.map(@options ++ @internal, &Atom.to_string/1)
+
+    unknown =
+      given
+      |> Map.keys()
+      |> Enum.map(&to_string/1)
+      |> Enum.reject(&(&1 in allowed))
+
+    with [_ | _] <- unknown, do: refuse("unknown options: #{inspect(unknown)}")
+
     for key <- @options,
         {:ok, value} <- [Map.fetch(given, key), Map.fetch(given, Atom.to_string(key))],
         do: {key, value}
@@ -337,13 +372,16 @@ defmodule Wanda.Host do
     # Extra keys are tolerated (forwarded/tolerated as before; not sent to the core, which
     # receives only @tool_fields). Known fields are validated; description/parameters, when
     # present, must be of the shape declarations use, else first turn would fail per-call.
-    json?(tool) and
-      (not Map.has_key?(tool, "description") or is_binary(tool["description"])) and
-      (not Map.has_key?(tool, "parameters") or is_map(tool["parameters"])) and
+    json?(tool) and json_safe?(tool) and
+      (not Map.has_key?(tool, "description") or
+         (is_binary(tool["description"]) and String.valid?(tool["description"]))) and
+      (not Map.has_key?(tool, "parameters") or parameters?(tool["parameters"])) and
       name?(name) and Map.get(tool, "decision", "ask") in @decisions and
       is_boolean(Map.get(tool, "interruptible", false)) and
       is_boolean(Map.get(tool, "ends_turn", false)) and
-      names?(Map.get(tool, "required", []))
+      names?(Map.get(tool, "required", [])) and
+      Map.get(tool, "required", []) ==
+        Enum.uniq(Map.get(tool, "required", []))
   end
 
   defp json?(value) do
@@ -357,10 +395,32 @@ defmodule Wanda.Host do
 
   defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
 
+  # Deep JSON-safety: string keys only, and no tuples/atoms (other than bool/nil),
+  # pids, functions or invalid UTF-8 anywhere nested.
+  defp json_safe?(value) when is_map(value),
+    do: Enum.all?(value, fn {k, v} -> is_binary(k) and String.valid?(k) and json_safe?(v) end)
+
+  defp json_safe?(value) when is_list(value), do: Enum.all?(value, &json_safe?/1)
+  defp json_safe?(value) when is_binary(value), do: String.valid?(value)
+  defp json_safe?(value) when is_number(value) or is_boolean(value) or is_nil(value), do: true
+  defp json_safe?(_value), do: false
+
+  defp parameters?(params) when is_map(params) do
+    required = Map.get(params, "required", [])
+    props = Map.get(params, "properties", %{})
+
+    json_safe?(params) and is_map(props) and is_list(required) and
+      Enum.all?(required, &name?/1) and required == Enum.uniq(required) and
+      Enum.all?(required, &(not is_map(props) or is_map_key(props, &1) or props == %{}))
+  end
+
+  defp parameters?(_other), do: false
+
   # A name or an id as the core takes it, counted in bytes.
   defp name?(name) do
     is_binary(name) and byte_size(name) in 1..128 and String.valid?(name) and
-      not String.match?(name, ~r/["\\\x00-\x1F]/)
+      name == String.trim(name) and
+      not String.match?(name, ~r/["\\\x00-\x1F\x7F]/)
   end
 
   defp timeouts(given) do
@@ -464,7 +524,7 @@ defmodule Wanda.Host do
         not name?(id) -> {:error, :invalid_id}
         lane not in @lanes -> {:error, :invalid_lane}
         source not in @sources -> {:error, :invalid_source}
-        true -> sized(content)
+        true -> sized(input, content)
       end
     end
   end
@@ -481,10 +541,15 @@ defmodule Wanda.Host do
   end
 
   # The size is worked out once: the session needs it to see whether its journal has room.
-  defp sized(content) do
-    case byte_size(JSON.encode!(content)) do
-      size when size <= @max_content -> {:ok, size}
-      _larger -> {:error, :invalid_content}
+  # It counts the whole accepted entry plus a fixed envelope allowance (commit frame,
+  # seq/at, braces), not the bare content, so the journal bound is not undercounted.
+  @entry_overhead 256
+
+  defp sized(input, content) do
+    if byte_size(JSON.encode!(content)) <= @max_content do
+      {:ok, byte_size(JSON.encode!(input)) + @entry_overhead}
+    else
+      {:error, :invalid_content}
     end
   rescue
     _error -> {:error, :invalid_content}

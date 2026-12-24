@@ -594,6 +594,10 @@ defmodule Wanda.SessionTest do
     # The same id with different content is refused, not silently dropped.
     other = %{id: "u1", lane: :steering, source: :operator, content: "other"}
     assert Host.input(host, @session, other) == {:error, :duplicate_id}
+
+    # Nor is a same-id input that differs only in lane (an admitted input).
+    other_lane = %{id: "u1", lane: :aside, source: :operator, content: "do u1"}
+    assert Host.input(host, @session, other_lane) == {:error, :duplicate_id}
     assert length(of_kind(context, "accepted")) == 1
   end
 
@@ -796,6 +800,11 @@ defmodule Wanda.SessionTest do
           {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
           {[core: {nil, []}], ~r/qemu/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
+          {[tools: tools(%{"name" => " write"})], ~r/not a tool/},
+          {[tools: tools(%{"name" => "wri\x7Fte"})], ~r/not a tool/},
+          {[tools: tools(%{"parameters" => %{"x" => {1, 2}}})], ~r/not a tool/},
+          {[tools: tools(%{"required" => ["a", "a"]})], ~r/not a tool/},
+          {[tools: tools(%{"parameters" => %{"required" => ["a", "a"]}})], ~r/not a tool/},
           {[tools: [%{"name" => "x"}]], ~r/not a tool/},
           {[timeouts: %{models: 1}], ~r/not a timeout/},
           {[policy: inside, work_tree: tree], ~r/inside the work tree/},

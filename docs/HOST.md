@@ -14,7 +14,7 @@ Wanda.Host (rest_for_one)
 └── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits until the session has taken what it emitted; if the session is gone, the piece is dropped.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits until the session has taken what it emitted, bounded by the owning task's time limit (32 s when that is unlimited); if the wait runs out or the session is gone, the piece is dropped and the emit returns `{:error, :dropped}`.
 
 ## Options
 
@@ -59,7 +59,7 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 | `gave_up`, `revived`, `suspended`, `resumed` | |
 | `mode` | The operator changes the mode, before the core is told |
 
-The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). A `kind` that the fold does not know, as after a rollback to an older host, is ignored. An input whose id a turn has already taken, or that is already queued, is answered `:ok` and dropped when id, lane, source and content all match, so a caller that got `interrupted` can send it again. The same id with different content is refused as `:duplicate_id`. `parent` is kept so that the log can become a tree when branching is built.
+The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). A `kind` that the fold does not know, as after a rollback to an older host, is ignored. An input whose id a turn has already taken, or that is already queued, is answered `:ok` and dropped when id, lane, source and content all match, so a caller that got `interrupted` can send it again. The same id with different content is refused as `:duplicate_id`; a retained entry that lacks lane/source (an older journal) is also refused as `:duplicate_id`, never silently dropped. A `JsonFile` policy is re-checked against the work tree at each turn, and denied for that turn if it no longer resolves outside it. `parent` is kept so that the log can become a tree when branching is built.
 
 ## One writer
 

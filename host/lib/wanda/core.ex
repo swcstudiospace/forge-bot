@@ -49,7 +49,7 @@ defmodule Wanda.Core do
          {:ok, probe} <- frame(core, core.seq + 1, "echo", %{"probe" => core.seq}),
          :ok <- CorePort.send_frame(core.port, event),
          :ok <- CorePort.send_frame(core.port, probe),
-         {:ok, effects} <- collect(core.port, probe, []) do
+         {:ok, effects} <- collect(core.port, probe, [], System.monotonic_time(:millisecond) + @timeout) do
       {:ok, effects, %{core | seq: core.seq + 2}}
     end
   end
@@ -60,18 +60,25 @@ defmodule Wanda.Core do
   defp frame(core, seq, type, body),
     do: Envelope.encode(%{seq: seq, type: type, run_id: core.run_id, body: body})
 
-  defp collect(port, probe, effects) do
-    case CorePort.receive_frame(port, @timeout) do
-      {:ok, ^probe} ->
-        {:ok, Enum.reverse(effects)}
+  # One deadline for the whole step: each frame does not get a fresh @timeout.
+  defp collect(port, probe, effects, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
 
-      {:ok, payload} ->
-        with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
-          collect(port, probe, [%{type: type, body: body} | effects])
-        end
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      case CorePort.receive_frame(port, remaining) do
+        {:ok, ^probe} ->
+          {:ok, Enum.reverse(effects)}
 
-      {:error, reason} ->
-        {:error, reason}
+        {:ok, payload} ->
+          with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
+            collect(port, probe, [%{type: type, body: body} | effects], deadline)
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 end

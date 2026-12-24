@@ -285,7 +285,10 @@ defmodule Wanda.Projection do
 
   # A kind that this version does not know, such as one a newer host wrote before it was rolled
   # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.
-  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
+  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds do
+    Logger.warning("ignoring a journal entry of unknown kind #{inspect(kind)}")
+    state
+  end
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end

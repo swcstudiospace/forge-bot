@@ -128,6 +128,13 @@ defmodule Wanda.ProjectionTest do
     refute Enum.any?(state([accepted("a")]).messages, &(&1["id"] == "a"))
   end
 
+  test "an admitted input keeps lane/source from its row when accepted lacks them" do
+    legacy_accepted = %{"kind" => "accepted", "id" => "u1", "content" => "u1"}
+    entries = [legacy_accepted, %{"kind" => "turn_started", "run_id" => "s.1"}, admitted("u1")]
+    [message] = Projection.context(state(entries))
+    assert message["lane"] == "steering" and message["source"] == "operator"
+  end
+
   test "a kind that this version does not know changes nothing" do
     entries = turn([admitted("u1")])
     newer = entries ++ [%{"kind" => "compacted", "upto" => 3}]

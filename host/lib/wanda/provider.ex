@@ -16,7 +16,7 @@ defmodule Wanda.Provider do
   @callback reply(
               context :: [map()],
               nudge :: boolean(),
-              emit :: (term() -> :ok),
+              emit :: (term() -> :ok | {:error, :dropped}),
               opts :: term()
             ) :: {:ok, reply()} | {:error, String.t()}
 end
