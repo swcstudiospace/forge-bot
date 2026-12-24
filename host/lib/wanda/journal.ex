@@ -167,17 +167,23 @@ defmodule Wanda.Journal do
       else: {:error, :corrupt}
   end
 
+  # Fewer than 4 bytes: the bytes seen must be the high bytes of some size from 1 to
+  # `@max_frame`. An all-zero tail is not: a frame's size is never 0, and zero fill is
+  # only trusted at a whole header or more, so a short zero tail is damage, not a tear.
   defp short_header?(bytes) when byte_size(bytes) < 4 do
-    pad = 4 - byte_size(bytes)
-    <<low::unsigned-size(8 * pad)>> = :binary.copy(<<0>>, pad)
-    <<high::unsigned-size(8 * pad)>> = :binary.copy(<<0xFF>>, pad)
-    <<head::unsigned-size(8 * byte_size(bytes))>> = bytes
-    shift = 8 * pad
-    head * (1 <<< shift) <= @max_frame and low + head * (1 <<< shift) <= @max_frame + high * (1 <<< shift) and head * (1 <<< shift) <= @max_frame
+    if bytes == :binary.copy(<<0>>, byte_size(bytes)) do
+      false
+    else
+      <<head::unsigned-size(8 * byte_size(bytes))>> = bytes
+      shift = 8 * (4 - byte_size(bytes))
+      low = head <<< shift
+      high = low + (1 <<< shift) - 1
+      low <= @max_frame and high >= 1
+    end
   end
 
   defp short_header?(<<size::32, rest::binary>>) do
-    size <= @max_frame and crc_prefix?(size, rest)
+    size >= 1 and size <= @max_frame and crc_prefix?(size, rest)
   end
 
   defp crc_prefix?(_size, <<>>), do: true
@@ -206,8 +212,10 @@ defmodule Wanda.Journal do
 
   defp ready(fd, dir, file, size, bytes) do
     # An empty log may be new, or left by a process that died before its directory was durable.
+    # A cut may also have newly created `journal.log.torn`, whose entry in `dir` must be durable
+    # before this returns, so the path is synced on every open, not only an empty journal's.
     with :ok <- cut(fd, dir, file, size, bytes),
-         do: if(size == 0, do: sync_path(dir), else: :ok)
+         do: sync_path(dir)
   end
 
   # The commits read so far, newest first.
@@ -249,9 +257,17 @@ defmodule Wanda.Journal do
     dir = Path.expand(dir)
     root = Path.dirname(dir)
 
+    # Every ancestor is synced and any failure is reported: silently skipping one would
+    # claim durability that a crash could still take away.
     with :ok <- sync_dir(dir),
-         :ok <- sync_dir(root),
-         do: root |> above() |> Enum.each(&sync_dir/1)
+         :ok <- sync_dir(root) do
+      Enum.reduce_while(above(root), :ok, fn ancestor, :ok ->
+        case sync_dir(ancestor) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+    end
   end
 
   defp above(dir) do
@@ -263,7 +279,13 @@ defmodule Wanda.Journal do
 
   defp sync_dir(dir) do
     with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
-      result = :file.sync(fd)
+      # A filesystem that cannot sync a directory (`:einval`) has nothing to sync with;
+      # any other failure is reported to the caller.
+      result =
+        case :file.sync(fd) do
+          {:error, :einval} -> :ok
+          synced -> synced
+        end
       _ = :file.close(fd)
       result
     end

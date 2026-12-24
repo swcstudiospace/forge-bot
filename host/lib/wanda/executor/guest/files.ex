@@ -468,41 +468,61 @@ defmodule Wanda.Executor.Guest.Files do
 
   # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary
   # `git` command. The case of a name does not matter to some file systems.
+  # Fail closed: decode the whole path until it stops changing, and refuse if it has not
+  # settled after many rounds or holds a NUL. A bounded 3 rounds let a separator or the
+  # dot of `.git` encoded more times than that through, to be decoded again downstream.
   defp outside_git(path) do
-    names =
-      path
-      |> decoded()
-      |> String.replace("\\", "/")
-      |> String.split("/")
-      |> Enum.map(&git_name/1)
+    case fully_decoded(path) do
+      {:ok, decoded_path} ->
+        names =
+          decoded_path
+          |> String.replace("\\", "/")
+          |> String.split("/")
+          |> Enum.map(&git_name/1)
 
-    if Enum.any?(names, &(&1 == ".git")),
-      do: {:error, "nothing under .git is written or edited"},
-      else: :ok
+        if Enum.any?(names, &(&1 == ".git")),
+          do: {:error, "nothing under .git is written or edited"},
+          else: :ok
+
+      :error ->
+        {:error, "nothing under .git is written or edited"}
+    end
   rescue
     _error -> {:error, "nothing under .git is written or edited"}
   end
 
   # Some file systems fold case and drop trailing dots and spaces, and a separator may be
-  # spelled `\` or percent-encoded: what they would take for `.git` is refused here.
+  # spelled `\` or percent-encoded: what they would take for `.git` is refused here. What
+  # precedes a `:` names the file on a stream-spelling system (`a/.git:stream` is `.git`).
   defp git_name(name) do
     name
+    |> String.split(":", parts: 2)
+    |> hd()
     |> decoded()
     |> String.trim_trailing(" \t.")
     |> String.downcase(:ascii)
   end
 
-  defp decoded(path), do: decoded(path, 3)
+  defp fully_decoded(path), do: fully_decoded(path, 16)
 
-  defp decoded(path, 0), do: path
+  defp fully_decoded(path, 0) do
+    if decoded(path) != path or String.contains?(path, <<0>>), do: :error, else: {:ok, path}
+  end
 
-  defp decoded(path, left) do
-    replaced =
-      Regex.replace(~r/%([0-9a-fA-F]{2})/, path, fn _match, hex ->
-        <<String.to_integer(hex, 16)>>
-      end)
+  defp fully_decoded(path, left) do
+    replaced = decoded(path)
 
-    if replaced == path, do: path, else: decoded(replaced, left - 1)
+    cond do
+      String.contains?(replaced, <<0>>) -> :error
+      replaced == path -> {:ok, path}
+      true -> fully_decoded(replaced, left - 1)
+    end
+  end
+
+  defp decoded(path) do
+    Regex.replace(~r/%([0-9a-fA-F]{2})/, path, fn _match, hex ->
+      <<String.to_integer(hex, 16)>>
+    end)
   end
 
   defp request(opts, op, fields) do
@@ -518,12 +538,20 @@ defmodule Wanda.Executor.Guest.Files do
   end
 
   # A guest of another version may leave out what is read here.
+  # Every field a caller of `read` reads unconditionally when `from_line` is given is
+  # required then; without it only what `whole/2` reads (`hash`, `eof`) and `size` if
+  # present must be sound.
   defp answers?("read", fields, %{"data_b64" => data, "hash" => hash, "eof" => eof} = result),
     do:
       is_binary(data) and hash?(hash) and is_boolean(eof) and
+        (not is_map_key(result, "size") or is_integer(result["size"])) and
+        (not is_map_key(result, "cut") or is_boolean(result["cut"])) and
         (not is_map_key(fields, "from_line") or window?(result))
 
-  defp answers?("stat", _fields, _result), do: true
+  defp answers?("stat", _fields, %{"kind" => kind, "size" => size} = result),
+    do:
+      kind in ["file", "directory", "link", "other"] and is_integer(size) and
+        (not is_map_key(result, "mode") or is_integer(result["mode"]))
   defp answers?("write", _fields, %{"hash" => hash}), do: hash?(hash)
 
   defp answers?("list", _fields, %{"entries" => entries, "truncated" => truncated}),

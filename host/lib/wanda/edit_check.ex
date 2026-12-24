@@ -34,7 +34,11 @@ defmodule Wanda.EditCheck do
         try do
           ask(command, lines, shown, edits)
         after
-          :global.del_lock(lock, [node()])
+          try do
+            :global.del_lock(lock, [node()])
+          catch
+            :exit, _reason -> :ok
+          end
         end
     end
   end
@@ -42,10 +46,24 @@ defmodule Wanda.EditCheck do
   # A lock of `:global` is let go when its holder dies, so a check that is cancelled frees its
   # slot. A holder takes no second slot and waits no longer than `@timeout`, so none is stuck.
   defp take_slot(deadline, wait) do
+    # Start at a different slot each round and sleep a jittered time, so contenders do
+    # not all hammer slot 1 and the lock server in lockstep; a lock-server exit while
+    # trying counts as busy, not as a crash of the caller.
+    first = :rand.uniform(@max_running)
+    slots = Enum.map(0..(@max_running - 1), fn offset -> rem(first + offset - 1, @max_running) + 1 end)
+
     free =
-      Enum.find_value(1..@max_running, fn slot ->
+      Enum.find_value(slots, fn slot ->
         lock = {{__MODULE__, slot}, self()}
-        if :global.set_lock(lock, [node()], 0), do: lock
+
+        taken =
+          try do
+            :global.set_lock(lock, [node()], 0)
+          catch
+            :exit, _reason -> false
+          end
+
+        if taken, do: lock
       end)
 
     remaining = deadline - System.monotonic_time(:millisecond)
@@ -54,7 +72,7 @@ defmodule Wanda.EditCheck do
       free -> free
       remaining <= 0 -> nil
       true ->
-        Process.sleep(min(wait, remaining))
+        Process.sleep(min(wait + :rand.uniform(10), remaining))
         take_slot(deadline, min(wait * 2, 50))
     end
   end

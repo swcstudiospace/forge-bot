@@ -77,17 +77,27 @@ defmodule Wanda.Executor.Guest.Shown do
 
   defp given(_message, _job), do: nil
 
-  defp repeat?(newest, job, id) do
+  defp repeat?(newest, job, id) when is_binary(id) do
     {since, from_reply} = Enum.split_while(newest, &(&1["role"] != "assistant"))
 
     with [%{"calls" => calls} | _] <- from_reply,
          {earlier, [_this | _]} <- Enum.split_while(calls, &(&1["id"] != id)) do
-      answered = MapSet.new(since, & &1["id"])
-      Enum.any?(earlier, &(reads?(&1, job) and not MapSet.member?(answered, &1["id"])))
+      # Only binary ids name a call: a missing id (nil) must never collide with another.
+      answered =
+        for %{"id" => answered_id} <- since, is_binary(answered_id), into: MapSet.new(),
+            do: answered_id
+
+      Enum.any?(
+        earlier,
+        &(reads?(&1, job) and is_binary(&1["id"]) and
+            not MapSet.member?(answered, &1["id"]))
+      )
     else
       _not_in_the_reply -> false
     end
   end
+
+  defp repeat?(_newest, _job, _id), do: false
 
   defp reads?(%{"name" => name, "args" => %{"job" => job}}, job),
     do: name in ["job_poll", "job_wait"]

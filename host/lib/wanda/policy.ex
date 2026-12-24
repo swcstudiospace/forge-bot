@@ -55,11 +55,25 @@ defmodule Wanda.Policy do
     end
   end
 
-  # The rules are read at every turn, so a problem that stays is said once by the process that
-  # reads them, and again only if it goes and comes back.
+  # The rules are read at every turn, from many processes, so what was already said is kept
+  # node-wide in `:persistent_term`, not per-process: a staying problem is said once, and
+  # again only if it goes and comes back. The kept map is bounded; past the bound it is
+  # reset, which may say a staying problem once more.
+  @reported_max 64
+
   defp report(source, problems) do
-    before = Process.put({__MODULE__, source}, problems) || []
-    for {level, message} <- problems -- before, do: Logger.log(level, message)
+    key = {__MODULE__, :reported}
+    reported = :persistent_term.get(key, %{})
+
+    for {level, message} <- problems -- Map.get(reported, source, []),
+        do: Logger.log(level, message)
+
+    reported =
+      if map_size(reported) >= @reported_max and not is_map_key(reported, source),
+        do: %{},
+        else: reported
+
+    :persistent_term.put(key, Map.put(reported, source, problems))
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)

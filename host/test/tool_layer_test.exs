@@ -71,7 +71,10 @@ defmodule Wanda.ToolLayerTest do
           "a/../.git/config",
           "sub/.GIT/config",
           "x//.Git/./HEAD",
-          "/.git"
+          "/.git",
+          ".git%2fconfig",
+          "%2525252egit/config",
+          "a/.git:stream"
         ] do
       assert {:error, "nothing under .git" <> _} =
                run(guest, "write", %{"path" => path, "content" => "x"})
@@ -127,6 +130,7 @@ defmodule Wanda.ToolLayerTest do
     assert run(empty, "job_start", %{"command" => "x"}) == {:error, @unread}
     assert run(empty, "job_poll", %{"job" => "j"}) == {:error, @unread}
     assert run(empty, "job_wait", %{"job" => "j"}) == {:error, @unread}
+    assert run(empty, "job_kill", %{"job" => "j"}) == {:error, @unread}
     assert {:error, %{"error" => @unread}} = run(empty, "shell", %{"command" => "x"})
 
     new =

@@ -167,11 +167,12 @@ defmodule Wanda.Executor.Guest.Commands do
     # With no look to come, what was held of a cut character is passed on as it is.
     unless running, do: flush(output, emit)
 
-    stdout_next =
-      Map.get(state, "stdout_next", offsets.stdout + byte_size(IO.iodata_to_binary(output["stdout"])))
-
-    stderr_next =
-      Map.get(state, "stderr_next", offsets.stderr + byte_size(IO.iodata_to_binary(output["stderr"])))
+    # An older guest gives no `*_next`: fall back to the raw bytes this look received.
+    # `chunk/3` then backs off the bytes of a character it cut, which are part of those
+    # raw bytes (`live/1` stores them and holds them in `cut` at the same time), so the
+    # next look starts at the cut character, not past it and not inside it.
+    stdout_next = Map.get(state, "stdout_next", raw_next(offsets.stdout, output, "stdout"))
+    stderr_next = Map.get(state, "stderr_next", raw_next(offsets.stderr, output, "stderr"))
 
     {stdout, stdout_next} = chunk(output["stdout"], stdout_next, running)
     {stderr, stderr_next} = chunk(output["stderr"], stderr_next, running)
@@ -186,6 +187,11 @@ defmodule Wanda.Executor.Guest.Commands do
       "more" => more,
       "lost_bytes" => Map.get(state, "stdout_lost", 0) + Map.get(state, "stderr_lost", 0)
     }
+  end
+
+  defp raw_next(from, output, name) do
+    from + byte_size(IO.iodata_to_binary(output[name])) +
+      byte_size(output["cut"][name]) - byte_size(output["cut"][name])
   end
 
   # Without `stdout_next` and `stderr_next`, so that it does not move where the next look starts.
@@ -281,7 +287,19 @@ defmodule Wanda.Executor.Guest.Commands do
   end
 
   defp answers?("job_start", %{"job" => job}), do: is_binary(job)
-  defp answers?("job_kill", result), do: is_map(result)
+
+  # The documented shape (docs/EXECUTOR.md): `ended_it`, and what `exec` gives. An older
+  # or buggy guest answering `%{}` must not be taken for a job that ended.
+  defp answers?("job_kill", %{"ended_it" => ended_it} = result) when is_boolean(ended_it) do
+    (not is_map_key(result, "exit_code") or is_integer(result["exit_code"])) and
+      (not is_map_key(result, "signal") or is_integer(result["signal]) or
+         is_nil(result["signal"])) and
+      Enum.all?(["timed_out", "killed"], fn key ->
+        not is_map_key(result, key) or result[key] in [true, false, nil]
+      end)
+  end
+
+  defp answers?("job_kill", _result), do: false
   defp answers?(_op, _result), do: false
 
   defp guest(opts), do: Keyword.fetch!(opts, :guest)

@@ -54,7 +54,7 @@ defmodule Wanda.JournalTest do
     whole = File.read!(file)
 
     # Cuts inside the header, just after it and inside the payload.
-    for cut <- [1, 5, 9, 12, 20] do
+    for cut <- [5, 9, 12, 20] do
       File.rm_rf!(torn(context.dir))
       File.write!(file, whole <> binary_part(whole, 0, cut))
 

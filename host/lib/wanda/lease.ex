@@ -73,7 +73,14 @@ defmodule Wanda.Lease do
 
   defp sync_dir(dir) do
     with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
-      result = :file.sync(fd)
+      # A filesystem that cannot sync a directory (`:einval`) must not make the lease
+      # unobtainable forever; any other failure is reported to the caller.
+      result =
+        case :file.sync(fd) do
+          {:error, :einval} -> :ok
+          synced -> synced
+        end
+
       _ = :file.close(fd)
       result
     end

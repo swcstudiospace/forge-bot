@@ -101,6 +101,15 @@ defmodule Wanda.Guest do
   # A guest that does not take a message in time is stuck writing to an executor that no longer
   # reads. Ending it closes that executor's input, and drops what was not yet handed over, so a
   # request that is given up here does not run later.
+  # Abandoning is best-effort after a deadline: a guest merely slow to take it is not
+  # killed for it (which would lose every other job it tracks), unlike a request or an
+  # interrupt it cannot take, which leaves it wedged on an executor that no longer reads.
+  defp tell(pid, {:abandon, _id} = message, within) do
+    {:ok, GenServer.call(pid, message, within)}
+  catch
+    :exit, _reason -> {:error, :hand_over}
+  end
+
   defp tell(pid, message, within) do
     {:ok, GenServer.call(pid, message, within)}
   catch
@@ -307,6 +316,9 @@ defmodule Wanda.Guest do
   # The frames of one request are numbered from 1. One that is missing or cannot be read means
   # that what the guest says can no longer be trusted.
   defp output(state, id, name, seq, decoded) do
+    # Any frame bearing the probe's id shows the executor still answers, not only `final`.
+    state = heard(state, id)
+
     case {state.pending[id], decoded} do
       # A request that nobody waits for any more.
       {nil, _decoded} ->
@@ -354,7 +366,10 @@ defmodule Wanda.Guest do
   end
 
   # Whether an answer about a job says that nothing of it is left to end.
-  defp over?("job_kill", {:ok, _result}), do: true
+  # Only an answer that says the job ended (or already had) ends the watch: `%{}` from
+  # an older guest that did not kill it must not make the host forget a running job.
+  defp over?("job_kill", {:ok, %{"ended_it" => true}}), do: true
+  defp over?("job_kill", {:ok, %{"exit_code" => code}}) when is_integer(code), do: true
   defp over?("job_wait", {:ok, %{"state" => "exited"}}), do: true
   defp over?(op, {:error, "not_found", _message}), do: op in ["job_kill", "job_wait"]
   defp over?(_op, _answer), do: false
@@ -428,9 +443,11 @@ defmodule Wanda.Guest do
     command(state, frame)
     state = %{state | next: state.next + 1}
 
-    if state.probe,
-      do: state,
-      else: %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
+    # Each kill is timed on its own: a later kill replaces the probe (cancelling its
+    # timer), so an executor that answered an earlier kill but not this one is caught,
+    # and an answer to the earlier kill cannot clear this kill's timer.
+    if state.probe, do: Process.cancel_timer(elem(state.probe, 1))
+    %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
   end
 
   defp heard(%{probe: {id, timer}} = state, id) do

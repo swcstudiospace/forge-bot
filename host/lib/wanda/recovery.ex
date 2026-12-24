@@ -36,7 +36,9 @@ defmodule Wanda.Recovery do
   defp sessions(root) do
     case File.ls(root) do
       {:ok, names} ->
-        names |> Enum.filter(&Regex.match?(@id, &1)) |> Enum.sort()
+        names
+        |> Enum.filter(&(Regex.match?(@id, &1) and real_dir?(Path.join(root, &1))))
+        |> Enum.sort()
 
       {:error, reason} ->
         Logger.error("no session is taken up: #{root} cannot be read: #{inspect(reason)}")
@@ -54,10 +56,20 @@ defmodule Wanda.Recovery do
     end
   end
 
+  # `lstat` does not follow links: a symlink named as a session is not one, and a journal
+  # reached through a link is not read as this root's.
+  defp real_dir?(path) do
+    match?({:ok, %File.Stat{type: :directory}}, File.lstat(path))
+  end
+
+  defp real_file?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
+  end
+
   defp interrupted?(config, session, now) do
     dir = Path.join(config.root, session)
 
-    File.exists?(Journal.path(dir)) and recent_work?(config, dir, now)
+    real_dir?(dir) and real_file?(Journal.path(dir)) and recent_work?(config, dir, now)
   end
 
   defp recent_work?(config, dir, now) do
