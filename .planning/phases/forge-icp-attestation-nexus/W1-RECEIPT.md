@@ -1,4 +1,4 @@
-# W1 Receipt — Phase 0 local replica spike
+# W1 Receipt — Phase 0 local replica spike and fresh-install drill
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

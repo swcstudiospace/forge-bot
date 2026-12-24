@@ -47,7 +47,7 @@ jobs:
             cleared=(--cleared "$RUNNER_TEMP/cleared.toml")
           fi
           python3 -I scripts/check_provenance.py "${cleared[@]}"
-      - name: Pilot script and deploy parser tests
+      - name: Test the pilot script and the deploy parsers
         run: |
           set -euo pipefail
           python3 -I -m unittest discover -s nexus-host

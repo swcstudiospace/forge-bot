@@ -253,18 +253,22 @@ verify_sole_controller() {
   # header (singular, possibly indented), other builds a
   # `Controllers:` block with indented continuations: match both
   # headers, inline and block forms.
-  # Continuation lines count only while principal-shaped (optional
-  # "- " bullet, then a hyphenated/[a-z2-7]{7,} token): a blank line
-  # or any other indented line (e.g. a labelled "updated_at:" detail)
-  # ends the block instead of being captured as a would-be controller.
+  # Indented lines after either header count while they start with a
+  # principal-shaped token (optional "- " bullet, then a
+  # hyphenated/[a-z2-7]{7,} token), and every such token on them is
+  # taken: a blank line or any other indented line (e.g. a labelled
+  # "updated_at:" detail) ends the block instead of being captured as a
+  # would-be controller.
   controllers=$(printf '%s\n' "$status" | awk '
-    /^[[:space:]]*Controllers?:/ {sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) {print; in_list=0} else {in_list=1} next}
+    function principal(t) {return (index(t, "-") > 0 && t ~ /^[a-z2-7-]+$/) || (length(t) >= 7 && t ~ /^[a-z2-7]+$/)}
+    /^[[:space:]]*Controllers?:/ {sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) print; in_list=1; next}
     in_list && /^[[:space:]]*$/ {in_list=0; next}
     in_list && /^[[:space:]]/ {
       line=$0; sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
-      tok=line; sub(/[[:space:]].*$/, "", tok); sub(/,$/, "", tok)
-      if ((index(tok, "-") > 0 && tok ~ /^[a-z2-7-]+$/) || (length(tok) >= 7 && tok ~ /^[a-z2-7]+$/)) {print; next}
-      in_list=0; next
+      n=split(line, word, /[[:space:],]+/)
+      if (!principal(word[1])) {in_list=0; next}
+      for (i = 1; i <= n; i++) if (principal(word[i])) print word[i]
+      next
     }
     in_list && /^[^[:space:]]/ {in_list=0}
   ' | tr -s '[:space:],' '\n' | grep -E '[a-z2-7]{5}-|[a-z2-7]{7}' || true)
@@ -487,7 +491,6 @@ fi
 "$ICP_CLI" identity default "$OVE_IDENTITY" >/dev/null
 INSTALLER=$("$ICP_CLI" identity principal)
 if [ "$INSTALLER" != "$OVE_PRINCIPAL" ]; then
-  "$ICP_CLI" identity default forge-mainnet >/dev/null
   echo "REFUSED: installer identity principal $INSTALLER != OVE_PRINCIPAL. Canister $CANISTER_ID is verified sole-Ove and left intact; Ove installs from his own custody with: icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install --args '(vec { principal \"$OVE_PRINCIPAL\" })'" >&2
   exit 4
 fi

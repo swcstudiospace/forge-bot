@@ -113,6 +113,12 @@ check_ok "sole controller inline header ignores indented lines" verify_sole_cont
 printf 'Controllers:\n  %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-two"
 export FAKE_STATUS_FILE="$TMP_DIR/status-two"
 check_fail "sole controller block with two controllers refused" verify_sole_controller
+printf 'Controller: %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-inline-two"
+export FAKE_STATUS_FILE="$TMP_DIR/status-inline-two"
+check_fail "a second controller after an inline header is refused" verify_sole_controller
+printf 'Controllers:\n  %s, %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-one-line"
+export FAKE_STATUS_FILE="$TMP_DIR/status-one-line"
+check_fail "two controllers on one continuation line refused" verify_sole_controller
 printf 'Controller: %sABC\n' "$FORGE_P" > "$TMP_DIR/status-glued"
 export FAKE_STATUS_FILE="$TMP_DIR/status-glued"
 check_fail "sole controller with glued text refused" verify_sole_controller
