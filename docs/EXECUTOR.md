@@ -16,7 +16,7 @@ The first frame from the host is `{"type":"hello","v":1,"token":...}`, answered 
 
 `{"id":...,"op":...}` and the fields of the op. An id is 1 to 128 bytes and names one request at a time. A field that the op does not name is refused.
 
-Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held; the others wait their turn, and past that a request is answered `busy`. A `job_wait` only waits, so it takes no place among the 32. `kill` is always answered. A kill ends a command, a `search`, a `read`, `stat` or `list`, a `write` that has not yet replaced its file, and a `job_wait` (never the job). A request killed this way, or while it waits, is answered with the error `killed`; a command that was running is answered with its result, and a `job_wait` with where the job is.
+Every request gets exactly one final frame: `{"id","type":"final","ok":true,"result":{...}}`, or `"ok":false` with `"error":{"code","message"}`. 32 requests run at once and up to 256 are held; the others wait their turn, and past that a request is answered `busy`. A `job_wait` only waits, so it takes no place among the 32: 32 of them can wait at once, and one more is answered at once with what there is. `kill` is always answered. A kill ends a command, a `search`, a `read`, `stat` or `list`, a `write` that has not yet replaced its file, and a `job_wait` (never the job). A request killed this way, or while it waits, is answered with the error `killed`; a command that was running is answered with its result, and a `job_wait` with where the job is.
 
 A frame that is not an object with an id, a frame over the limit, or an id that is in use ends the executor, which first kills what it runs. It does the same when its input ends.
 
@@ -43,7 +43,7 @@ A command runs in a session of its own, with `/dev/null` as its input and an env
 
 ## Jobs
 
-A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in Phase 10 the guest machine ends them. A `job_start` whose caller has gone is followed by a `job_kill` from the host.
+A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in Phase 10 the guest machine ends them. The host ends a job whose `job_start` caller is killed or crashes, since such a caller has not handed the id on.
 
 `job_wait` gives the output from the offsets it is asked for, as it comes, until the job has ended, `timeout_ms` has passed (with 0 it does not wait) or a stream has given `max_output_bytes`. An ended job is reported `exited` even while `more` says that output remains. Ending the wait leaves the job running.
 
@@ -83,7 +83,7 @@ A result that shows lines says which: the file's `tag` (the start of its SHA-256
 - **By text.** For models that handle line numbers badly. The current version must have been shown, and so must the lines the text covers. Where the text is not there byte for byte, it is matched line by line without the white space at the ends of lines, or with one same indentation more or less, which the new lines then take too. It must still match once only.
 - **Whole file.** `write` replaces a file only if every line of its current version was shown. A new file, and what `write` itself wrote, count as shown.
 
-An edit keeps the byte order mark, a missing last line end and the end of every line that it does not change; new lines end as the line that they replace, or their neighbour. `edit` takes files of at most 1 MiB. A line over 2,000 bytes is never shown whole, so it cannot be changed by number, and a file with one cannot be replaced by `write`.
+An edit keeps the byte order mark, a missing last line end and the end of every line that it does not change; new lines end as the line that they replace, or their neighbour. `edit` takes files of at most 1 MiB. A line over 2,000 bytes, or one with a `\r` of its own at its end, is never shown whole, so it cannot be changed by number, and a file with one cannot be replaced by `write`.
 
 ### Waiting and cancelling
 

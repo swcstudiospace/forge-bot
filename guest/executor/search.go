@@ -186,7 +186,8 @@ func (s *searcher) file(name string) error {
 	for rest := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")); len(rest) > 0; {
 		line := rest
 		if end := bytes.IndexByte(rest, '\n'); end >= 0 {
-			line, rest = rest[:end], rest[end+1:]
+			// The "\r" of a "\r\n" is part of the line's end.
+			line, rest = bytes.TrimSuffix(rest[:end], []byte{'\r'}), rest[end+1:]
 		} else {
 			rest = nil
 		}
@@ -194,11 +195,12 @@ func (s *searcher) file(name string) error {
 		if found.Total%1024 == 0 && s.ctx.Err() != nil {
 			return errEnough
 		}
-		line = bytes.TrimSuffix(line, []byte{'\r'})
 		if s.result.Truncated || !s.pattern.Match(line) {
 			continue
 		}
 		text, cut := shorten(line)
+		// A line that ends in a "\r" of its own is not shown byte for byte, as a read has it.
+		cut = cut || bytes.HasSuffix(line, []byte{'\r'})
 		if s.left == 0 || len(text) > s.text {
 			// Counted on to the end of the file, for its number of lines.
 			s.result.Truncated = true

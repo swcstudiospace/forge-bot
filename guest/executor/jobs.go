@@ -25,8 +25,12 @@ const (
 	defaultJobTimeout = time.Hour
 	maxJobTimeout     = 24 * time.Hour
 	maxWait           = 10 * time.Minute
-	defaultJobOutput  = 64 << 10
-	maxJobOutput      = 1 << 20
+	// How many job_wait requests wait at once, and how long one that was woken by output lets more
+	// of it gather, so that a job that writes without pause costs its readers little.
+	maxWaiting       = 32
+	gather           = 50 * time.Millisecond
+	defaultJobOutput = 64 << 10
+	maxJobOutput     = 1 << 20
 	// How long a kill waits to see the job end.
 	killWithin = 5 * time.Second
 )
@@ -36,6 +40,8 @@ type jobs struct {
 	byID map[string]*job
 	// The ids of the jobs that have ended, the first to end first.
 	ended []string
+	// One place for each request that waits.
+	waiting chan struct{}
 }
 
 type job struct {
@@ -276,6 +282,15 @@ func (s *Server) jobWait(ctx context.Context, id string, frame []byte) (any, *op
 		{"stderr", &waited.stderr, &state.StderrNext, &state.StderrLost, limit},
 	}
 	over := false
+	if request.TimeoutMS > 0 {
+		select {
+		case s.jobs.waiting <- struct{}{}:
+			defer func() { <-s.jobs.waiting }()
+		default:
+			// Too many wait already: this one is answered with what there is.
+			over = true
+		}
+	}
 	for {
 		waited.mu.Lock()
 		changed, ended, result := waited.changed, waited.ended, waited.result
@@ -316,6 +331,12 @@ func (s *Server) jobWait(ctx context.Context, id string, frame []byte) (any, *op
 		}
 		select {
 		case <-changed:
+			select {
+			case <-time.After(gather):
+			case <-ctx.Done():
+			case <-timer.C:
+				over = true
+			}
 		case <-ctx.Done():
 		case <-timer.C:
 			over = true

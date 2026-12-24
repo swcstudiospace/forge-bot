@@ -93,6 +93,7 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	file(t, h.dir, "sub/b.txt", "forge\nnothing\nFORGE again\n")
 	file(t, h.dir, ".git/config", "forge\n")
 	file(t, h.dir, "binary", "forge\x00")
+	file(t, h.dir, "cr", "ret\r\r\nret\r\nret\r")
 	file(t, h.dir, "wide", "forge"+strings.Repeat("\u00e9", maxMatchLine)+"\n")
 	if err := os.Symlink("sub/b.txt", filepath.Join(h.dir, "link")); err != nil {
 		t.Fatal(err)
@@ -122,6 +123,11 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	}
 	if wide := found.Files[2].Matches[0]; !wide.Cut || len(wide.Text) > maxMatchLine {
 		t.Fatalf("%d bytes, cut %v", len(wide.Text), wide.Cut)
+	}
+	// A line with a "\r" of its own is not given as whole.
+	if found := search(map[string]any{"pattern": "ret", "path": "cr"}); len(found.Files) != 1 ||
+		!slices.Equal(found.Files[0].Matches, []match{{Line: 1, Text: "ret\r", Cut: true}, {Line: 2, Text: "ret"}, {Line: 3, Text: "ret\r", Cut: true}}) {
+		t.Fatalf("%+v", found)
 	}
 	// The end of a line is not part of it.
 	if found := search(map[string]any{"pattern": "a$"}); !slices.Equal(paths(found), []string{"a.go"}) {
@@ -303,6 +309,26 @@ func TestKillingAWaitLeavesTheJobAndAHostThatGoesTakesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.served <- nil
+}
+
+func TestOnlySoManyWaitAtOnce(t *testing.T) {
+	h := greeted(t)
+	job := h.startJob(t, "exec sleep 100", nil)
+	// One more than there are places. Whichever of them finds none is answered at once, though it
+	// asked to wait as long as the others.
+	for i := range maxWaiting + 1 {
+		h.send(map[string]any{"id": "w" + strconv.Itoa(i), "op": "job_wait", "job": job, "timeout_ms": 100000})
+	}
+	over := h.next()
+	if state := result[jobAnswer](t, over); state.State != "running" {
+		t.Fatalf("%+v", state)
+	}
+	h.send(map[string]any{"id": "k", "op": "job_kill", "job": job})
+	for range maxWaiting + 1 {
+		if r := h.next(); !r.OK || r.ID == over.ID {
+			t.Fatalf("%+v", r)
+		}
+	}
 }
 
 func TestOldOutputAndOldJobsAreLetGo(t *testing.T) {

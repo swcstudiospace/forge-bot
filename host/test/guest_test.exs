@@ -177,6 +177,40 @@ defmodule Forge.GuestTest do
     end
   end
 
+  test "a job stays when its caller ends as it should, and goes when it does not", context do
+    for {ending, stays} <- [normal: true, kill: false] do
+      test = self()
+      command = "echo $$ > #{ending}; exec sleep 100"
+      fields = %{"argv" => ["/bin/sh", "-c", command]}
+
+      {caller, monitor} =
+        spawn_monitor(fn ->
+          send(test, {:started, Guest.request(context.guest, "job_start", fields)})
+
+          receive do
+            :normal -> :ok
+          end
+        end)
+
+      assert_receive {:started, {:ok, %{"job" => job}}}, 20_000
+      pid = written_pid(Path.join(context.tree, "#{ending}"))
+
+      if ending == :normal, do: send(caller, :normal), else: Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^caller, _reason}
+      # The guest takes this after it has been told of the caller's end.
+      _state = :sys.get_state(context.guest)
+
+      if stays do
+        assert {:ok, %{"state" => "running"}} =
+                 Guest.request(context.guest, "job_wait", %{"job" => job})
+
+        assert {:ok, _} = Guest.request(context.guest, "job_kill", %{"job" => job})
+      else
+        eventually(fn -> not running?(pid) end)
+      end
+    end
+  end
+
   @tag :capture_log
   test "when the executor dies, its callers are told and the guest stops", context do
     {:os_pid, executor} = Port.info(:sys.get_state(context.guest).port, :os_pid)

@@ -147,7 +147,8 @@ defmodule Forge.Guest do
 
     with {:ok, port} <- open(executor, options),
          :ok <- greet(port, token) do
-      {:ok, %{port: port, next: 1, pending: %{}}}
+      # `started` holds the job of each caller of `job_start` that may still be on its way.
+      {:ok, %{port: port, next: 1, pending: %{}, started: %{}}}
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -218,6 +219,16 @@ defmodule Forge.Guest do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state),
     do: {:stop, {:executor_exit, status}, state}
 
+  def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
+      when is_map_key(state.started, monitor) do
+    {job, started} = Map.pop(state.started, monitor)
+    state = %{state | started: started}
+
+    if reason == :normal,
+      do: {:noreply, state},
+      else: {:noreply, orphaned(state, {:ok, %{"job" => job}})}
+  end
+
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Enum.find(state.pending, fn {_id, entry} -> entry.monitor == monitor end) do
       {id, _entry} -> {:noreply, abandon(state, id)}
@@ -254,10 +265,20 @@ defmodule Forge.Guest do
         orphaned(%{state | pending: pending}, outcome(final))
 
       {entry, pending} ->
-        Process.demonitor(entry.monitor, [:flush])
-        send(entry.caller, {:forge_guest, self(), id, {:final, outcome(final)}})
-        %{state | pending: pending}
+        answer = outcome(final)
+        send(entry.caller, {:forge_guest, self(), id, {:final, answer}})
+        answered(%{state | pending: pending}, entry, answer)
     end
+  end
+
+  # A caller that has its job's id still has to hand it on. It is watched until it ends: one that
+  # is killed or crashes, before or after this answer, has not, and its job is ended.
+  defp answered(state, %{op: "job_start", monitor: monitor}, {:ok, %{"job" => job}}),
+    do: %{state | started: Map.put(state.started, monitor, job)}
+
+  defp answered(state, entry, _answer) do
+    Process.demonitor(entry.monitor, [:flush])
+    state
   end
 
   defp outcome(%{"ok" => true, "result" => result}), do: {:ok, result}

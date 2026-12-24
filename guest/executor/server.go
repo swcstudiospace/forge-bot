@@ -73,7 +73,7 @@ func New(dir, token string) (*Server, error) {
 		token: token,
 		held:  map[string]context.CancelCauseFunc{},
 		slots: make(chan struct{}, maxRunning),
-		jobs:  jobs{byID: map[string]*job{}},
+		jobs:  jobs{byID: map[string]*job{}, waiting: make(chan struct{}, maxWaiting)},
 	}, nil
 }
 
@@ -263,7 +263,8 @@ func (s *Server) answer(id string, result any, failure *opError) error {
 
 // inTurn waits for one of the places of the requests that run, and then does the request.
 func (s *Server) inTurn(ctx context.Context, head header, frame []byte) (any, *opError) {
-	// A wait for a job does nothing but wait, so it takes no place from the requests that work.
+	// A wait for a job does nothing but wait, so it takes no place from the requests that work: it
+	// has places of its own.
 	if head.Op != "job_wait" {
 		select {
 		case s.slots <- struct{}{}:
