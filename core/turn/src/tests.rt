@@ -16,7 +16,13 @@ fn open(max_model_calls: u32) -> Event {
         max_model_calls,
         mode: Mode::Work,
     };
-    Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: false }
+    Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: false,
+        on_result: false,
+    }
 }
 
 fn steering() -> Event {
@@ -72,8 +78,13 @@ fn a_resumed_turn_asks_the_model_at_once()
         mode: Mode::Work,
     };
     let mut machine = Machine::new();
-    let effects = machine
-        .step(Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: true });
+    let effects = machine.step(Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: true,
+        on_result: false,
+    });
     assert!(matches!(effects.first(), Some(Effect::ModelRequest { .. })));
 }
 

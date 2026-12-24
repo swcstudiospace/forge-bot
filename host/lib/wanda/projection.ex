@@ -70,6 +70,11 @@ defmodule Wanda.Projection do
   def apply_commit(%__MODULE__{} = state, %{at: at, entries: entries}),
     do: Enum.reduce(entries, %{state | updated_at: at}, &entry(&2, &1))
 
+  @doc "Whether the turn's last row is a result, which a turn may not end on."
+  @spec on_result?(t()) :: boolean()
+  def on_result?(%__MODULE__{turn: %{last: :result}}), do: true
+  def on_result?(%__MODULE__{}), do: false
+
   @doc "The model's context, oldest first."
   @spec context(t()) :: [map()]
   def context(%__MODULE__{messages: messages}), do: Enum.reverse(messages)

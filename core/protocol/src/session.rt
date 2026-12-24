@@ -4,12 +4,12 @@
 //! turn loop, and each effect of the turn is one frame back.
 
 use crate::body::{self, Body};
-use crate::effect::{self, refusal_name};
+use crate::effect;
 use crate::envelope::{self, Envelope, Reject};
 use crate::json;
 use wanda_edit::{Verdict, Why};
-use wanda_turn::machine::Machine;
-use wanda_turn::types::{Effect, Event, Refusal};
+use wanda_turn::machine::{Machine, copy};
+use wanda_turn::types::Event;
 
 /// The largest payload of a frame, either way.
 pub const MAX_FRAME: usize = 1_048_576;
@@ -31,8 +31,10 @@ pub enum Answer {
     Echo,
     /// Send these frames, in order, and go on. There may be none.
     Reply(Vec<Vec<u8>>),
-    /// Send this frame and end: the host and the core cannot understand each other.
+    /// Send this frame and end: the host and the core speak different versions.
     Fatal(Vec<u8>),
+    /// Send this frame and end: what had to be written is over `MAX_FRAME`.
+    TooLarge(Vec<u8>),
 }
 
 #[derive(Drop)]
@@ -55,11 +57,8 @@ impl Session {
         Session { seq: 0, machine: Machine::new(), run: None }
     }
 
-    /// Answers one frame's payload.
+    /// Answers one frame's payload, which the caller has held to `MAX_FRAME`.
     pub fn handle(&mut self, payload: &[u8]) -> Answer {
-        if payload.len() > MAX_FRAME {
-            return Answer::Fatal(self.error(b"", Reason::FrameTooLarge));
-        }
         let nodes = match json::parse(payload) {
             Ok(nodes) => nodes,
             Err(_) => return one(self.error(b"", Reason::InvalidJson)),
@@ -129,9 +128,7 @@ impl Session {
             }
             None => {
                 if matches!(&event, Event::Open { .. }) {
-                    let mut run = Vec::new();
-                    run.extend_from_slice(run_id);
-                    self.run = Some(run);
+                    self.run = Some(copy(run_id));
                 }
             }
         }
@@ -143,19 +140,14 @@ impl Session {
         let seq_before = self.seq;
         let mut frames = Vec::new();
         for effect in effects {
-            let frame = match &effect {
-                Effect::Refused(why) => self.refusal(run_id, refusal_name(*why)),
-                other => {
-                    let (kind, body) = effect::write(other, delta);
-                    self.frame(kind, run_id, &body)
-                }
-            };
+            let (kind, body) = effect::write(&effect, delta);
+            let frame = self.frame(kind, run_id, &body);
             // The limits on what an event may hold keep this from happening. If it ever did,
             // the frames built for this event are dropped unsent, so their seq numbers are
             // handed back: the error frame takes the next one and no number is skipped.
             if frame.len() > MAX_FRAME {
                 self.seq = seq_before;
-                return Answer::Fatal(self.error(run_id, Reason::FrameTooLarge));
+                return Answer::TooLarge(self.error(run_id, Reason::FrameTooLarge));
             }
             frames.push(frame);
         }
@@ -173,10 +165,6 @@ impl Session {
             Reason::InvalidEvent => b"invalid_event",
             Reason::WrongRun => b"wrong_run",
         };
-        self.refusal(run_id, name)
-    }
-
-    fn refusal(&mut self, run_id: &[u8], name: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(b"{\"reason\":\"");
         body.extend_from_slice(name);

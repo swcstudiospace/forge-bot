@@ -28,7 +28,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 
 | `type` | Body | Meaning |
 |---|---|---|
-| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished`, `queued`, `resume`, `mode` | Starts the turn |
+| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished`, `queued`, `resume`, `on_result`, `mode` | Starts the turn |
 | `input` | `id`, `lane`, `source`, `content` | Something for the turn |
 | `model.delta` | `content` | Part of a reply |
 | `model.done` | `stop`, and optionally `text`, `calls`, `usage` | The reply |
@@ -36,13 +36,17 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `tool.result` | `id`, `ok`, `content` | A call ended |
 | `journal.ack` | `n` | The rows of that append are durable |
 | `approval.answer` | `id`, `approved` | |
-| `hook.result` | `stop`, and for `before_tool` optionally `args` | |
+| `hook.result` | `stop`, and for `before_tool` `id` and optionally `args` | |
 | `mode` | `mode` | The operator changed the mode |
 | `cancel` | empty | Ends the turn |
 
-- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; see [The policy](#the-policy)), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides. `mode` is `work` (the default) or `plan`.
+- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; see [The policy](#the-policy)), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides. `on_result` says that the last journalled row is a result: if the turn then ends before the model answers, the core writes the closing `note` first. `mode` is `work` (the default) or `plan`.
 - **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
-- **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
+- **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments, and no `id` twice: a reply that repeats one is refused whole with `invalid_event`, so nothing of it is journalled. Arguments with more than 1,024 names at the top settle their call as `bad_arguments`.
+- **`model.delta`**: `content` is at most 1,044,480 bytes as written, so that the frame that passes it on fits.
+- **`hook.result`**: for `before_tool`, `id` is that of the `hook.invoke` it answers; an answer with another `id` or none is refused with `unknown_call`. The other points take no `id`.
+- **`required`** is a presence check: the arguments must be an object that has those names. The core checks no types or ranges; the host's executors do, so an operator can be asked to approve a call that the executor then refuses.
+- **`seq`**: the core requires the host's and does not otherwise read it.
 
 ## The policy
 
@@ -66,7 +70,7 @@ The core decides what each call may do from the effect class of its tool, the `d
 
 Its body is `lines` (how many the file has), `shown` (at most 4,096 runs of lines that the model was shown) and `edits` (at most 256 parts). Each run and part is `[start, end]`: lines counted from 0, the end left out. A part with `start == end` inserts before line `start`, and any other replaces its lines.
 
-The core answers `edit.accepted` (`{}`) only if every part is inside the file, the parts are in the order of the file and do not overlap (two insertions at one place do), every replaced line is in one run of `shown`, and each insertion has the line before it, or for the start the first line, shown. The runs are given joined, since a part must lie in one. Otherwise it answers `edit.refused` with `reason` (`no_edits`, `out_of_range`, `unseen_lines`, `overlap`), `edit` (which part, from 0) and `line` (from 0). A body past its limits is answered as any body that does not fit, with `invalid_event`. A part is in one run or in none, so the host sends only the runs that hold a part's first line, or the line before an insertion.
+The core answers `edit.accepted` (`{}`) only if every part is inside the file, the parts are in the order of the file and do not overlap (two insertions at one place do), every replaced line is in `shown`, and each insertion has the line before it, or for the start the first line, shown. The host gives the runs in order and joined. Otherwise it answers `edit.refused` with `reason` (`no_edits`, `too_many`, `out_of_range`, `unseen_lines`, `overlap`), `edit` (which part, from 0) and `line` (from 0). A body past its limits is answered as any body that does not fit, with `invalid_event`. With joined runs a part lies in one run or in none, so the host sends only the runs that hold a part's first line, or the line before an insertion.
 
 ## Effects
 
@@ -94,7 +98,7 @@ Rows name what the host already holds; they carry no message text or tool output
 ## The turn
 
 - An input is admitted when the core journals its row. Nothing that depends on rows is asked for before they are acknowledged.
-- Steering and asides are admitted before each request to the model; follow-ups when the turn would stop; continuations after follow-ups.
+- Steering and asides are admitted before each request to the model; follow-ups when the turn would stop; continuations after follow-ups. The core treats an aside exactly as steering.
 - Arguments are checked after the `before_tool` hook. The row, the approval and the execution carry the same bytes.
 - Calls in a row that only read are executed together. Every other call runs alone, in order.
 - A reply cut for length runs none of its calls. With calls, the model is asked again and the third cut in a row ends the turn; with none, the turn ends at once (`output_limit`).
@@ -117,7 +121,7 @@ The transcripts in [core/conformance](../core/conformance/transcripts) show each
 | Another run's `run_id` | `wrong_run` | Goes on |
 | An event that does not fit the turn | `not_open`, `already_open`, `turn_over`, `unexpected_event`, `unknown_call`, `wrong_ack` or `queue_full` | Goes on |
 | Another `v`, in any frame | `unsupported_version` | Exits 4 |
-| A length over the limit | `frame_too_large` | Exits 3 |
+| A length over the limit, read or about to be written | `frame_too_large` | Exits 3 |
 
 ## Exit statuses
 
@@ -125,13 +129,13 @@ The transcripts in [core/conformance](../core/conformance/transcripts) show each
 |---|---|
 | 0 | The input ended between frames |
 | 2 | The input ended inside a frame, or could not be read |
-| 3 | A frame's length was over the limit |
+| 3 | A frame's length, read or to be written, was over the limit |
 | 4 | The frame was for another protocol version |
 | 5 | The answer could not be written |
 
 ## JSON
 
-The parser reads RFC 8259 JSON. It refuses more than that standard in two ways: arrays and objects nest at most 64 deep, and a string holds only valid UTF-8 and whole surrogate pairs.
+The parser reads RFC 8259 JSON. It refuses more than that standard in two ways: arrays and objects nest at most 64 deep, and a string holds only valid UTF-8 and whole surrogate pairs, so a lone surrogate escape such as `\uD800` is refused.
 
 ## What is proved
 

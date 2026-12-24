@@ -109,8 +109,8 @@ defmodule Wanda.ConformanceTest do
       {"input", %{"id" => "u1", "lane" => "steering", "source" => "operator", "content" => ""}},
       {"journal.ack", %{"n" => 0}},
       {"model.done", %{"stop" => "tool_use", "calls" => [call.("a"), call.("b")]}},
-      {"hook.result", %{"stop" => false, "args" => large}},
-      {"hook.result", %{"stop" => false, "args" => large}}
+      {"hook.result", %{"id" => "a", "stop" => false, "args" => large}},
+      {"hook.result", %{"id" => "b", "stop" => false, "args" => large}}
     ]
 
     last =
@@ -179,11 +179,163 @@ defmodule Wanda.ConformanceTest do
     CorePort.close(port)
   end
 
-  test "there is a transcript for each invariant of SPEC 5.2" do
+  test "a transcript shows each invariant of SPEC 5.2" do
     for number <- 1..12 do
       prefix = String.pad_leading("#{number}", 2, "0") <> "-"
-      assert Enum.any?(@names, &String.starts_with?(&1, prefix)), "no transcript #{prefix}"
+
+      assert Enum.any?(
+               @names,
+               &(String.starts_with?(&1, prefix) and shows?(number, steps(&1)))
+             ),
+             "no transcript shows invariant #{number}"
     end
+  end
+
+  # What a transcript has to hold to count for an invariant: its name alone shows nothing. The
+  # test of each transcript shows that the core does answer this way.
+  defp shows?(1, steps), do: Enum.any?(rows(steps), &(&1["status"] == "not_executed"))
+
+  defp shows?(2, steps),
+    do:
+      Enum.any?(rows(steps), &(&1["status"] == "may_have_had_effects")) and
+        Enum.any?(rows(steps), &(&1["status"] == "not_executed"))
+
+  defp shows?(3, steps),
+    do:
+      Enum.any?(events(steps), &(&1["body"]["stop"] == "length" and &1["body"]["calls"] != [])) and
+        effects(steps, "tool.execute") == []
+
+  defp shows?(4, steps),
+    do:
+      Enum.any?(events(steps), &(&1["body"]["stop"] == "end" and &1["body"]["calls"] != [])) and
+        effects(steps, "tool.execute") != []
+
+  # An acknowledgement that is not the one waited for starts nothing.
+  defp shows?(5, steps),
+    do:
+      Enum.any?(effects(steps, "error"), &(&1["reason"] == "wrong_ack")) and
+        effects(steps, "tool.execute") != []
+
+  # An input came while a call ran, and was journalled after the result.
+  defp shows?(6, steps) do
+    running = Enum.drop_while(steps, fn {_event, out} -> not has?(out, "tool.execute") end)
+
+    Enum.any?(events(running), &(&1["type"] == "input")) and
+      match?([%{"row" => "result"} | _], rows(running)) and
+      Enum.any?(rows(running), &(&1["row"] == "input"))
+  end
+
+  defp shows?(7, steps), do: Enum.any?(rows(steps), &(&1["row"] == "note"))
+
+  defp shows?(8, steps) do
+    rewritten = for %{"body" => %{"args" => args}} <- events(steps), do: args
+    ran = for body <- effects(steps, "tool.execute"), call <- body["calls"], do: call["args"]
+    Enum.any?(rewritten, &(&1 in ran))
+  end
+
+  defp shows?(9, steps), do: effects(steps, "tool.interrupt") != []
+  defp shows?(10, steps), do: Enum.any?(effects(steps, "turn.end"), &(&1["unadmitted"] != []))
+
+  # The events after a delta are taken although nothing answered what was emitted.
+  defp shows?(11, steps),
+    do: effects(steps, "event.emit") != [] and effects(steps, "error") == []
+
+  defp shows?(12, steps),
+    do:
+      Enum.any?(rows(steps), &(&1["status"] == "unknown")) and
+        effects(steps, "tool.execute") == []
+
+  defp events(steps), do: Enum.map(steps, &elem(&1, 0))
+  defp has?(out, type), do: Enum.any?(out, &(&1["type"] == type))
+
+  defp effects(steps, type),
+    do: for({_event, out} <- steps, %{"type" => ^type, "body" => body} <- out, do: body)
+
+  defp rows(steps), do: Enum.flat_map(effects(steps, "journal.append"), & &1["rows"])
+
+  # SPEC 5.2 (1) and (6): the rows after a reply are its results, one for each call, in order.
+  defp paired?([%{"row" => "assistant", "calls" => calls} | rest]) do
+    {results, rest} = Enum.split(rest, length(calls))
+
+    Enum.map(results, &{&1["row"], &1["id"]}) == Enum.map(calls, &{"result", &1["id"]}) and
+      paired?(rest)
+  end
+
+  defp paired?([_row | rest]), do: paired?(rest)
+  defp paired?([]), do: true
+
+  # Plays events that are too large or too many to record, and gives what answers the last one.
+  defp last_answer(port, events) do
+    events
+    |> Enum.with_index()
+    |> Enum.map(fn {{type, body}, seq} ->
+      answers(port, %{"type" => type, "body" => body}, seq)
+    end)
+    |> List.last()
+    |> Enum.map(&decode!/1)
+  end
+
+  defp opening(tool),
+    do: [
+      {"open", %{"tools" => [tool], "max_model_calls" => 2}},
+      {"input", %{"id" => "u1", "lane" => "steering", "source" => "operator", "content" => ""}},
+      {"journal.ack", %{"n" => 0}}
+    ]
+
+  test "a reply that repeats a call id is refused whole" do
+    port = start()
+    tool = %{"name" => "write", "class" => "write", "decision" => "allow"}
+    call = %{"id" => "a", "name" => "write", "args" => %{}}
+    reply = {"model.done", %{"stop" => "tool_use", "calls" => [call, call]}}
+
+    assert [%{type: "error", body: %{"reason" => "invalid_event"}}] =
+             last_answer(port, opening(tool) ++ [reply])
+
+    CorePort.close(port)
+  end
+
+  # The names are compared with each other, so their count is bounded.
+  test "arguments with too many names settle their call as bad" do
+    port = start()
+    tool = %{"name" => "write", "class" => "write", "decision" => "allow"}
+
+    call = fn id, names ->
+      %{"id" => id, "name" => "write", "args" => Map.new(1..names, &{"k#{&1}", 0})}
+    end
+
+    events = [
+      {"model.done", %{"stop" => "tool_use", "calls" => [call.("a", 1025), call.("b", 1024)]}},
+      {"journal.ack", %{"n" => 1}},
+      {"tool.result", %{"id" => "b", "ok" => true, "content" => ""}}
+    ]
+
+    assert [%{type: "journal.append", body: %{"rows" => rows}}] =
+             last_answer(port, opening(tool) ++ events)
+
+    assert Enum.map(rows, &{&1["id"], &1["status"], &1["why"]}) == [
+             {"a", "not_executed", "bad_arguments"},
+             {"b", "ok", nil}
+           ]
+
+    CorePort.close(port)
+  end
+
+  test "an edit check names a limit, and takes runs that touch as shown" do
+    port = start()
+    edits = for line <- 0..256, do: [line, line + 1]
+    over = %{"lines" => 300, "shown" => [[0, 300]], "edits" => edits}
+    touching = %{"lines" => 9, "shown" => [[0, 3], [3, 6]], "edits" => [[1, 5]]}
+
+    assert [%{type: "edit.refused", body: refusal}] = last_answer(port, [{"edit.check", over}])
+
+    assert refusal == %{"reason" => "too_many", "edit" => 0, "line" => 0}
+
+    assert [%{type: "edit.accepted"}] =
+             port
+             |> answers(%{"type" => "edit.check", "body" => touching}, 1)
+             |> Enum.map(&decode!/1)
+
+    CorePort.close(port)
   end
 
   for name <- @names do
@@ -210,6 +362,12 @@ defmodule Wanda.ConformanceTest do
       ends = written |> Enum.map(&decode!/1) |> Enum.filter(&(&1.type == "turn.end"))
       assert length(ends) == 1
       assert Enum.all?(ends, &(&1.body["reason"] in @reasons))
+
+      journalled = rows(steps(name))
+      assert paired?(journalled), "a call without its one result"
+
+      # SPEC 5.2 (7): a turn that ended does not end on a result.
+      assert List.last(journalled)["row"] != "result"
 
       replayed = Enum.flat_map(play(name), fn {_event, _expected, frames} -> frames end)
       assert replayed == written

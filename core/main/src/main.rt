@@ -96,6 +96,10 @@ fn main() -> u8 {
                 let _ = send(&frame);
                 return EXIT_PROTOCOL;
             }
+            Answer::TooLarge(frame) => {
+                let _ = send(&frame);
+                return EXIT_TOO_LARGE;
+            }
         }
     }
 }

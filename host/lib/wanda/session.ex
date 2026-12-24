@@ -222,7 +222,8 @@ defmodule Wanda.Session do
       "hooks" => state.config.hook_points,
       "unfinished" => unfinished,
       "queued" => Enum.map(queued, &Map.take(&1, ["id", "lane", "source"])),
-      "resume" => resume
+      "resume" => resume,
+      "on_result" => Projection.on_result?(state.projection)
     }
 
     drive(
@@ -237,7 +238,13 @@ defmodule Wanda.Session do
   defp ensure_turn(state), do: state
 
   defp end_turn(state, reason) do
-    state = commit(state, [%{"kind" => "turn_ended", "reason" => reason}])
+    # The core writes the closing note itself. A turn that is closed without a core needs it too.
+    note =
+      if Projection.on_result?(state.projection),
+        do: [%{"kind" => "note", "reason" => reason}],
+        else: []
+
+    state = commit(state, note ++ [%{"kind" => "turn_ended", "reason" => reason}])
     broadcast(state, {:turn_ended, reason})
     state
   end
@@ -262,7 +269,7 @@ defmodule Wanda.Session do
       {:ok, [%{type: "error", body: %{"reason" => reason}}], core}
       when type in ["model.done", "hook.result"] and
              reason in ["invalid_event", "invalid_json"] ->
-        refused(%{state | core: core}, type, reason, events)
+        refused(%{state | core: core}, type, body, reason, events)
 
       {:ok, effects, core} ->
         {state, more} =
@@ -280,13 +287,15 @@ defmodule Wanda.Session do
 
   # What a model or a hook wrote can be past the core's limits, such as arguments nested too deep.
   # The core changes nothing when it refuses, so the step is answered as failed.
-  defp refused(state, "model.done", reason, events) do
+  defp refused(state, "model.done", _body, reason, events) do
     Logger.warning("session #{state.id}: the core refused the model's reply: #{reason}")
     drive(%{state | reply: nil}, [{"model.error", %{}} | events])
   end
 
-  defp refused(state, "hook.result", _reason, events),
-    do: drive(state, [{"hook.result", %{"stop" => true}} | events])
+  defp refused(state, "hook.result", body, _reason, events) do
+    stop = body |> Map.take(["id"]) |> Map.put("stop", true)
+    drive(state, [{"hook.result", stop} | events])
+  end
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))
@@ -335,7 +344,8 @@ defmodule Wanda.Session do
     %{hooks: {hooks, opts}} = state.config
     call = if point == "before_tool", do: request(body)
     point = Map.fetch!(@points, point)
-    {start_task(state, :hook, point, fn -> hooks.invoke(point, call, opts) end), []}
+    meta = {point, body["id"]}
+    {start_task(state, :hook, meta, fn -> hooks.invoke(point, call, opts) end), []}
   end
 
   defp effect("turn.end", %{"reason" => reason}, state) do
@@ -487,7 +497,7 @@ defmodule Wanda.Session do
   defp finished(:approval, id, answer, state),
     do: drive(state, [{"approval.answer", %{"id" => id, "approved" => answer == true}}])
 
-  defp finished(:hook, point, answer, state) do
+  defp finished(:hook, {point, id}, answer, state) do
     body =
       case answer do
         :cont ->
@@ -502,6 +512,8 @@ defmodule Wanda.Session do
           %{"stop" => true}
       end
 
+    # The core takes an answer about a call only under that call's id.
+    body = if id, do: Map.put(body, "id", id), else: body
     drive(state, [{"hook.result", body}])
   end
 
