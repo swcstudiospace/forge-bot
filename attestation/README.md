@@ -29,8 +29,9 @@ the effective LOG tip, and `chain_snapshot().0` reports that effective tip
 still fails verify closed until the next `attest`/`post_upgrade`
 reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded` windows
 prove canonical membership only when tied to consensus state (tip ROOT
-or checkpoint anchor, F-31) — a caller-supplied end root alone proves
-only window self-consistency.
+or checkpoint anchor, F-31/F-39) — an explicit caller-supplied end root
+alone never certifies; untied windows (incl. >1 bounded walk behind
+anchor/tip) fail closed.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48).
 
 ## Deployment & bootstrap (F-24)
@@ -67,11 +68,16 @@ as a platform controller, not a proven deployer identity: restrict
 install rights to the intended deployer (sole platform controller)
 before installing.
 
-> **MERGE BLOCKED — W1 exit is NOT receipted at HEAD (F-14/F-36):** the
+> **MERGE BLOCKED — W1 exit is NOT receipted at HEAD (F-14/F-36/F-38):** the
 > historical drill in `W1-RECEIPT.md` ran against pre-fix code and a
 > fresh-install re-drill at reviewed HEAD was NOT executed. Do not merge
 > this PR as Phase-0/W1 proof until that re-drill is executed and
 > receipted; unit tests alone do not prove the bootstrap path.
+> Round-4 (F-38): the re-drill (install -> set_reviewer_allowed ->
+> submit -> flush -> verify) is still NOT executed or re-receipted —
+> this fix session ran no replica drill, so the init-caller seeding
+> and fail-closed allowlist bootstrap remain unproven on a real
+> replica and this PR must not merge as Phase-0/W1 proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

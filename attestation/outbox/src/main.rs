@@ -970,6 +970,10 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
 /// bytes to it instead of losing the claimed entries.
 fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     if std::fs::hard_link(claim, spill).is_ok() {
+        // F-41: restored spill inherits claim mode; force 0600.
+        if let Ok(f) = std::fs::File::open(spill) {
+            make_private(&f);
+        }
         let _ = std::fs::remove_file(claim);
         return Ok(());
     }
@@ -986,10 +990,16 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     // lands, so a failed restore leaves both copies intact.
     let tmp = spill.with_file_name(format!("outbox-spill.restore.{}", lock_token()));
     let written = (|| -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // F-41 (round-4): restored spill must be 0600 like every other
+        // outbox file, not umask-default (commonly 0644) until a later
+        // append happens to chmod it.
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp)?;
+        make_private(&f);
         f.write_all(&bytes)?;
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             f.write_all(b"\n")?;
@@ -1168,7 +1178,7 @@ fn sweep_orphan_claims(
     if !fresh.is_empty() {
         for e in fresh.iter_mut() {
             force_pending(e);
-            e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
+            e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
             entries.push(e.clone());
         }
         write_entries(data_dir, entries, lock)?;
@@ -1224,7 +1234,7 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
     };
     for mut e in spilled {
         force_pending(&mut e);
-        e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
+        e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
         entries.push(e);
     }
     if let Err(e) = write_entries(data_dir, entries, lock) {
@@ -1522,7 +1532,7 @@ async fn main() -> Result<()> {
                     // assigning seq, so this entry can never queue ahead
                     // of an earlier spilled entry.
                     merge_spill(&data_dir, &mut entries, &_lock)?;
-                    let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
+                    let seq = entries.iter().map(|e| e.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
                     entries.push(OutboxEntry { seq, ..entry });
                     write_entries(&data_dir, &entries, &_lock)?;
                     // Fire-and-forget: no network was touched.
@@ -1553,7 +1563,16 @@ async fn main() -> Result<()> {
             let canister = Principal::from_text(arg(&args, "--canister")?)?;
             let identity = PathBuf::from(arg(&args, "--identity")?);
             let allow_local_replica = has_flag(&args, "--allow-local-replica");
-            let _lock = acquire_lock(&data_dir)?;
+            // F-42 (round-4): flush exits 0 on every other failure
+            // (entries stay pending); a 120s lock-busy bail must not
+            // propagate out of main as a nonzero exit either.
+            let _lock = match acquire_lock(&data_dir) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("flush: outbox lock unavailable ({e:#}); entries stay pending");
+                    return Ok(());
+                }
+            };
             let mut entries = read_entries(&data_dir)?;
             // F-47: the locked `read_entries` above quarantines corrupt
             // lines on every read. Every early exit below must persist the

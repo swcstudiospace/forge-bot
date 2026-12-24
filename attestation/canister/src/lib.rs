@@ -1655,8 +1655,12 @@ fn effective_count() -> u64 {
     // F-2 (round-2): bound by the RAW tip, not `log_tip` (which skips
     // corrupt records) — hiding a corrupt tip key would let scans /
     // snapshot report a shorter log and attest reuse its index.
-    let raw = raw_log_tip();
-    count().max(raw.map(|t| t.saturating_add(1)).unwrap_or(0))
+    // F-40 (round-4): bound query/scan/verify paths by the raw LOG
+    // tip alone, never `max(count(), raw+1)`. A torn/corrupt-inflated
+    // COUNT (>100 above the real tip) previously made `find_by_pr`
+    // start past all real entries and `chain_snapshot` report a
+    // phantom count; the attest path already ignores inflated COUNT.
+    raw_log_tip().map(|t| t.saturating_add(1)).unwrap_or(0)
 }
 
 /// Bounded window scan: at most `MAX_SCAN_PER_CALL` entries starting at
@@ -2029,18 +2033,11 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         || (tip_end_is_clean(effective_count())
             && forward_walk_ties(end, effective_count(), current_root(), prev_root))
         || anchor_walk_ties(anchor_next, anchor_root, log_index, start_root)
-        // F-33 (round-3): explicit-root intermediate windows. The
-        // recomputed end root above was required to equal the
-        // caller-supplied root exactly, recomputing every entry from
-        // `prev_root_for`'s root (genesis, or the recomputed stored
-        // predecessor root — never caller-supplied). This proves the
-        // window recomputes predecessor->expected root; canonical
-        // membership for a long log is proved by the caller chaining
-        // consecutive windows to a final empty-root tip window tied
-        // to ROOT (outbox `verify_chain` requires every window plus
-        // the tip window). A single explicit-root call alone proves
-        // only that window, not tip membership.
-        || !expected_end_root.is_empty()
+        // F-39 (round-4): no unconditional explicit-root fallback. A
+        // non-empty caller-supplied root (e.g. from an uncertified
+        // outbox query) only proves window self-consistency, so it
+        // must ALSO tie above to tip ROOT / checkpoint anchor; a
+        // stale or fork prefix root fails closed here.
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -2930,7 +2927,7 @@ mod tests {
         // F-33: an explicit-root window recomputing genesis->root passes
         // as a window proof (canonical membership needs chaining to a
         // tip window); empty root without a tip/anchor tie fails closed.
-        assert!(chain_window(0, 2, &e1.entry_hash), "explicit root window recomputes from genesis");
+        assert!(!chain_window(0, 2, &e1.entry_hash), "F-39: explicit root alone untied (genesis anchor, tip beyond window) fails closed");
         assert!(!chain_window(0, 2, ""), "empty root untied mid-log fails closed");
         assert_eq!(checkpoint_anchor(), (0, genesis_root()), "verify must not persist checkpoint");
         assert!(!chain_window(0, 2, &"f".repeat(64)));
@@ -2955,7 +2952,7 @@ mod tests {
         assert!(!tip_end_is_clean(3), "corrupt raw tip is never clean");
         assert!(!tip_end_is_clean(2));
         assert_eq!(effective_end_root(2, ""), "");
-        assert!(chain_window(0, 2, &e1.entry_hash), "explicit-root window recomputes genesis->e1 (window proof only)");
+        assert!(!chain_window(0, 2, &e1.entry_hash), "F-39: explicit-root untied window fails closed at corrupt tip");
         assert!(!chain_window(0, 2, ""), "empty root cannot certify against corrupt tip");
         assert!(!chain_certified(0));
     }
@@ -2980,6 +2977,20 @@ mod tests {
             .iter()
             .any(|a| a.log_index == 1));
         assert!(verify_attestation(1, e1.findings_hash.clone()));
+    }
+
+    #[test]
+    fn inflated_count_bounded_by_raw_tip() {
+        // F-40: COUNT torn to 1000 while LOG tip is 1 must not hide
+        // real entries from scans/snapshot (bound is raw LOG tip).
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "infl-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "infl-b");
+        plant(&[(0, e0), (1, e1.clone())], root_of(&e1), 1000);
+        assert_eq!(count(), 1000);
+        assert_eq!(effective_count(), 2, "query bound is raw LOG tip, not inflated COUNT");
+        assert_eq!(chain_snapshot().0, 2);
+        assert!(find_by_pr(e1.repo.clone(), e1.pr).iter().any(|a| a.log_index == 1));
     }
 
     #[test]
@@ -3170,8 +3181,8 @@ mod tests {
         // successor walk to the anchor in one call).
         // F-33: explicit-root windows chain on a long log regardless
         // of anchor distance; empty-root tip window ties to ROOT.
-        assert!(chain_window(0, 100, &entries[99].1.entry_hash));
-        assert!(chain_window(100, 200, &entries[199].1.entry_hash));
+        assert!(!chain_window(0, 100, &entries[99].1.entry_hash), "F-39: deep window >1 walk behind anchor/tip fails closed untied");
+        assert!(chain_window(100, 200, &entries[199].1.entry_hash), "forward-walk ties to anchor within one window");
         assert!(chain_window(200, 251, ""));
         // F-28: deep dedup >100 entries behind the anchor cannot be
         // revalidated within one bounded walk — fails closed instead
