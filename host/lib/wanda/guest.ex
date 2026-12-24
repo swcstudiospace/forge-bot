@@ -29,10 +29,10 @@ defmodule Wanda.Guest do
   @doc """
   Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
   that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
-  program is given) and `token_by`. `:frame` sends the token as a first frame and is the default
-  without `args`; `:env` puts it in the environment, where commands can read it from `/proc`, and is
-  the default with `args`. `greet_within` and `kill_within` are how many milliseconds the executor
-  may take to greet and to answer a kill.
+  program is given) and, then required, `token_by`. `:frame` sends the token as a first frame and is
+  the default without `args`; `:env` puts it in the environment, where commands can read it from
+  `/proc`. `greet_within` and `kill_within` are how many milliseconds the executor may take to greet
+  and to answer a kill.
   """
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -155,8 +155,11 @@ defmodule Wanda.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    by = if Keyword.has_key?(opts, :args), do: :env, else: :frame
-    token_by = Keyword.get(opts, :token_by, by)
+    # A caller that names its own program says how that program takes its token.
+    token_by =
+      if Keyword.has_key?(opts, :args),
+        do: Keyword.fetch!(opts, :token_by),
+        else: Keyword.get(opts, :token_by, :frame)
 
     args =
       Keyword.get_lazy(opts, :args, fn -> root_args(token_by, Keyword.fetch!(opts, :root)) end)
