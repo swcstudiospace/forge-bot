@@ -64,8 +64,11 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    // F-27: mirror the canister — reject the management principal
+    // (`aaaaa-aa`), which no user identity can authenticate as.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&input.reviewer_principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => {
             return Err(
                 "reviewer_principal must be a valid non-anonymous principal".to_string(),
@@ -360,12 +363,24 @@ impl OutboxLock {
     /// this holder was suspended, so a stale holder never writes entries.
     fn assert_held(&self) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
+        // F-22: pin the path's dev/ino before reading its content and
+        // re-check after, so a successor's rename+hardlink swap landing
+        // between the content read and the inode check cannot pair a
+        // stale token read with a fresh inode (or vice versa). This
+        // fence runs on every write (write_entries), so a lease lost
+        // during a long network delivery fails the ack persist and the
+        // entry is safely redelivered via canister dedup.
+        let before = std::fs::metadata(&self.path)
+            .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
         let content = std::fs::read_to_string(&self.path)
             .with_context(|| format!("outbox lock {} lost", self.path.display()))?;
+        let path_meta = std::fs::metadata(&self.path)?;
+        if (before.dev(), before.ino()) != (path_meta.dev(), path_meta.ino()) {
+            anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
+        }
         if content.trim() != self.token {
             anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
         }
-        let path_meta = std::fs::metadata(&self.path)?;
         let own_meta = self.file.lock().unwrap().metadata()?;
         if (path_meta.dev(), path_meta.ino()) != (own_meta.dev(), own_meta.ino()) {
             anyhow::bail!("outbox lock {} lost to another holder", self.path.display());
@@ -442,11 +457,21 @@ fn lock_token() -> String {
     // would make lock/tmp/claim names pre-plantable in a shared data_dir.
     let rand_hex = {
         use std::io::Read;
-        let mut f = std::fs::File::open("/dev/urandom")
-            .expect("F-26: /dev/urandom unavailable; refusing predictable lock token");
-        f.read_exact(&mut rnd)
-            .expect("F-26: /dev/urandom read failed; refusing predictable lock token");
-        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        // F-15: never panic here — lock_token is reachable from Drop
+        // (OutboxLock/SpillLock trash names), where a panic during
+        // unwinding aborts. Fall back to a splitmix64 mix of
+        // pid/nanos/counter (still unique per call via the counter).
+        match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd)) {
+            Ok(()) => rnd.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            Err(_) => {
+                let mut z = (nanos as u64)
+                    ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ COUNTER.load(Ordering::SeqCst).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                format!("{:016x}", z ^ (z >> 31))
+            }
+        }
     };
     format!(
         "{}-{nanos}-{}-{rand_hex}",
@@ -926,11 +951,16 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
         Ok(_lock) => {
             _lock.assert_held()?;
             let created = !spill_path(data_dir).exists();
+            // F-28: O_NOFOLLOW — a pre-planted spill symlink must fail
+            // closed (ELOOP) instead of redirecting the append and the
+            // chmod 0600 (`make_private`) to its target outside data_dir,
+            // consistent with O_NOFOLLOW identity handling elsewhere.
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
                 .create(true)
                 .append(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(spill_path(data_dir))?;
             make_private(&f);
             terminate_partial_final_line(&mut f)?;
@@ -1246,9 +1276,12 @@ fn sweep_orphan_claims(
         .collect();
     let mut fresh = orphan_claim_entries(data_dir, entries, true)?;
     if !fresh.is_empty() {
+        // F-16: compute next seq once, not per entry (was O(n^2)).
+        let mut next_seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
         for e in fresh.iter_mut() {
             force_pending(e);
-            e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
+            e.seq = next_seq;
+            next_seq = next_seq.saturating_add(1);
             entries.push(e.clone());
         }
         write_entries(data_dir, entries, lock)?;
@@ -1304,9 +1337,12 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
             }
         }
     };
+    // F-16: compute next seq once, not per entry (was O(n^2)).
+    let mut next_seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
     for mut e in spilled {
         force_pending(&mut e);
-        e.seq = entries.iter().map(|x| x.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
+        e.seq = next_seq;
+        next_seq = next_seq.saturating_add(1);
         entries.push(e);
     }
     if let Err(e) = write_entries(data_dir, entries, lock) {
@@ -1377,6 +1413,16 @@ fn open_identity_file(identity_pem: &Path) -> Result<std::fs::File> {
     }
     if md.uid() != unsafe { libc::geteuid() } {
         anyhow::bail!("identity file {} is not owned by the current user", identity_pem.display());
+    }
+    // F-21: an owner-only mode on one name proves nothing if the same
+    // inode is hardlinked at a group/world-readable path elsewhere —
+    // reject any extra link instead of trusting this path's mode alone.
+    if md.nlink() != 1 {
+        anyhow::bail!(
+            "identity file {} must have exactly one hard link; got {} (remove extra links)",
+            identity_pem.display(),
+            md.nlink()
+        );
     }
     if md.mode() & 0o077 != 0 {
         anyhow::bail!(
@@ -1491,16 +1537,11 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
     let bytes = agent.query(canister, "chain_snapshot").call().await?;
     let snap: (u64, String) = Decode!(bytes.as_slice(), (u64, String))?;
-    // F-29: effective_count counts a corrupt raw tip, pairing it with a
-    // ROOT that does not name it; refuse to treat such a snapshot as a
-    // complete log (verify fails closed rather than silently truncating).
-    if snap.0 > 0 {
-        let tip = snap.0 - 1;
-        let b = agent.query(canister, "is_corrupt_attestation").with_arg(Encode!(&tip)?).call().await?;
-        if Decode!(b.as_slice(), bool)? {
-            anyhow::bail!("verify: corrupt tip at index {tip} (snapshot count {} includes it); log is not complete — see is_corrupt_attestation", snap.0);
-        }
-    }
+    // F-3/F-8: do not bail Err on a corrupt tip — the canister snapshot
+    // now reports the clean tip, and when the count still includes a
+    // corrupt tip the windows below fail closed as Ok(false) (matching
+    // canister verify_attestation), not an inconclusive anyhow Err.
+    // A corrupt record in a middle window likewise fails its window.
     Ok(snap)
 }
 
@@ -1717,9 +1758,15 @@ async fn main() -> Result<()> {
             // F-20: read-only listing — never quarantine (write files)
             // without holding the lock; corrupt lines are skipped.
             let mut entries = read_entries_readonly(&data_dir)?;
-            entries.extend(read_spill_entries_readonly(&data_dir)?);
+            // F-33: resolve orphan claims against the base entries BEFORE
+            // extending with spill — orphan_claim_entries counts the
+            // spill file itself once, so extending first double-counted
+            // spill copies and could absorb a legitimate duplicate
+            // verdict present only in an orphan claim.
             // F-87: count orphan-claim entries recovered on next flush.
-            entries.extend(orphan_claim_entries(&data_dir, &entries, false)?);
+            let orphans = orphan_claim_entries(&data_dir, &entries, false)?;
+            entries.extend(read_spill_entries_readonly(&data_dir)?);
+            entries.extend(orphans);
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())
@@ -2099,6 +2146,8 @@ mod tests {
             Box::new(|i| i.repo = "x".repeat(129)),
             Box::new(|i| i.repo = "bad\u{1}repo".to_string()),
             Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.reviewer_principal = "aaaaa-aa".to_string()), // F-27 management principal
+            Box::new(|i| i.reviewer_principal = "2vxsx-fae".to_string()), // anonymous
             Box::new(|i| i.reviewer_principal = "x".repeat(129)),
             Box::new(|i| i.score = String::new()),
             Box::new(|i| i.score = "x".repeat(17)),
@@ -2466,6 +2515,24 @@ mod tests {
     }
 
     #[test]
+    fn symlinked_spill_is_refused_and_target_untouched() {
+        // F-28: a pre-planted spill symlink must fail closed (O_NOFOLLOW);
+        // the append and chmod 0600 must not reach its target.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("spilllink");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside-target.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, spill_path(&dir)).unwrap();
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        assert!(append_spill_entry(&dir, &entry).is_err(), "symlinked spill must be refused");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me", "target must not be appended to");
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644, "target must not be chmodded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn private_files_and_unpredictable_tokens() {
         // F-21: lock/outbox/spill/quarantine files are 0600 and lock
         // tokens carry an unpredictable random suffix.
@@ -2626,6 +2693,12 @@ mod tests {
         let link = dir.join("link.pem");
         std::os::unix::fs::symlink(&pem, &link).unwrap();
         assert!(check_identity_owner_only(&link).is_err(), "symlink identity must be rejected");
+        // F-21: a second hard link to the same owner-only inode (e.g. at
+        // a group-readable path) must be rejected despite the 0600 mode.
+        std::fs::set_permissions(&pem, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = dir.join("alias.pem");
+        std::fs::hard_link(&pem, &alias).unwrap();
+        assert!(check_identity_owner_only(&pem).is_err(), "hardlinked identity must be rejected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

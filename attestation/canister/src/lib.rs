@@ -250,8 +250,13 @@ pub fn is_authorized_caller(caller: &str, reviewer_principal: &str) -> bool {
     ) else {
         return false;
     };
+    // F-27: the management canister can never authenticate as a user
+    // identity, so it can never be a reviewer/caller (dead allowlist entry).
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     caller != Principal::anonymous()
+        && caller != management
         && reviewer != Principal::anonymous()
+        && reviewer != management
         && caller == reviewer
 }
 
@@ -272,8 +277,11 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    // F-27: reject the management principal (`aaaaa-aa`) too — no user
+    // identity can authenticate as it, so it can never attest.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&input.reviewer_principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => {
             return Err(
                 "reviewer_principal must be a valid non-anonymous principal".to_string(),
@@ -724,9 +732,41 @@ fn root_cell_ok() -> bool {
 /// anchor to the canonical ROOT hex therefore fails. A planted fork anchor
 /// whose predecessor merely recomputes to its root fails this and falls
 /// back to the genesis anchor in `trusted_checkpoint_anchor`.
+/// F-2: the genesis anchor is ROOT-tied only when recomputing the
+/// stored chain from genesis (within one bounded walk) lands exactly
+/// on the ROOT cell. A self-consistent <=100-entry genesis fork whose
+/// tip never reaches ROOT must not validate early entries merely
+/// because they link locally — `is_valid_stored_entry` gates on this.
+fn genesis_anchor_tied_to_root() -> bool {
+    if !root_cell_ok() {
+        return false;
+    }
+    let n = clean_tip_count();
+    if n == 0 {
+        return current_root() == genesis_root();
+    }
+    if n > MAX_CHAIN_WALK_PER_CALL {
+        return false;
+    }
+    let mut root = genesis_root();
+    for i in 0..n {
+        let Some(e) = LOG.with(|l| l.borrow().get(&i)) else {
+            return false;
+        };
+        if e.log_index != i {
+            return false;
+        }
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    root == current_root()
+}
+
 fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
     if anchor_next == 0 {
-        return anchor_root == genesis_root();
+        return anchor_root == genesis_root() && genesis_anchor_tied_to_root();
     }
     if !root_cell_ok() {
         // F-29 (round-3): a short/corrupt ROOT cannot tie an anchor.
@@ -738,7 +778,7 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
         // gated walked-anchor path (`last_valid_entry`).
         return false;
     }
-    let n = effective_count();
+    let n = clean_tip_count();
     if anchor_next > n {
         return false;
     }
@@ -988,6 +1028,12 @@ fn chain_valid_to_genesis(
 fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
     // F-17: only a ROOT-tied anchor may trust entries.
     let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
+    // F-2: `trusted_checkpoint_anchor` falls back to genesis when the
+    // persisted anchor is untied, and that fallback must never trust
+    // entries without its own ROOT tie (see genesis_anchor_tied_to_root).
+    if anchor_next == 0 && !genesis_anchor_tied_to_root() {
+        return false;
+    }
     valid_from_anchor(idx, entry, anchor_next, anchor_root, |i| {
         LOG.with(|l| l.borrow().get(&i))
     })
@@ -1025,25 +1071,126 @@ fn raw_log_tip() -> Option<u64> {
     LOG.with(|l| l.borrow().iter().rev().next().map(|(k, _)| k))
 }
 
-/// F-30 (canister): `end` may certify against the ROOT cell only when
-/// it is the clean effective tip: `end == effective_count()` *and* the
-/// highest stored record is the last valid entry inside the window
-/// (`raw == end - 1`), so a corrupt/missing tip skipped by `log_tip`
-/// can never make a shorter window posing as the tip pass. An empty
-/// log (`end == 0`, no raw tip) is clean.
+/// F-40: tip count after logically dropping a corrupt trailing suffix.
+/// When the raw tip is corrupt but the last valid entry recomputes
+/// exactly to ROOT, the clean tip is that valid entry (`log_tip()+1`),
+/// not the raw tip — otherwise one torn tip record would block every
+/// window forever. When ROOT instead names the lost corrupt entry,
+/// the raw count is kept (fail closed) until a write reconciles.
+fn clean_tip_count() -> u64 {
+    match raw_log_tip() {
+        None => 0,
+        Some(raw) => {
+            let raw_ok = LOG.with(|l| {
+                l.borrow()
+                    .get(&raw)
+                    .is_some_and(|e| !is_corrupt_record(raw, &e))
+            });
+            if raw_ok {
+                return raw.saturating_add(1);
+            }
+            match log_tip() {
+                Some(tip) => {
+                    let reconciles = root_cell_ok()
+                        && LOG.with(|l| l.borrow().get(&tip)).is_some_and(|e| {
+                            stored_entry_self_valid(tip, &e)
+                                && recomputed_entry_root(&e) == Some(current_root())
+                        });
+                    if reconciles {
+                        tip.saturating_add(1)
+                    } else {
+                        effective_count()
+                    }
+                }
+                None => {
+                    if root_cell_ok() && current_root() == genesis_root() {
+                        0
+                    } else {
+                        effective_count()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// F-30 (canister) + F-40: `end` may certify against ROOT only when it
+/// is the clean tip (`clean_tip_count()`): either the raw tip record
+/// is itself non-corrupt at `end-1`, or a corrupt raw suffix sits
+/// beyond a last valid entry that recomputes to ROOT (logically
+/// reconciled in `clean_tip_count`). An empty log is clean.
 fn tip_end_is_clean(end: u64) -> bool {
-    // F-2 (round-2): `effective_count` now counts the raw tip, so a
-    // corrupt raw tip would satisfy the length check alone — also
-    // require the raw tip record itself to be non-corrupt.
-    end == effective_count()
-        && raw_log_tip().map_or(end == 0, |raw| {
-            raw.saturating_add(1) == end
-                && LOG.with(|l| {
-                    l.borrow()
-                        .get(&raw)
-                        .is_some_and(|e| !is_corrupt_record(raw, &e))
-                })
-        })
+    if end != clean_tip_count() {
+        return false;
+    }
+    match raw_log_tip() {
+        None => end == 0,
+        Some(raw) if raw.saturating_add(1) == end => LOG.with(|l| {
+            l.borrow()
+                .get(&raw)
+                .is_some_and(|e| !is_corrupt_record(raw, &e))
+        }),
+        Some(_) => true,
+    }
+}
+
+/// F-40: drop corrupt LOG records beyond the last valid entry (plus
+/// their CERTIFIED/DEDUP promises and any overshooting checkpoint),
+/// so the next `attest` reallocates the torn tip index instead of
+/// panicking inconclusive forever. Non-corrupt records are kept.
+fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
+    let keep = valid_tip.map(|t| t.saturating_add(1)).unwrap_or(0);
+    // F-13: walk only the numeric-key suffix at/after `keep` (rev
+    // take_while stops at the first key below it), never collect the
+    // whole map — a 1M-entry log with a corrupt tip must not O(n)-collect
+    // in memory on every reconcile. Cost is proportional to the pruned
+    // suffix, not the log. DEDUP is keyed by hash string, so its value
+    // filter cannot range by index; collect only matching keys (bounded
+    // by the pruned count, not the whole map) instead of every key.
+    LOG.with(|l| {
+        let keys: Vec<u64> = l
+            .borrow()
+            .iter()
+            .rev()
+            .take_while(|(k, _)| *k >= keep)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            if l
+                .borrow()
+                .get(&k)
+                .is_some_and(|e| is_corrupt_record(k, &e))
+            {
+                let _ = l.borrow_mut().remove(&k);
+            }
+        }
+    });
+    CERTIFIED.with(|c| {
+        let keys: Vec<u64> = c
+            .borrow()
+            .iter()
+            .rev()
+            .take_while(|(k, _)| *k >= keep)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            let _ = c.borrow_mut().remove(&k);
+        }
+    });
+    DEDUP.with(|d| {
+        let keys: Vec<String> = d
+            .borrow()
+            .iter()
+            .filter(|(_, v)| dedup_log_index(*v) >= keep)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            let _ = d.borrow_mut().remove(&k);
+        }
+    });
+    if checkpoint_anchor().0 > keep {
+        store_checkpoint(keep, valid_root);
+    }
 }
 
 fn last_valid_entry() -> Option<(u64, Attestation)> {
@@ -1140,6 +1287,19 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     // current ROOT, extends it by one entry (prev_hash == ROOT), or
     // the ROOT cell itself is short/corrupt (len != 32). Anything
     // else is inconclusive: leave COUNT/ROOT untouched, fail closed.
+    // F-31/F-13: an all-corrupt log has no valid predecessor to prove
+    // a rewind against, so it fails closed (attest panics inconclusive)
+    // instead of pruning to genesis and reallocating index 0.
+    if last_valid.is_none() && raw_log_tip().is_some() {
+        return None;
+    }
+    // F-40/F-32: a corrupt suffix beyond the last valid entry is
+    // prunable ONLY under an independent ROOT tie (below): the valid
+    // tip already recomputes to ROOT (the torn record never committed)
+    // or passes the certified corrupt-ROOT repair. A checkpoint-walked
+    // fork tip plus a corrupt tail must never redefine ROOT.
+    let corrupt_tail = matches!(&last_valid, Some((i, _)) if tip == Some(*i))
+        && raw_log_tip().is_some_and(|r| tip != Some(r));
     if let Some((idx, entry)) = &last_valid {
         let cur = current_root();
         let root_cell_ok = ROOT.with(|r| r.borrow().get().len() == 32);
@@ -1168,9 +1328,18 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
             && derived.is_some()
             && certified_root(*idx) == derived
             && checkpoint_anchor() == (*idx + 1, derived.unwrap());
+        // F-32: no corrupt_tail waiver — pruning below is reached only
+        // past this gate, i.e. under the ROOT tie or certified repair.
         if !tied && !corrupt_repair {
             return None;
         }
+    }
+    if corrupt_tail {
+        let root = last_valid
+            .as_ref()
+            .and_then(|(_, e)| recomputed_entry_root(e))
+            .unwrap_or(genesis_root());
+        prune_corrupt_tail_beyond(last_valid.as_ref().map(|(i, _)| *i), root);
     }
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
@@ -1586,8 +1755,12 @@ fn init(controllers: Vec<Principal>) {
 /// F-16: controller gate — caller must be an authenticated
 /// (non-anonymous, parseable) principal AND on the stored list.
 pub fn controller_gate_allows(caller: &str, is_listed: bool) -> bool {
+    // F-4: reject the management canister (`aaaaa-aa`) too — init and
+    // set_controller refuse it, and the gate itself must fail closed
+    // even if it were ever inserted by corruption/migration.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(caller) {
-        Ok(p) => p != Principal::anonymous() && is_listed,
+        Ok(p) => p != Principal::anonymous() && p != management && is_listed,
         Err(_) => false,
     }
 }
@@ -1616,8 +1789,13 @@ fn set_reviewer_allowed_as(caller: &str, reviewer_principal: &str, allowed: bool
         return Err("set_reviewer_allowed: caller is not a canister controller".to_string());
     }
     let principal = canonical_principal(reviewer_principal);
+    // F-27: mirror `derive_init_controllers`/`set_controller_as` — the
+    // management canister (`aaaaa-aa`) can never authenticate, so listing
+    // it would create a dead allowlist entry (`is_reviewer_allowed` true,
+    // no authenticable caller). Reject on both allow and delist paths.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => return Err("set_reviewer_allowed: invalid reviewer principal".to_string()),
     }
     ALLOWLIST.with(|a| {
@@ -1652,16 +1830,23 @@ fn controller_listed_count() -> u64 {
 }
 
 fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
-    let principal = canonical_principal(controller_principal);
-    match Principal::from_text(&principal) {
-        Ok(p) if p != Principal::anonymous() => {}
-        _ => return Err("set_controller: invalid controller principal".to_string()),
-    }
+    // F-5: authorize the caller before validating the target principal,
+    // mirroring `set_reviewer_allowed_as`, so non-controllers get no
+    // validation oracle for arbitrary principal strings.
     if !is_controller_caller(caller) {
         // F-26: no claim path, even on an empty list. An install with
         // no seeded controller (anonymous deployer) stays bricked /
         // redeployable; the first stranger must not become controller.
         return Err("set_controller: caller is not a canister controller".to_string());
+    }
+    let principal = canonical_principal(controller_principal);
+    // F-41: mirror `derive_init_controllers` — the management canister
+    // (`aaaaa-aa`) can never authenticate as a user identity, so it must
+    // not be installable as an app-level controller either.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
+    match Principal::from_text(&principal) {
+        Ok(p) if p != Principal::anonymous() && p != management => {}
+        _ => return Err("set_controller: invalid controller principal".to_string()),
     }
     CONTROLLERS.with(|m| {
         let mut m = m.borrow_mut();
@@ -1787,7 +1972,13 @@ pub fn chain_snapshot() -> (u64, String) {
     // F-14: report the effective LOG tip (same bound verify/scan paths
     // use) paired with ROOT in one execution, so an unreconciled orphan
     // is visible to client verification instead of spuriously failing.
-    (effective_count(), log_root())
+    // F-3: report the CLEAN tip count paired with ROOT — when a corrupt
+    // raw suffix sits beyond a ROOT-matching last valid entry, the
+    // raw effective count would pair ROOT with a count whose tip
+    // window includes the hidden corrupt index and always fails,
+    // while canister verify certifies the clean tip. Snapshot and
+    // verify now agree on the same tip.
+    (clean_tip_count(), log_root())
 }
 
 /// F-39: a broken predecessor link must trap instead of falling back to
@@ -1894,6 +2085,19 @@ fn recomputed_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
 
 fn prev_root_for(log_index: u64, advance_checkpoint_first: bool) -> Option<[u8; 32]> {
     if log_index == 0 {
+        // F-19/F-20: genesis is never a free-floating constant — tie it
+        // to the stored genesis entry (self-valid against the zero root,
+        // and matching its persisted certification when one exists) so
+        // a forged prefix cannot start a window from an unchecked root.
+        let e0 = get_attestation(0)?;
+        if e0.log_index != 0 || !stored_entry_self_valid(0, &e0) {
+            return None;
+        }
+        if let Some(cert) = certified_root(0) {
+            if recomputed_entry_root(&e0) != Some(cert) {
+                return None;
+            }
+        }
         return Some(genesis_root());
     }
     let prev = get_attestation(log_index - 1)?;
@@ -2110,10 +2314,20 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
     // F-13/F-16: a window fully covered by the trusted (ROOT-tied)
     // anchor ties when both its start predecessor and its last
     // entry match their per-entry certifications.
+    // F-19/F-20: for a genesis-start window the vacuous
+    // `start_root == genesis_root()` proved nothing — require the
+    // stored genesis entry itself to match its certification.
+    let genesis_tied = log_index == 0
+        && start_root == genesis_root()
+        && certified_root(0).is_some_and(|cert| {
+            get_attestation(0).is_some_and(|e0| {
+                e0.log_index == 0 && recomputed_entry_root(&e0) == Some(cert)
+            })
+        });
     let certified_tied = anchor_next > 0
         && anchor_next >= end
         && certified_root(end - 1) == Some(prev_root)
-        && ((log_index == 0 && start_root == genesis_root())
+        && (genesis_tied
             || (log_index > 0 && certified_root(log_index - 1) == Some(start_root)));
     // F-31/F-41: caller-supplied end root alone proves only window
     // self-consistency; require a canonical tie: tip ROOT cell,
@@ -2161,13 +2375,14 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
 fn chain_certified(log_index: u64) -> bool {
     // F-32: bound by the effective tip so scan-visible orphans are judged
     // by the same tip (suffix must still reach the ROOT cell).
-    let n = effective_count();
+    let n = clean_tip_count();
     if log_index >= n {
         return false;
     }
-    // F-30 (canister): a corrupt/missing raw tip skipped by `log_tip`
-    // must not let a suffix ending at the last valid entry certify
-    // against ROOT as if it were the whole log.
+    // F-30/F-40: certify only at the clean tip — a corrupt raw suffix
+    // beyond a ROOT-matching last valid entry is logically dropped
+    // by `clean_tip_count`; any other corrupt tip fails closed here
+    // until a write-path reconcile prunes it (below).
     if !tip_end_is_clean(n) {
         return false;
     }
@@ -2421,6 +2636,7 @@ mod tests {
             "aaaaa-aa",
             reviewer
         ));
+        assert!(!is_authorized_caller("aaaaa-aa", "aaaaa-aa"), "F-27: management principal can never attest");
         assert!(!is_authorized_caller("2vxsx-fae", "2vxsx-fae"));
         assert!(!is_authorized_caller("forge-p", "forge-p"));
         assert!(!is_authorized_caller("", ""));
@@ -2433,6 +2649,8 @@ mod tests {
             Box::new(|i| i.repo = String::new()),
             Box::new(|i| i.repo = "x".repeat(129)),
             Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.reviewer_principal = "aaaaa-aa".to_string()), // F-27 management principal
+            Box::new(|i| i.reviewer_principal = "2vxsx-fae".to_string()), // anonymous
             Box::new(|i| i.score = String::new()),
             Box::new(|i| i.score = "x".repeat(17)),
             Box::new(|i| i.verdict = String::new()),
@@ -2730,7 +2948,7 @@ mod tests {
         // dedup packing rejects wrapping indices/totals.
         assert!(!controller_gate_allows("2vxsx-fae", true));
         assert!(!controller_gate_allows("not-a-principal", true));
-        assert!(controller_gate_allows("aaaaa-aa", true));
+        assert!(!controller_gate_allows("aaaaa-aa", true), "F-4: management canister never passes the controller gate");
         assert!(!dedup_packable(1u64 << 32, 1));
         assert!(!dedup_packable(1, 1u64 << 31));
         assert!(dedup_packable((1u64 << 32) - 1, (1u64 << 31) - 1));
@@ -2828,6 +3046,10 @@ mod tests {
         }
         assert!(set_reviewer_allowed_as(DEPLOYER, reviewer, true).is_ok());
         assert!(set_reviewer_allowed_as(reviewer, reviewer, true).is_err());
+        // F-27: management principal rejected on allow and delist paths.
+        assert!(set_reviewer_allowed_as(DEPLOYER, "aaaaa-aa", true).is_err(), "management principal cannot be allowlisted");
+        assert!(set_reviewer_allowed_as(DEPLOYER, "aaaaa-aa", false).is_err(), "management principal rejected on removal path too");
+        assert!(!is_reviewer_allowed("aaaaa-aa".to_string()), "no dead allowlist entry for management principal");
     }
 
     fn reviewer_count_of(p: &str) -> u64 {
@@ -3095,6 +3317,31 @@ mod tests {
     }
 
     #[test]
+    fn forged_genesis_prefix_rejected_when_genesis_certified() {
+        // F-19/F-20: a self-consistent forged genesis prefix whose
+        // recomputed window matches a caller-supplied root must not
+        // certify when the stored genesis entry mismatches its
+        // persisted certification — genesis is tied to entry 0.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "gen-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "gen-b");
+        let tip = root_of(&e1);
+        plant(&[(0, e0.clone()), (1, e1)], tip, 2);
+        certify_entry(0, root_of(&e0));
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
+        LOG.with(|l| {
+            l.borrow_mut().insert(0, f0.clone()).expect("forge0");
+            l.borrow_mut().insert(1, f1.clone()).expect("forge1");
+        });
+        assert!(stored_entry_self_valid(0, &f0), "forged genesis is self-consistent");
+        assert_eq!(prev_root_for(0, false), None, "forged genesis mismatches certification");
+        assert!(!chain_window(0, 2, &f1.entry_hash));
+        assert!(!verify_attestation_range(0, 2, f1.entry_hash.clone()));
+        assert!(!verify_attestation_bounded(0, f0.findings_hash.clone(), 2, f1.entry_hash.clone()));
+    }
+
+    #[test]
     fn corrupt_tip_blocks_tip_certification() {
         // F-30 (canister): corrupt record at the raw tip (key 2) is
         // skipped by `log_tip`, so `effective_count()` is still 2 and
@@ -3108,11 +3355,41 @@ mod tests {
         // F-2 (round-2): effective bound counts the RAW corrupt tip.
         assert_eq!(effective_count(), 3);
         assert!(!tip_end_is_clean(3), "corrupt raw tip is never clean");
-        assert!(!tip_end_is_clean(2));
-        assert_eq!(effective_end_root(2, ""), "");
-        assert!(!chain_window(0, 2, &e1.entry_hash), "F-39: explicit-root untied window fails closed at corrupt tip");
-        assert!(!chain_window(0, 2, ""), "empty root cannot certify against corrupt tip");
-        assert!(!chain_certified(0));
+        // F-40: window [0,2) is the logically reconciled tip (ROOT=root1).
+        assert!(tip_end_is_clean(2), "last valid entry is the clean tip at corrupt raw tip");
+        assert_eq!(effective_end_root(2, ""), e1.entry_hash);
+        assert!(chain_window(0, 2, &e1.entry_hash));
+        assert!(chain_window(0, 2, ""));
+        assert!(chain_certified(0));
+        // F-3: snapshot pairs the CLEAN tip (2) with ROOT, not the raw
+        // corrupt-inclusive effective count (3), so outbox and canister
+        // verify agree on the same tip.
+        assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
+        // Write-path reconcile prunes the corrupt record for real.
+        assert!(reconcile_state().is_some());
+        assert_eq!(raw_log_tip(), Some(1));
+        assert_eq!(effective_count(), 2);
+        assert_eq!(count(), 2);
+        assert!(!is_corrupt_attestation(2));
+        // F-32: ROOT naming the lost corrupt entry does NOT rewind to
+        // the valid tip — a corrupt record carries no proof the valid
+        // tip was its predecessor, so the same shape (walked fork tip
+        // + corrupt tail) would redefine ROOT. Fail closed instead;
+        // only the derived==ROOT case above prunes.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(with_ci("ct-a"), &reviewer, 100), 0);
+        assert_eq!(attest_with_caller(with_ci("ct-b"), &reviewer, 200), 1);
+        let a1 = get_attestation(1).unwrap();
+        let lost2 = record_ci(2, 300, root_of(&a1), "ct-c");
+        let mut corrupt2 = lost2.clone();
+        corrupt2.log_index = u64::MAX;
+        let a0 = get_attestation(0).unwrap();
+        plant(&[(0, a0), (1, a1.clone()), (2, corrupt2)], root_of(&lost2), 3);
+        assert!(!chain_certified(1), "ROOT naming lost corrupt entry fails closed pre-reconcile");
+        assert!(reconcile_state().is_none(), "F-32: no ROOT tie, no corrupt-tail rewind");
+        assert_eq!(log_root(), root_of(&lost2), "ROOT must not be rewritten to the walked tip");
+        assert_attest_panics(with_ci("ct-c"), &reviewer, "reconcile inconclusive");
     }
 
     #[test]
@@ -3175,6 +3452,12 @@ mod tests {
         assert_eq!(recomputed_entry_root(&f1), Some(root_of(&f1)));
         assert!(!is_valid_stored_entry(1, &f1), "planted fork anchor must not trust f1");
         assert!(is_valid_stored_entry(1, &e1), "canonical entry still validates from genesis");
+        // F-2: LOG itself replaced by a self-consistent genesis fork
+        // while ROOT still names the canonical tip — genesis-anchored
+        // validity must fail closed, never trust local linkage alone.
+        plant(&[(0, f0.clone()), (1, f1.clone())], root_of(&e1), 2);
+        assert!(!is_valid_stored_entry(0, &f0), "F-2: genesis fork entry must not validate untied to ROOT");
+        assert!(!is_valid_stored_entry(1, &f1), "F-2: genesis fork successor must not validate untied to ROOT");
     }
 
     #[test]
@@ -3470,6 +3753,9 @@ mod tests {
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_err(), "removed controller cannot rotate back");
         assert!(set_controller_as("2vxsx-fae", &reviewer, true).is_err(), "anonymous caller never rotates");
         assert!(set_controller_as(&reviewer, &reviewer, false).is_err(), "last controller removal refused");
+        // F-41: management canister can never authenticate as a controller.
+        assert!(set_controller_as(&reviewer, "aaaaa-aa", true).is_err(), "management principal cannot be installed as controller");
+        assert!(set_controller_as(&reviewer, "aaaaa-aa", false).is_err(), "management principal rejected on removal path too");
         // F-26 (round-3): anonymous-deployer install seeds nobody and
         // is bricked by design — no first-caller claim path exists.
         reset_test_state();

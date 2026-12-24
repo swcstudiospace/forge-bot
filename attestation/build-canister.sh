@@ -13,6 +13,17 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
 fi
 CARGO_TARGET_DIR="$PWD/target"
 export CARGO_TARGET_DIR
+# F-1: refuse env that can redirect the compiler/rustc wrapper chain —
+# a poisoned RUSTFLAGS/RUSTC_WRAPPER/CARGO_ENCODED_RUSTFLAGS produces
+# arbitrary wasm that would then be deployed. Cargo.lock pinning alone
+# does not cover a swapped toolchain/wrapper.
+for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER; do
+  if [ -n "${!_v:-}" ]; then
+    echo "build-canister.sh: ${_v} from the environment is refused (compiler-redirection supply-chain risk); unset it and rebuild" >&2
+    exit 1
+  fi
+done
+unset _v
 # F-12: disable globbing and never word-split $PWD — a component with
 # spaces/glob characters must stay one literal component. Validate
 # every prefix component of $CARGO_TARGET_DIR through an O_NOFOLLOW
@@ -91,7 +102,7 @@ if [ -L "$CARGO_TARGET_DIR" ] || [ -L "$WASM_SRC" ]; then
 fi
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$CARGO_TARGET_DIR" ./forge-attestation.wasm <<'PYEOF'
-import hashlib, os, stat, sys
+import hashlib, os, secrets, stat, sys
 target, dest = sys.argv[1], sys.argv[2]
 def open_no_follow(parts, flags):
     fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
@@ -128,7 +139,9 @@ try:
     dest_base = dest_abs.split(os.sep)[-1]
     ddir_fd = open_no_follow(dest_dir_parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     try:
-        tmp = dest_base + ".tmp.%d" % os.getpid()
+        # F-1: unpredictable tmp name (128-bit random), never pid-only —
+        # a pre-planted predictable name in a shared dir caused DoS.
+        tmp = dest_base + ".tmp." + secrets.token_hex(16)
         h = hashlib.sha256()
         # F-6 (round-2): sequential opens (no multi-item with). Transfer
         # src_fd ownership to the file object BEFORE opening tmp, so a
@@ -151,6 +164,12 @@ try:
                 out.write(b)
             out.flush()
             os.fsync(out.fileno())
+        # F-1: pinned-hash check when caller supplies one (supply-chain
+        # pinning); refuse to deploy a wasm whose hash differs.
+        expected = os.environ.get("FORGE_ATTESTATION_WASM_SHA256", "").strip().lower()
+        if expected and expected != h.hexdigest():
+            os.remove(tmp, dir_fd=ddir_fd)
+            sys.exit("build-canister.sh: wasm sha256 does not match FORGE_ATTESTATION_WASM_SHA256 pin; refusing to deploy")
         os.replace(tmp, dest_base, src_dir_fd=ddir_fd, dst_dir_fd=ddir_fd)
     finally:
         os.close(ddir_fd)

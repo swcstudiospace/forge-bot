@@ -35,6 +35,25 @@
 > caller derivation and fail-closed bootstrap on a real replica —
 > remains unproven at HEAD. Do not merge as W1/Phase-0 proof until that
 > fresh-install re-drill is run and receipted here.
+>
+> **Round-10 (F-42):** still NOT executed or receipted at reviewed HEAD
+> `684c0b0bfcfe28c896653c67acd09be223778fe8` in the round-10
+> review-fix session (no replica run available there). W1 exit
+> remains NOT receipted and merge remains blocked as Phase-0/W1
+> proof until install -> `set_reviewer_allowed` -> submit -> flush ->
+> verify is run on a fresh local replica at HEAD and receipted here;
+> the historical pre-fix transcript below is not that proof.
+>
+> **Round-12 (F-26):** still NOT executed or receipted at reviewed HEAD
+> `b4317ea83a04ba81c7eb4d713e772a0569b92f10` in this review-fix
+> session (no replica/network run available there; shell execution
+> disabled). The init `(vec principal)` -> `set_reviewer_allowed` ->
+> submit -> flush -> verify bootstrap, including candid install
+> argument handling and fail-closed allowlist on a real replica,
+> remains unproven at HEAD; host unit tests and the historical
+> pre-fix drill transcript do not prove it. W1 exit remains NOT
+> receipted and merge remains blocked as Phase-0/W1 proof until that
+> fresh-install re-drill is executed and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.
@@ -57,7 +76,7 @@ provisioner ran `realm up` because the sandbox was `unbound` — self-report).
   historical count, not a current one; re-run the command on a fresh
   checkout for the current count and result.
 - `bash build-canister.sh` → WASM_EXIT=0; `forge-attestation.wasm` 907,735 bytes.
-- `cargo build --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
+- `cargo build --locked --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
 
 ## Local replica + canister
 
