@@ -19,8 +19,8 @@ jobs:
     name: Plan check
     needs: bazel
     if: always()
-    # GitHub-hosted, unless the organisation variable CI_RUNNER names another runner.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # GitHub-hosted, like the Bazel job: the pull request's code runs here too.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Require the Bazel tests
