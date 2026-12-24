@@ -192,7 +192,8 @@ defmodule Wanda.Lease do
   end
 
   # The 22nd field of /proc/<pid>/stat, counted after the name, which may hold spaces.
-  defp start_time(proc, os_pid) do
+  @doc false
+  def start_time(proc, os_pid) do
     case File.read("#{proc}/#{os_pid}/stat") do
       {:ok, stat} ->
         stat |> String.split(")") |> List.last() |> String.split() |> Enum.at(19)

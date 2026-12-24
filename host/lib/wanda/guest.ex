@@ -206,8 +206,8 @@ defmodule Wanda.Guest do
           _other -> {:error, :refused}
         end
 
-      {^port, {:exit_status, status}} ->
-        {:error, {:executor_exit, status}}
+      {^port, {:exit_status, code}} ->
+        {:error, {:executor_exit, code}}
     after
       within -> {:error, :greeting_timeout}
     end
@@ -215,17 +215,20 @@ defmodule Wanda.Guest do
 
   # A command can stop the executor, which then does not see its input close. Once it is given up as
   # unresponsive it is continued, so that it finds its input closed and ends, with what it started.
-  # Another process does it: the guest may be killed while it is stuck writing.
+  # Another process does it: the guest may be killed while it is stuck writing. A process id is used
+  # again once its process has gone, so only one with the executor's start time is continued.
   defp continue_once_given_up(port) do
     with {:os_pid, os_pid} <- Port.info(port, :os_pid) do
       guest = self()
+      started = Wanda.Lease.start_time("/proc", os_pid)
 
       spawn(fn ->
         monitor = Process.monitor(guest)
 
         receive do
           {:DOWN, ^monitor, :process, _guest, :unresponsive} ->
-            System.cmd("kill", ["-CONT", "#{os_pid}"], stderr_to_stdout: true)
+            if Wanda.Lease.start_time("/proc", os_pid) == started,
+              do: System.cmd("kill", ["-CONT", "#{os_pid}"], stderr_to_stdout: true)
 
           {:DOWN, ^monitor, :process, _guest, _reason} ->
             :ok
