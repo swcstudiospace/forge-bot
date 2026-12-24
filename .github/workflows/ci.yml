@@ -52,8 +52,9 @@ jobs:
     # that is deleted afterwards, the job token can only read, and an outside contributor's run waits
     # for a maintainer's approval. 24.04 has the glibc that the build needs.
     runs-on: ubuntu-24.04
-    # The longest a hosted job may run: a cold run proves Rattle's own libraries too.
-    timeout-minutes: 360
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests: a
+    # cold run takes about a quarter of an hour.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,19 +89,5 @@ jobs:
           echo "${RATTLE_SHA256}  $compiler" | sha256sum -c -
           chmod +x "$compiler"
           toolchain/use-rattle.sh "$compiler"
-          echo "build --disk_cache=$RUNNER_TEMP/bazel-disk" >>user.bazelrc
-      # Bazel trusts what is in its disk cache, so only a push to main, which runs merged code, saves it.
-      # A pull request restores that one and saves nothing.
-      - name: Restore Bazel's outputs
-        id: disk
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/bazel-disk
-          key: bazel-disk-${{ runner.os }}-${{ hashFiles('toolchain/RATTLE_COMMIT', 'MODULE.bazel.lock') }}
+      # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
       - run: toolchain/test.sh
-      - name: Save Bazel's outputs
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.disk.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/bazel-disk
-          key: ${{ steps.disk.outputs.cache-primary-key }}
