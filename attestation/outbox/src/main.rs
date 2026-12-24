@@ -981,7 +981,13 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     // F-52: claim entries are older than entries appended to a new
     // spill after the claim rename. Prepend (rewrite claim+existing)
     // instead of appending, preserving file/seq order at next merge.
-    let existing = std::fs::read(spill).unwrap_or_default();
+    // Never discard pre-existing spill entries on a read failure:
+    // propagate like the claim read above (only an absent spill is empty).
+    let existing = match std::fs::read(spill) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
     // F-46: write to a tmp file in the same directory and rename it over
     // the spill path (under the spill lock) — never truncate-rewrite the
     // spill in place. A crash/disk-full part-way through the concatenated
@@ -1264,7 +1270,27 @@ fn arg(args: &[String], name: &str) -> Result<String> {
         .with_context(|| format!("missing required argument {name}"))
 }
 
+/// The reviewer key alone authorizes attestations, and every file this
+/// tool creates is forced to 0600 — so refuse any group/other access on
+/// the identity file instead of silently accepting a world-readable PEM.
+fn check_identity_owner_only(identity_pem: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = std::fs::metadata(identity_pem)
+        .with_context(|| format!("stat identity from {}", identity_pem.display()))?
+        .mode();
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "identity file {} must be owner-only (mode 0600); got {:04o} (run: chmod 600 {})",
+            identity_pem.display(),
+            mode & 0o777,
+            identity_pem.display()
+        );
+    }
+    Ok(())
+}
+
 async fn build_agent(url: &str, identity_pem: &Path, allow_local_replica: bool) -> Result<Agent> {
+    check_identity_owner_only(identity_pem)?;
     let identity = Secp256k1Identity::from_pem_file(identity_pem)
         .with_context(|| format!("load identity from {}", identity_pem.display()))?;
     let agent = Agent::builder()
@@ -1575,7 +1601,15 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
             };
-            let mut entries = read_entries(&data_dir)?;
+            // Like every other flush failure, a local read/quarantine-write
+            // failure leaves entries pending and exits 0.
+            let mut entries = match read_entries(&data_dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("flush: outbox read unavailable ({e:#}); entries stay pending");
+                    return Ok(());
+                }
+            };
             // F-47: the locked `read_entries` above quarantines corrupt
             // lines on every read. Every early exit below must persist the
             // parsed entries (`write_entries`) before returning, stripping
@@ -2345,6 +2379,41 @@ mod tests {
                 "outbox-spill.claim.999-1000-10-0000000000000000",
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_claim_propagates_existing_read_error() {
+        // A spill that cannot be read (here: a directory) must error and
+        // leave the claim intact, never be treated as empty and renamed over.
+        let dir = temp_data_dir("restoreclaimerr");
+        std::fs::create_dir_all(&dir).unwrap();
+        let claim = dir.join("outbox-spill.claim.1");
+        let spill = spill_path(&dir);
+        std::fs::write(&claim, b"claimline").unwrap();
+        std::fs::create_dir(&spill).unwrap();
+        assert!(restore_claim_locked(&claim, &spill).is_err());
+        assert!(claim.exists());
+        assert!(spill.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_file_must_be_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("identityperm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem = dir.join("identity.pem");
+        std::fs::write(&pem, b"pem").unwrap();
+        for bad in [0o644, 0o640, 0o604] {
+            std::fs::set_permissions(&pem, std::fs::Permissions::from_mode(bad)).unwrap();
+            assert!(check_identity_owner_only(&pem).is_err(), "mode {bad:o} must be rejected");
+        }
+        for good in [0o600, 0o400] {
+            std::fs::set_permissions(&pem, std::fs::Permissions::from_mode(good)).unwrap();
+            assert!(check_identity_owner_only(&pem).is_ok(), "mode {good:o} must be accepted");
+        }
+        assert!(check_identity_owner_only(&dir.join("missing.pem")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
