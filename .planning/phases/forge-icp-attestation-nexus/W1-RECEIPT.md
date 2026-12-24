@@ -7,6 +7,7 @@
 > Do not merge or cite this PR as proving W1 exit; re-receipt at HEAD
 > is required first. See "W1 exit proof" at the end of this file.
 >
+> **MERGE BLOCKED (F-36):** do not merge this PR as W1/Phase-0 proof.
 > **MERGE GATE (F-14):** merging before a fresh-install re-drill at
 > reviewed HEAD (install -> `set_reviewer_allowed` -> submit -> flush
 > -> verify, on a fresh local replica) leaves the bootstrap /

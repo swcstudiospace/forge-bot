@@ -16,6 +16,22 @@ if [ -L "$CARGO_TARGET_DIR" ]; then
   echo "build-canister.sh: target dir is a symlink; refusing to build" >&2
   exit 1
 fi
+# F-34 (round-3): refuse symlinked $PWD prefix components BEFORE cargo
+# builds into them — cargo itself follows a symlinked target prefix, so
+# checking only after the build leaves build inputs (and the wasm cargo
+# wrote there) outside the O_NOFOLLOW guarantee. Walk each existing
+# prefix component of $PWD now and fail closed on any symlink.
+_prefix=""
+_old_ifs="$IFS"; IFS='/'
+for _part in $PWD; do
+  [ -z "$_part" ] && continue
+  _prefix="$_prefix/$_part"
+  if [ -L "$_prefix" ]; then
+    echo "build-canister.sh: symlinked path prefix component $_prefix; refusing to build" >&2
+    exit 1
+  fi
+done
+IFS="$_old_ifs"
 cargo build --locked --target wasm32-unknown-unknown --release -p forge-attestation-canister
 WASM_SRC="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/forge_attestation_canister.wasm"
 # F-25: pathname checks (-L) before use are TOCTOU-racy — a symlink swapped

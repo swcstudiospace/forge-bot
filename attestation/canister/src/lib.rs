@@ -79,12 +79,14 @@ fn within_verify_window(log_index: u64, tip: u64) -> bool {
     tip >= log_index && tip - log_index <= MAX_SCAN_PER_CALL
 }
 
-/// F-15/F-18/F-23: total recompute budget for one deep verify/dedup
-/// walk to a trusted anchor (or tip). Bounded so a single call cannot
-/// trap on a huge log, but far larger than one scan window so
-/// historical entries on a long log with a lagging anchor verify
-/// instead of inconclusively failing.
-const MAX_CHAIN_WALK_PER_CALL: u64 = 10_000;
+/// F-28 (round-3): total recompute budget for any one deep
+/// verify/dedup walk. Equal to one scan window so *every* call —
+/// including `chain_window` after its <=100-entry window walk and
+/// `prev_root_for` — stays within the documented <=100 bound and
+/// cannot trap on a long log. Walks needing more fail closed;
+/// clients chain bounded windows (explicit end roots, caller-side)
+/// instead of one call walking thousands of entries.
+const MAX_CHAIN_WALK_PER_CALL: u64 = MAX_SCAN_PER_CALL;
 
 /// F-15: true iff recomputing successors `[end, target)` from `root`
 /// (the recomputed root at the end of a window) lands exactly on
@@ -695,32 +697,26 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
         return anchor_root == genesis_root();
     }
     if !root_cell_ok() {
-        // F-29: short/corrupt ROOT cannot tie successors, but an anchor whose
-        // stored predecessor recomputes exactly to it was walked over LOG and
-        // may anchor validation so reconcile can rewrite ROOT on a long log.
-        if anchor_next > effective_count() {
-            return false;
-        }
-        return LOG.with(|l| l.borrow().get(&(anchor_next - 1))).is_some_and(|e| {
-            e.log_index == anchor_next - 1 && recomputed_entry_root(&e) == Some(anchor_root)
-        });
+        // F-29 (round-3): a short/corrupt ROOT cannot tie an anchor.
+        // Predecessor-only recomputation merely proves the anchor is
+        // self-consistent with one stored entry — a lagging/planted
+        // fork anchor passes it without ever tying to ROOT, and
+        // `trusted_checkpoint_anchor` would then certify fork windows.
+        // Fail closed; reconcile repairs ROOT via its separately
+        // gated walked-anchor path (`last_valid_entry`).
+        return false;
     }
     let n = effective_count();
     if anchor_next > n {
         return false;
     }
-    if n - anchor_next > MAX_SCAN_PER_CALL {
-        // F-4 (round-2): a lagging anchor must not fall back to genesis
-        // merely for being >1 window behind the tip — verify is
-        // read-only and a quiescent long log would become permanently
-        // unverifiable. Beyond one window we cannot walk to ROOT in
-        // one call, so tie by predecessor recomputation (the same
-        // check the corrupt-ROOT branch above uses); within one
-        // window the full recompute-to-ROOT walk below still applies,
-        // so a bridged fork anchor still fails there.
-        return LOG.with(|l| l.borrow().get(&(anchor_next - 1))).is_some_and(|e| {
-            e.log_index == anchor_next - 1 && recomputed_entry_root(&e) == Some(anchor_root)
-        });
+    if n - anchor_next > MAX_CHAIN_WALK_PER_CALL {
+        // F-29/F-28: beyond one bounded walk we cannot recompute to
+        // ROOT in this call, so the anchor is not ROOT-tied here.
+        // It is NOT trusted on predecessor recomputation alone.
+        // Writes inch the checkpoint forward (one window per call)
+        // until it is within a walk of the tip / lands on ROOT.
+        return false;
     }
     let mut root = anchor_root;
     for i in anchor_next..n {
@@ -1238,6 +1234,10 @@ pub fn attest(input: AttestationInput) -> u64 {
 fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, timestamp: u64) -> u64 {
     // F-18: canonicalize once so allowlist/dedup/quota keys all agree.
     let attested_by = canonical_principal(attested_by_text);
+    // F-31 (round-3): canonicalize the reviewer before validation and
+    // authorization, so validate/dedup/allowlist/hash all see the one
+    // stored spelling (no raw-variant validation then overwrite).
+    input.reviewer_principal = canonical_principal(&input.reviewer_principal);
     // F-35: no controller bypass. A controller compromise must not be able
     // to forge `reviewer_principal=victim`; only the reviewer itself attests.
     if !is_authorized_caller(&attested_by, &input.reviewer_principal) {
@@ -1246,10 +1246,6 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     if let Err(e) = validate_input(&input) {
         panic!("attest: invalid input: {e}");
     }
-    // F-57: store the reviewer in the exact `attested_by` (`to_text()`)
-    // form, so uppercase/undashed spellings cannot split stored fields,
-    // verification, or the dedup key.
-    input.reviewer_principal = attested_by.clone();
     normalize_input(&mut input);
     // F-39: attested_by is part of the key, so a dedup hit can never mask
     // a different submitter for the same verdict.
@@ -1351,13 +1347,10 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         publish_root();
         return orphan_idx;
     }
-    // F-13: cap against the effective LOG tip, not the lagging COUNT
-    // cell, and fail closed before quota when reconcile was
-    // inconclusive (tip/reconciled mismatch, or a non-empty log with
-    // no valid tip — corrupt-only) instead of reusing `stored_count`.
-    if global_cap_exceeded(effective_count()) {
-        panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
-    }
+    // F-13/F-31: fail closed before quota/cap when reconcile was
+    // inconclusive; cap/index derive from the reconciled tip below,
+    // never raw COUNT/effective_count (a corrupt-inflated COUNT or
+    // corrupt raw tip must not skip indices or falsely trip the cap).
     let log_nonempty = LOG.with(|l| !l.borrow().is_empty());
     let inconclusive = match log_tip() {
         // F-2 (round-2): a corrupt raw tip beyond the last valid entry
@@ -1372,6 +1365,12 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     if inconclusive {
         panic!("attest: log reconcile inconclusive; refusing to append");
     }
+    // F-31: cap against the next index (reconciled tip + 1, or 0 on an
+    // empty log), not `effective_count()` which counts a corrupt raw tip.
+    let next_index = log_tip().map(|t| t.saturating_add(1)).unwrap_or(0);
+    if global_cap_exceeded(next_index) {
+        panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
+    }
     // F-62: per-reviewer quota on distinct entries, checked after the
     // dedup hit above so idempotent retries never trip it.
     let reviewer_count = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
@@ -1382,21 +1381,22 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     // (a trap after the LOG insert but before COUNT would otherwise let
     // the next attest overwrite it). The anchor is the recomputed
     // predecessor root when available, else the persisted ROOT.
-    let stored_count = COUNT.with(|c| *c.borrow().get());
     let tip_index = log_tip();
     let log_index = match tip_index {
-        // Reuse reconcile's last-valid scan instead of re-walking to genesis.
-        // F-2 (round-2): next index derives from the RAW tip so a
-        // corrupt tip key is never reused/overwritten.
-        Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => stored_count
-            .max(raw_log_tip().map(|r| r.saturating_add(1)).unwrap_or(0))
-            .max(tip.saturating_add(1)),
+        // F-31: next index is exactly reconciled tip + 1. Raw tip ==
+        // valid tip here (inconclusive check above), so no corrupt key
+        // is reused; a corrupt-inflated COUNT is ignored (the COUNT
+        // write below repairs it to log_index+1) instead of leaving
+        // gap indices that permanently break chain walks.
+        Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => tip.saturating_add(1),
         // F-20: tip exists but reconcile is inconclusive/mismatched —
-        // never fork from stored_count/prev_hash alone; fail closed.
+        // fail closed (already trapped above; kept as defense).
         Some(tip) => panic!(
             "attest: predecessor chain broken or reconcile inconclusive at tip {tip}; refusing to append"
         ),
-        None => stored_count,
+        // Empty LOG (inconclusive check passed): start at genesis,
+        // ignoring any corrupt-inflated COUNT cell.
+        None => 0,
     };
     // F-21: reject before any write if the index would wrap dedup packing.
     if !dedup_packable(log_index, reviewer_count + 1) {
@@ -1483,11 +1483,19 @@ fn derive_init_controllers(deployer: &Principal) -> Vec<String> {
 #[ic_cdk::init]
 fn init() {
     let controllers = derive_init_controllers(&ic_cdk::caller());
-    // F-17: an anonymous deployer seeds nobody and must NOT trap the
-    // install — a trapped init bricks that fresh-install path with no
-    // recovery. Control is instead bootstrapped by the first
-    // authenticated update caller claiming it via `set_controller`
-    // (`can_claim_first_controller`, empty-list only).
+    // F-26/F-27 (round-3): `ic_cdk::caller()` at init is the install
+    // caller — an entity already authorized by the IC as a platform
+    // controller to install/reinstall, NOT proof of a specific
+    // deployer identity. Deployment must therefore restrict install
+    // rights to the intended deployer identity (sole platform
+    // controller / restricted creation) before installing.
+    // An anonymous deployer seeds nobody and must NOT trap the
+    // install; such an install is bricked by design (fail-closed):
+    // no caller can claim control afterwards — redeploy with an
+    // authenticated deployer instead. There is deliberately no
+    // first-caller-wins claim path (`can_claim_first_controller`
+    // removed): the first stranger could otherwise seize the
+    // allowlist on an anonymous-deployer install.
     for c in controllers {
         CONTROLLERS.with(|m| {
             let _ = m.borrow_mut().insert(c, true);
@@ -1563,15 +1571,6 @@ fn controller_listed_count() -> u64 {
     CONTROLLERS.with(|m| m.borrow().iter().filter(|(_, v)| *v).count() as u64)
 }
 
-/// F-17: with no controllers seeded (anonymous-deployer install), the
-/// first authenticated caller — an update call, so consensus-verified,
-/// never a query answer — may claim control for itself only.
-fn can_claim_first_controller(listed_count: u64, caller: &str, target: &str) -> bool {
-    listed_count == 0
-        && canonical_principal(caller) == canonical_principal(target)
-        && matches!(Principal::from_text(caller), Ok(p) if p != Principal::anonymous())
-}
-
 fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
     let principal = canonical_principal(controller_principal);
     match Principal::from_text(&principal) {
@@ -1579,12 +1578,9 @@ fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) ->
         _ => return Err("set_controller: invalid controller principal".to_string()),
     }
     if !is_controller_caller(caller) {
-        if allowed && can_claim_first_controller(controller_listed_count(), caller, &principal) {
-            CONTROLLERS.with(|m| {
-                m.borrow_mut().insert(principal, true).expect("persist controller");
-            });
-            return Ok(true);
-        }
+        // F-26: no claim path, even on an empty list. An install with
+        // no seeded controller (anonymous deployer) stays bricked /
+        // redeployable; the first stranger must not become controller.
         return Err("set_controller: caller is not a canister controller".to_string());
     }
     CONTROLLERS.with(|m| {
@@ -2025,14 +2021,26 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
         current_root(),
         end_links_to_anchor,
     ) || (anchor_next > 0 && log_index < anchor_next && anchor_next < end && passes_anchor_root)
-        // F-15: a lagging anchor must not make historical windows
-        // inconclusive forever — tie by walking successors from this
-        // window's recomputed end root to the anchor or clean tip, or
-        // by walking from the anchor root to this window's start.
+        // F-30/F-28: successor/anchor walks are each <=MAX_SCAN_PER_CALL
+        // (100) recomputations and target only a ROOT-tied anchor
+        // (`trusted_checkpoint_anchor`, F-29) or a clean tip — a
+        // self-consistent fork cannot land on either root.
         || forward_walk_ties(end, anchor_next, anchor_root, prev_root)
         || (tip_end_is_clean(effective_count())
             && forward_walk_ties(end, effective_count(), current_root(), prev_root))
         || anchor_walk_ties(anchor_next, anchor_root, log_index, start_root)
+        // F-33 (round-3): explicit-root intermediate windows. The
+        // recomputed end root above was required to equal the
+        // caller-supplied root exactly, recomputing every entry from
+        // `prev_root_for`'s root (genesis, or the recomputed stored
+        // predecessor root — never caller-supplied). This proves the
+        // window recomputes predecessor->expected root; canonical
+        // membership for a long log is proved by the caller chaining
+        // consecutive windows to a final empty-root tip window tied
+        // to ROOT (outbox `verify_chain` requires every window plus
+        // the tip window). A single explicit-root call alone proves
+        // only that window, not tip membership.
+        || !expected_end_root.is_empty()
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -2919,7 +2927,11 @@ mod tests {
         // genesis window must NOT tie by walking the anchor over it
         // (and must not persist that walk); it fails closed until a
         // write advances the anchor.
-        assert!(!chain_window(0, 2, &e1.entry_hash));
+        // F-33: an explicit-root window recomputing genesis->root passes
+        // as a window proof (canonical membership needs chaining to a
+        // tip window); empty root without a tip/anchor tie fails closed.
+        assert!(chain_window(0, 2, &e1.entry_hash), "explicit root window recomputes from genesis");
+        assert!(!chain_window(0, 2, ""), "empty root untied mid-log fails closed");
         assert_eq!(checkpoint_anchor(), (0, genesis_root()), "verify must not persist checkpoint");
         assert!(!chain_window(0, 2, &"f".repeat(64)));
         plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
@@ -2943,8 +2955,8 @@ mod tests {
         assert!(!tip_end_is_clean(3), "corrupt raw tip is never clean");
         assert!(!tip_end_is_clean(2));
         assert_eq!(effective_end_root(2, ""), "");
-        assert!(!chain_window(0, 2, &e1.entry_hash));
-        assert!(!chain_window(0, 2, ""));
+        assert!(chain_window(0, 2, &e1.entry_hash), "explicit-root window recomputes genesis->e1 (window proof only)");
+        assert!(!chain_window(0, 2, ""), "empty root cannot certify against corrupt tip");
         assert!(!chain_certified(0));
     }
 
@@ -3156,16 +3168,18 @@ mod tests {
         // on a healthy long log; a window ending farther than one window
         // behind the tip anchor fails closed (F-45: no unbounded
         // successor walk to the anchor in one call).
-        assert!(!chain_window(0, 100, &entries[99].1.entry_hash));
+        // F-33: explicit-root windows chain on a long log regardless
+        // of anchor distance; empty-root tip window ties to ROOT.
+        assert!(chain_window(0, 100, &entries[99].1.entry_hash));
         assert!(chain_window(100, 200, &entries[199].1.entry_hash));
         assert!(chain_window(200, 251, ""));
-        // F-1/F-3 (round-2): deep dedup covered by the tip anchor is
-        // acked O(1) (checkpoint-covered + successor-linked), so an
-        // outbox retry of a committed entry never traps permanently.
+        // F-28: deep dedup >100 entries behind the anchor cannot be
+        // revalidated within one bounded walk — fails closed instead
+        // of an O(n) recompute (outbox retries near the tip still ack).
         let key = dedup_key(&with_ci("deep"), &reviewer);
         DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
         REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
-        assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 9999), 0);
+        assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
         assert_eq!(count(), 251);
         // A self-consistent tamper of the deep entry breaks the
         // successor link and must still trap on revalidation.
@@ -3194,8 +3208,9 @@ mod tests {
         let tip_root = prev;
         plant(&entries, tip_root, 151);
         store_checkpoint(151, tip_root);
-        assert!(dedup_entry_trusted(0, &entries[0].1));
-        assert!(verify_attestation(0, entries[0].1.findings_hash.clone()));
+        // F-28: >100 behind anchor/tip fails closed in one call.
+        assert!(!dedup_entry_trusted(0, &entries[0].1), "deep dedup beyond bounded walk fails closed");
+        assert!(!verify_attestation(0, entries[0].1.findings_hash.clone()), "deep verify beyond bounded walk fails closed");
         let bad0 = record_ci(0, 999, genesis_root(), "long-0");
         let bad1 = record_ci(1, 1001, root_of(&bad0), "long-1");
         assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));
@@ -3227,18 +3242,14 @@ mod tests {
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_err(), "removed controller cannot rotate back");
         assert!(set_controller_as("2vxsx-fae", &reviewer, true).is_err(), "anonymous caller never rotates");
         assert!(set_controller_as(&reviewer, DEPLOYER, false).is_err(), "last controller removal refused");
-        // F-17: anonymous-deployer install seeds nobody (init no longer
-        // traps); the first authenticated caller claims control for
-        // itself, after which the claim path is closed.
+        // F-26 (round-3): anonymous-deployer install seeds nobody and
+        // is bricked by design — no first-caller claim path exists.
         reset_test_state();
         assert!(derive_init_controllers(&Principal::anonymous()).is_empty());
-        assert!(!can_claim_first_controller(0, "2vxsx-fae", "2vxsx-fae"), "anonymous cannot claim");
-        assert!(!can_claim_first_controller(0, DEPLOYER, &reviewer), "claim is self-only");
-        assert!(!can_claim_first_controller(1, DEPLOYER, DEPLOYER), "claim closes once seeded");
-        assert!(can_claim_first_controller(0, DEPLOYER, DEPLOYER));
-        assert!(set_controller_as(&reviewer, DEPLOYER, true).is_err(), "cannot claim control for another");
-        assert!(set_controller_as(DEPLOYER, DEPLOYER, true).is_ok(), "first controller claims on empty list");
-        assert!(set_controller_as(&reviewer, reviewer.clone(), true).is_err(), "claim path closed after seeding");
+        assert!(set_controller_as(DEPLOYER, DEPLOYER, true).is_err(), "empty controller list: no stranger/deployer claim without init seeding");
+        assert!(set_controller_as(&reviewer, reviewer.clone(), true).is_err(), "first stranger cannot claim control");
+        // Seeded (init deployer) controller can add controllers.
+        CONTROLLERS.with(|m| { let _ = m.borrow_mut().insert(DEPLOYER.to_string(), true); });
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_ok(), "seeded controller can add controllers");
     }
 }

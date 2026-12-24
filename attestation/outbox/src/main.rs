@@ -520,9 +520,16 @@ fn spawn_heartbeat(
 }
 
 fn acquire_lock(data_dir: &Path) -> Result<OutboxLock> {
-    // Flush queues indefinitely: it is the explicit delivery step and may
-    // hold the lock across network delivery for >60s.
-    Ok(acquire_lock_deadline(data_dir, None)?.expect("no deadline never times out"))
+    // F-35 (round-3): bounded wait (120s), never indefinite. A live-but-
+    // wedged holder refreshes its heartbeat while its main thread is stuck
+    // in a network call, so the 60s stale rule may never fire; queueing
+    // forever behind it starves flush and grows spill unbounded. Callers
+    // fail closed (submit spills locally; flush reports and exits 0 path
+    // is via its own handling) instead of deadlocking.
+    match acquire_lock_deadline(data_dir, Some(std::time::Instant::now() + std::time::Duration::from_secs(120)))? {
+        Some(l) => Ok(l),
+        None => anyhow::bail!("outbox lock busy after 120s (live holder wedged?); refusing to block indefinitely"),
+    }
 }
 
 /// Bounded lock acquisition for `submit`, which must return immediately and
@@ -1320,11 +1327,23 @@ async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u6
     Ok(Decode!(bytes.as_slice(), (u64, String))?)
 }
 
-// F-15: the uncertified-query `fetch_entry_hash` end-root fetch is
-// gone. Intermediate windows now pass an empty expected root and the
-// canister ties the recomputed end root to consensus tip/anchor
-// state inside the update call, so no single-replica query answer is
-// in the trust path for window verification.
+// F-33 (round-3): intermediate windows pass an explicit end root
+// fetched by query (`get_attestation(end-1).entry_hash`). The canister
+// recomputes the window from its stored predecessor root to that exact
+// root inside consensus; canonical membership comes from chaining
+// every consecutive window to the final tip window (empty root ->
+// certified ROOT cell), all under a stable snapshot. Empty roots for
+// intermediate windows failed forever when the checkpoint anchor
+// lagged beyond one bounded walk and no write was advancing it —
+// verify is read-only, so a quiescent long log was unverifiable.
+async fn fetch_end_root(agent: &Agent, canister: &Principal, end: u64, cnt: u64, root: &str) -> Result<String> {
+    if end >= cnt {
+        return Ok(root.to_string());
+    }
+    let bytes = agent.query(canister, "get_attestation").with_arg(Encode!(&(end - 1))?).call().await?;
+    let rec = Decode!(bytes.as_slice(), Option<Attestation>)?;
+    Ok(rec.map(|r| r.entry_hash).unwrap_or_default())
+}
 
 /// F-36: outcome of one walk against the snapshot it started from.
 /// A walk that fails, or passes, against a snapshot that has since
@@ -1382,9 +1401,9 @@ where
             continue;
         }
         let end = window_end(index, cnt);
-        // F-15: empty end root — canister ties the window to
-        // consensus tip/anchor state; no uncertified fetch.
-        let arg = make_arg(end, String::new())?;
+        // F-33: explicit end root (tip: snapshot root; else fetched hash).
+        let end_root = fetch_end_root(agent, canister, end, cnt, &root).await?;
+        let arg = make_arg(end, end_root)?;
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
         let ok = Decode!(b.as_slice(), bool)?;
         let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
@@ -1424,10 +1443,10 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         let mut inconclusive = false;
         while start < count {
             let end = window_end(start, count);
-            // F-15: empty end root for every window — the canister
-            // ties each recomputed window end to consensus tip/anchor
-            // state inside the update call.
-            let expected_end_root = String::new();
+            // F-33: explicit end root per window (tip window: snapshot
+            // root); every window must pass and the tip window ties to
+            // ROOT, under the stable-snapshot check below.
+            let expected_end_root = fetch_end_root(agent, canister, end, count, &root).await?;
             let bytes = agent
                 .update(canister, "verify_attestation_range")
                 .with_arg(Encode!(&start, &end, &expected_end_root)?)
@@ -1632,14 +1651,31 @@ async fn main() -> Result<()> {
                         failed += 1;
                         let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Permanent);
                         eprintln!("flush: seq={seq} encode failed ({e}); attempts={} quarantined={quarantined}", entries[idx].attempts);
+                        // F-32: persist the quarantine before continue/break,
+                        // like every other failure path — a crash here must
+                        // not resurrect the entry as pending attempts=0.
+                        if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                            eprintln!("flush: seq={seq} encode-quarantine persist failed ({pe:#}); aborting (lock lost)");
+                            lock_lost = true;
+                            break;
+                        }
                         if quarantined {
                             continue;
                         }
                         break;
                     }
                 };
-                match agent.update(&canister, "attest").with_arg(encoded).call_and_wait().await {
-                    Ok(bytes) => match Decode!(bytes.as_slice(), u64) {
+                // F-35 (round-3): overall per-call network deadline. Without
+                // it a wedged-but-heartbeating flush holds the outbox lock
+                // forever (heartbeat refreshes mtime while the main thread
+                // is stuck in call_and_wait), starving every later flush.
+                let delivery = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    agent.update(&canister, "attest").with_arg(encoded).call_and_wait(),
+                )
+                .await;
+                match delivery {
+                    Ok(Ok(bytes)) => match Decode!(bytes.as_slice(), u64) {
                         Ok(log_index) => {
                             entries[idx].status = "acked".to_string();
                             entries[idx].log_index = Some(log_index);
@@ -1676,7 +1712,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                     },
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         // F-52: Counted — burns one attempt per flush; flush
                         // stops to preserve order until quarantined at the
                         // cap, then continues to later seqs (reset recovers it).
@@ -1686,6 +1722,24 @@ async fn main() -> Result<()> {
                         // F-22: persist the burned attempt immediately,
                         // before break/continue, so a kill here cannot
                         // resurrect it unburned.
+                        if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                            eprintln!("flush: seq={seq} attempt persist failed ({pe:#}); aborting (lock lost)");
+                            lock_lost = true;
+                            break;
+                        }
+                        if quarantined {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(_elapsed) => {
+                        // F-35: deadline hit — counted like a delivery failure
+                        // (canister dedup makes retry safe if it did attest),
+                        // persisted, then stop unless quarantined. The lock
+                        // is released when flush returns instead of wedging.
+                        failed += 1;
+                        let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Counted);
+                        eprintln!("flush: seq={seq} delivery timed out after 120s; attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined", entries[idx].attempts);
                         if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
                             eprintln!("flush: seq={seq} attempt persist failed ({pe:#}); aborting (lock lost)");
                             lock_lost = true;
