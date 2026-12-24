@@ -163,9 +163,67 @@ canonical_principal() {
   printf '%s' "$out"
 }
 
+# --- Security-critical reply parsers (fixture-tested by
+# test-deploy-parsers.sh, which extracts these functions verbatim) ---
+
+# Print the e8s amount iff the ledger reply carries exactly one
+# numeric `e8s = N` amount; return 1 on zero/multiple/non-numeric.
+parse_ledger_e8s() {
+  local reply=$1 n e8s
+  n=$(printf '%s\n' "$reply" | grep -oE 'e8s = [0-9_]+' | wc -l | tr -d ' ' || true)
+  [ "$n" = "1" ] || return 1
+  e8s=$(printf '%s\n' "$reply" | grep -oE 'e8s = [0-9_]+' | sed -E 's/^e8s = //' | tr -d '_')
+  case $e8s in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s' "$e8s"
+}
+
+# Extract the icp-cli version token (suffix kept, so 1.11.0-rc1 and
+# 11.11.0 fail the caller's exact 1.11.0 match), anchored to the icp
+# line so a version-like token on another line is not taken as it.
+icp_version_token() {
+  local version=$1 token
+  token=$(printf '%s\n' "$version" | grep -iE '\bicp\b' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+  if [ -z "$token" ]; then
+    token=$(printf '%s\n' "$version" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
+  fi
+  printf '%s' "$token"
+}
+
+# Extract the canister id from a create reply: only the text after an
+# explicit canister-id label (an earlier controller principal on the
+# same line must not win), or, for label-less --detached output, iff
+# the reply holds exactly one distinct CRC-valid principal token.
+extract_canister_id() {
+  local out=$1 id ids n_ids
+  id=$(printf '%s\n' "$out" | grep -iE 'canister[ _-]?id' | sed -E 's/^.*[Cc][Aa][Nn][Ii][Ss][Tt][Ee][Rr][ _-]?[Ii][Dd][^[:alnum:]]*//' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
+  if [ -n "$id" ]; then
+    printf '%s' "$id"
+    return 0
+  fi
+  ids=$(printf '%s\n' "$out" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done || true)
+  n_ids=$(printf '%s\n' "$ids" | grep -c . || true)
+  if [ "$n_ids" != "1" ]; then return 1; fi
+  printf '%s' "$ids"
+}
+
 verify_sole_controller() {
-  local status controllers
-  status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID")
+  local status controllers _attempt _ok=0
+  # A failed/transient status call is NOT a verified mismatch: under
+  # `if !` set -e is suppressed, so a bare assignment would yield an
+  # empty status, _n=0, and a delete of a correctly-controlled
+  # canister. Retry once, then return 2 (distinct from mismatch=1)
+  # so the caller aborts WITHOUT deleting.
+  for _attempt in 1 2; do
+    if status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID"); then
+      _ok=1; break
+    fi
+  done
+  if [ "$_ok" -ne 1 ]; then
+    echo "REFUSED: canister status for $CANISTER_ID failed after retry (transient CLI/network failure, not a controller mismatch); canister left intact." >&2
+    return 2
+  fi
   echo "canister status for $CANISTER_ID:"
   echo "$status"
   # Extraction must handle every canonical form the validation
@@ -246,6 +304,21 @@ abort_unverified_controller() {
   exit 4
 }
 
+# Gate on verify_sole_controller distinguishing its outcomes: rc=2
+# (status call failed after retry) aborts WITHOUT deleting — the
+# canister may be correctly sole-Ove-controlled and deleting it
+# would lose the converted cycles; rc=1 (verified mismatch) deletes
+# best-effort via abort_unverified_controller.
+require_sole_controller() {
+  local _rc=0
+  verify_sole_controller || _rc=$?
+  if [ "$_rc" -eq 2 ]; then
+    echo "REFUSED: sole-controller status unverified for $CANISTER_ID (status call failed after retry) — canister LEFT INTACT, not deleted; re-check manually: icp canister status --network ic $CANISTER_ID" >&2
+    exit 4
+  fi
+  if [ "$_rc" -ne 0 ]; then abort_unverified_controller; fi
+}
+
 # Restore forge-mainnet as the ambient default on EVERY exit from
 # here on: under set -e a failed identity-principal call or canister
 # install after switching to OVE_IDENTITY would otherwise exit
@@ -291,15 +364,10 @@ if ! BALANCE_RAW="$("$ICP_CLI" canister call --network ic "$LEDGER" account_bala
   exit 3
 fi
 echo "ledger account_balance reply: $BALANCE_RAW"
-N_MATCHES=$(printf '%s\n' "$BALANCE_RAW" | grep -oE 'e8s = [0-9_]+' | wc -l | tr -d ' ' || true)
-if [ "$N_MATCHES" != "1" ]; then
-  echo "REFUSED: expected exactly one 'e8s = N' amount in ledger reply, got $N_MATCHES." >&2
+if ! E8S=$(parse_ledger_e8s "$BALANCE_RAW"); then
+  echo "REFUSED: expected exactly one numeric 'e8s = N' amount in ledger reply." >&2
   exit 3
 fi
-E8S=$(printf '%s\n' "$BALANCE_RAW" | grep -oE 'e8s = [0-9_]+' | sed -E 's/^e8s = //' | tr -d '_')
-case $E8S in
-  ''|*[!0-9]*) echo "REFUSED: could not parse a numeric e8s balance from ledger reply." >&2; exit 3 ;;
-esac
 # Require at least 3 ICP (300_000_000 e8s): `--with-icp 2` converts
 # ~2 ICP via CMC, and the creation fee plus any fees leave the rest
 # as operating float; a bare 2.1 ICP threshold could fail mid-spend.
@@ -337,10 +405,7 @@ ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
 # Anchor to the icp line itself: the first semver-like token anywhere
 # (a date/dependency version on another line) must not be taken as the
 # CLI version and refuse a valid pinned build.
-ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -iE '\bicp\b' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
-if [ -z "$ICP_VERSION_TOKEN" ]; then
-  ICP_VERSION_TOKEN=$(printf '%s\n' "$ICP_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -n 1 || true)
-fi
+ICP_VERSION_TOKEN=$(icp_version_token "$ICP_VERSION")
 case $ICP_VERSION_TOKEN in
   1.11.0) ;;
   *) echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4 ;;
@@ -365,22 +430,12 @@ echo "create reply: $CREATE_OUT"
 # an earlier principal (e.g. the controller) can precede the label on
 # the same line, so strip everything through the label plus its
 # separator (`:`, `":"`, `=`, spaces) before extracting.
-CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -iE 'canister[ _-]?id' | sed -E 's/^.*[Cc][Aa][Nn][Ii][Ss][Tt][Ee][Rr][ _-]?[Ii][Dd][^[:alnum:]]*//' | grep -oE '[a-z0-9]{5}(-[a-z0-9]{5})+(-[a-z0-9]{1,5})?' | head -n 1 || true)
-if [ -z "${CANISTER_ID:-}" ]; then
-  # Detached create may print just the bare canister id on its own
-  # line (no `canister id` label): accept it only when the whole
-  # reply contains exactly one distinct CRC-valid principal token,
-  # so the ~2 ICP spend is not orphaned by a label-less reply.
-  CANISTER_ID=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done | head -n 1 || true)
-  _n_ids=$(printf '%s\n' "$CREATE_OUT" | grep -oE '[a-z2-7]{5}(-[a-z2-7]{5})+(-[a-z2-7]{1,5})?' | sort -u | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done | wc -l | tr -d ' ' || true)
-  if [ "${_n_ids:-0}" != "1" ]; then CANISTER_ID=""; fi
-fi
-if [ -z "${CANISTER_ID:-}" ] || ! principal_crc_ok "$CANISTER_ID"; then
+if ! CANISTER_ID=$(extract_canister_id "$CREATE_OUT") || ! principal_crc_ok "$CANISTER_ID"; then
   echo "REFUSED: could not parse a valid canister id from the create reply (explicit canister-id field, or a sole bare CRC-valid principal for --detached output); the created canister cannot be addressed by this script — record/delete it manually from the create reply above." >&2
   exit 4
 fi
 echo "created canister: $CANISTER_ID"
-if ! verify_sole_controller; then abort_unverified_controller; fi
+require_sole_controller
 # install_code requires a controller; forge-mainnet deliberately is
 # not one (D3), so installing as Forge would always be rejected.
 # Install as Ove (local OVE_IDENTITY, pre-verified above), or hand off.
@@ -401,7 +456,7 @@ fi
 "$ICP_CLI" canister install --network ic "$CANISTER_ID" \
   --wasm forge-attestation.wasm --mode install
 "$ICP_CLI" identity default forge-mainnet >/dev/null
-if ! verify_sole_controller; then abort_unverified_controller; fi
+require_sole_controller
 
 echo "--- smoke test ---"
 "$ICP_CLI" canister call --network ic "$CANISTER_ID" count '()'

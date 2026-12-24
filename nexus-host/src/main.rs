@@ -107,23 +107,6 @@ fn ensure_single_operation(count: usize) -> Result<()> {
     }
 }
 
-/// The pilot server holds a single-writer lock file
-/// (.anda-nexus-writer.lock) in the db dir. Direct host invocations
-/// must enforce the same server-stopped precondition run-pilot.sh
-/// checks, not just comment it: opening the DB with lock: None while
-/// the server holds that lock can corrupt/diverge the DB.
-#[allow(dead_code)]
-fn ensure_server_stopped(db_path: &str) -> Result<()> {
-    let lock = std::path::Path::new(db_path).join(".anda-nexus-writer.lock");
-    if lock.exists() {
-        bail!(
-            "refusing to open DB at {db_path}: {} present — pilot server appears running; stop it before running forge-nexus-host (single-writer lock)",
-            lock.display()
-        );
-    }
-    Ok(())
-}
-
 /// Single-writer lock guard held across the DB open and for the
 /// host process's whole command. A bare exists() check before
 /// connect() is a check-then-open TOCTOU: a pilot server (or another
@@ -305,7 +288,41 @@ const KNOWN_FLAGS: &[&str] = &["--db", "--as", "--principal", "--actor", "--file
 /// Sequential flag scan: `--name value` and `--name=value` forms.
 /// Tokens consumed as another known flag's value are skipped, so a
 /// value that merely looks like a flag name is not mis-parsed as one.
+/// Validate the FULL argument list before any value is returned:
+/// unknown flags and stray positionals are errors regardless of
+/// position (including after the searched flag, or consumed as
+/// another flag's flag-like value), never silently skipped.
+fn validate_args(args: &[String]) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = &args[i];
+        if KNOWN_FLAGS.contains(&tok.as_str()) {
+            let v = args
+                .get(i + 1)
+                .with_context(|| format!("missing value for {tok}"))?;
+            if v.starts_with("--") {
+                bail!("missing value for {tok} (next token {v:?} looks like a flag)");
+            }
+            i += 2;
+        } else if KNOWN_FLAGS.iter().any(|k| tok.starts_with(&format!("{k}="))) {
+            let v = tok.splitn(2, '=').nth(1).unwrap_or("");
+            if v.is_empty() || v.starts_with("--") {
+                bail!("missing value for {tok:?} (empty or flag-like value)");
+            }
+            i += 1;
+        } else if tok.starts_with('-') {
+            bail!("unknown flag {tok:?}; known flags are {}", KNOWN_FLAGS.join(", "));
+        } else if i == 0 {
+            i += 1; // command name (bootstrap|bind|probe)
+        } else {
+            bail!("unexpected positional argument {tok:?}");
+        }
+    }
+    Ok(())
+}
+
 fn flag_value(args: &[String], name: &str) -> Result<Option<String>> {
+    validate_args(args)?;
     let mut i = 0;
     let mut found: Option<String> = None;
     while i < args.len() {
@@ -350,8 +367,22 @@ fn flag_value(args: &[String], name: &str) -> Result<Option<String>> {
                 bail!("missing value for {tok}");
             }
             i += 2; // skip this flag and its value token
-        } else {
+        } else if KNOWN_FLAGS.iter().any(|k| tok.starts_with(&format!("{k}="))) {
+            // Another known flag in --name=value form: validate it
+            // like the searched flag's `=` form, then skip it.
+            let v = tok.splitn(2, '=').nth(1).unwrap_or("");
+            if v.is_empty() || v.starts_with("--") {
+                bail!("missing value for {tok:?} (empty or flag-like value)");
+            }
             i += 1;
+        } else if tok.starts_with('-') {
+            // Unknown flag (e.g. a --paramsx/--dbb typo): fail closed
+            // instead of treating the intended flag as absent.
+            bail!("unknown flag {tok:?}; known flags are {}", KNOWN_FLAGS.join(", "));
+        } else if i == 0 {
+            i += 1; // command name (bootstrap|bind|probe)
+        } else {
+            bail!("unexpected positional argument {tok:?}");
         }
     }
     Ok(found)
@@ -653,7 +684,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_host_writer_lock, arg, ensure_server_stopped, ensure_single_operation,
+        acquire_host_writer_lock, arg, ensure_single_operation,
         is_already_present_grant_error, lock_owner_pid, optional_arg, parse_params, pid_alive_from,
         validate_params_actor, validate_principal, validate_statement_actor,
     };
@@ -695,6 +726,14 @@ mod tests {
         assert!(arg(&v(&["--db", "good", "--db", "evil"]), "--db").is_err());
         assert!(arg(&v(&["--db=--as"]), "--db").is_err());
         assert!(arg(&v(&["--db", "d", "--file"]), "--db").is_err());
+        // F-103: unknown flags and stray positionals fail closed;
+        // a known --flag=value for another flag is still skipped.
+        assert!(arg(&v(&["probe", "--db", "d", "--paramsx", "p.json"]), "--db").is_err());
+        assert!(arg(&v(&["probe", "--db", "d", "--dbb", "x"]), "--db").is_err());
+        assert!(arg(&v(&["probe", "--db", "d", "--paramsx=p.json"]), "--db").is_err());
+        assert!(arg(&v(&["probe", "--db", "d", "stray"]), "--db").is_err());
+        assert_eq!(arg(&v(&["probe", "--db=d", "--as", "forge"]), "--as").unwrap(), "forge");
+        assert_eq!(arg(&v(&["probe", "--db", "d"]), "--db").unwrap(), "d");
     }
 
     #[test]
@@ -758,10 +797,9 @@ mod tests {
         assert!(validate_principal("eve", &probe_allowed, "--as").is_err());
     }
 
-    #[test]
-    fn server_lock_file_blocks_connect() {
+    fn temp_lock_dir(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "forge-nexus-host-lock-test-{}-{}",
+            "forge-nexus-host-{label}-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -769,10 +807,45 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.to_str().unwrap().to_string();
-        assert!(ensure_server_stopped(&path).is_ok());
-        std::fs::write(dir.join(".anda-nexus-writer.lock"), "1234").unwrap();
-        assert!(ensure_server_stopped(&path).is_err());
+        dir
+    }
+
+    #[test]
+    fn foreign_server_lockfile_content_blocks_acquire() {
+        // F-104: the real path's foreign/server-content branch (no
+        // recognisable host pid in the lockfile) must refuse.
+        let dir = temp_lock_dir("foreign");
+        std::fs::write(dir.join(".anda-nexus-writer.lock"), "server lock\n").unwrap();
+        match acquire_host_writer_lock(dir.to_str().unwrap()) {
+            Ok(_) => panic!("foreign lockfile content must block acquire"),
+            Err(e) => assert!(
+                format!("{e:#}").contains("no recognisable"),
+                "{e:#}"
+            ),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_host_lockfile_content_blocks_acquire() {
+        // F-104: a dead host pid in the lockfile is the stale branch;
+        // it refuses with manual-removal guidance, never auto-removes.
+        let dir = temp_lock_dir("stale");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(
+            dir.join(".anda-nexus-writer.lock"),
+            format!("{pid}\n"),
+        )
+        .unwrap();
+        match acquire_host_writer_lock(dir.to_str().unwrap()) {
+            Ok(_) => panic!("stale lockfile content must block acquire"),
+            Err(e) => assert!(
+                format!("{e:#}").contains("stale forge-nexus-host lock"),
+                "{e:#}"
+            ),
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

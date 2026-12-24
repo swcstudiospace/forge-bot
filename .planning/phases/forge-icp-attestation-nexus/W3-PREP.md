@@ -14,10 +14,9 @@ transfer + his principal for D3 sole control).
   algorithm — SHA-256 domain "account-id" over principal + zero
   subaccount, CRC32-prefixed):
   `1da4e8cb7aa7ed3a1a0e8fc87958c890a85cba324781f78bb7868a0002391c8f`
-- Key custody: secp256k1 PEM at `~/forge-icp-mainnet/forge-mainnet.pem`
-  on Texas (0600, outside any repo); also imported into icp-cli as
-  identity `forge-mainnet` (plaintext storage — the identity holds no
-  funds beyond the operating float; it is never a canister controller).
+- Key custody: secp256k1 PEM held outside any repo (0600) on the
+  coordinator host; imported into icp-cli as identity
+  `forge-mainnet`, which is never a canister controller.
 - Derivation helper: `icp_account.py` (programme stage dir), validated
   three ways (spike fixture reproduction, CLI principal match,
   on-canister attested_by match).
