@@ -3037,7 +3037,11 @@ mod tests {
     fn forged_stored_entry_is_invalid_and_not_adopted() {
         // F-9: matching log_index with bogus hash/fields/binding must
         // not be adopted as the valid tip.
+        // F-73: libtest reuses worker threads; reset/plant canonical
+        // state so leftover LOG/ROOT/CHECKPOINT cannot untie genesis.
+        reset_test_state();
         let e0 = record_at(0, 100, genesis_root());
+        plant(&[(0, e0.clone())], root_of(&e0), 1);
         assert!(is_valid_stored_entry(0, &e0));
         let mut bogus = e0.clone();
         bogus.entry_hash = "f".repeat(64);

@@ -73,6 +73,15 @@
 > a real replica remain unproven; host tests plus the historical
 > pre-fix transcript do not prove that path. Do not merge as
 > W1/Phase-0 proof until that drill is run and receipted here.
+>
+> **F-72:** still NOT executed or receipted at reviewed HEAD
+> `beaf7fe776c27aaa10664356990c86440cbdfeea` in this review-fix session
+> (no replica run available; shell execution disabled). The only drill
+> receipted here remains the historical pre-fix transcript, predating
+> the explicit `(vec principal)` init and fail-closed allowlist. Do
+> not merge as Phase-0/W1 proof until the fresh-install re-drill
+> (install -> `set_reviewer_allowed` -> submit -> flush -> verify on a
+> fresh replica) is run and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.
@@ -174,7 +183,7 @@ remains blocked as Phase-0/W1 proof.
 
 ## W1 exit proof
 
-**NOT receipted at this HEAD (F-51).** The drill above ran against pre-fix
+**NOT receipted at this HEAD (F-51; F-72 at `beaf7fe776c27aaa10664356990c86440cbdfeea`).** The drill above ran against pre-fix
 code (before the allowlist gate and the `init` change) and is stale for
 the code in this PR; a fresh-install re-drill at this HEAD was not
 executed, so "drill on three verdicts receipted" must not be read as a
