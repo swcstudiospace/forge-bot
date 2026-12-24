@@ -56,12 +56,34 @@ defmodule Wanda.Core do
     end
   end
 
-  # The deadline covers the sends as well as the collect: a step whose sends have
-  # already used up @timeout fails instead of starting a fresh wait in collect/4.
+  # The deadline bounds the sends themselves, not only the check before them:
+  # Port.command/2 can block on a full stdout buffer while the core is wedged,
+  # so each send runs in a helper killed when the remaining budget runs out.
   defp send_before(port, frame, deadline) do
-    if System.monotonic_time(:millisecond) < deadline,
-      do: CorePort.send_frame(port, frame),
-      else: {:error, :timeout}
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :timeout}
+    else
+      ref = make_ref()
+      parent = self()
+      pid = spawn(fn -> send(parent, {ref, CorePort.send_frame(port, frame)}) end)
+      monitor = Process.monitor(pid)
+
+      receive do
+        {^ref, result} ->
+          Process.demonitor(monitor, [:flush])
+          result
+
+        {:DOWN, ^monitor, :process, _pid, _reason} ->
+          {:error, :closed}
+      after
+        remaining ->
+          Process.exit(pid, :kill)
+          Process.demonitor(monitor, [:flush])
+          {:error, :timeout}
+      end
+    end
   end
 
   @spec close(t()) :: :ok

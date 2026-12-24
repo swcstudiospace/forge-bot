@@ -160,6 +160,31 @@ defmodule Wanda.ProjectionTest do
     assert log =~ "does not add up to a session"
   end
 
+  test "every batch of a turn is kept by id, and the last turn's inputs until the next turn" do
+    entries =
+      turn([
+        admitted("u1"),
+        assistant([call("a", "read")]),
+        result("a", "ok"),
+        assistant([call("b", "write")])
+      ])
+
+    state = state(entries)
+    assert state.turn.calls == %{"a" => "read", "b" => "write"}
+
+    ended = state(turn([admitted("u1")]) ++ [%{"kind" => "turn_ended", "reason" => "interrupted"}])
+    assert [%{"id" => "u1"}] = ended.last_turn_inputs
+    assert ended.turn == nil
+
+    restarted = state(turn([admitted("u1")]) ++ [%{"kind" => "turn_ended", "reason" => "interrupted"}, %{"kind" => "turn_started", "run_id" => "s.2"}])
+    assert restarted.last_turn_inputs == []
+  end
+
+  test "a journal entry that fits no case is corrupt, not a crash" do
+    commits = [%{seq: 0, at: 1, entries: [%{"kind" => "turn_ended", "reason" => "x"}, %{"kind" => "result", "id" => "a", "status" => "ok"}]}]
+    assert {:error, :corrupt} = Projection.load(commits) |> elem(0) |> then(fn _ -> Projection.load(commits) end)
+  end
+
   test "the mode and a resume hold as they were journalled" do
     mode = &%{"kind" => "mode", "mode" => &1}
     assert state([mode.("plan")]).mode == "plan"

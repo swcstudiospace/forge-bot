@@ -197,7 +197,7 @@ defmodule Wanda.Session do
 
         _unanswered ->
           Logger.warning("session #{state.id}: a #{kind} task ran out of time")
-          {:error, late(kind)}
+          {:error, late(state, kind, meta)}
       end
 
     {:noreply, state |> finished(ref, result) |> settle()}
@@ -423,6 +423,12 @@ defmodule Wanda.Session do
   defp emit_call(session, message, timeout) do
     GenServer.call(session, message, timeout)
   catch
+    # Compat (F-89): the pre-dropped contract returned :ok unconditionally, and
+    # executors matching only :ok must not crash on a busy/suspended session.
+    # A timeout therefore still answers :ok (the piece is lost); only a session
+    # that is gone answers {:error, :dropped}.
+    :exit, {:timeout, _call} -> :ok
+    :exit, {:noproc, _call} -> {:error, :dropped}
     :exit, _reason -> {:error, :dropped}
   end
 
@@ -525,12 +531,26 @@ defmodule Wanda.Session do
     end)
   end
 
-  # Only the current batch classifies a call: scanning all retained messages would let a
-  # stale call from an earlier turn that reused the id decide this call's class/effects.
+  # Every batch of the current turn classifies a call (kept in turn.calls by
+  # Projection): a hook/approval or a call from an earlier batch of this turn
+  # is found, while a stale call from an earlier turn cannot decide this one.
   defp called(state, id) do
     case state.projection.turn do
-      %{batch: batch} -> Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
-      _none -> nil
+      %{calls: calls} when is_map(calls) ->
+        Map.get(calls, id) ||
+          case state.projection.turn do
+            %{batch: batch} when is_list(batch) ->
+              Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
+
+            _none ->
+              nil
+          end
+
+      %{batch: batch} when is_list(batch) ->
+        Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
+
+      _none ->
+        nil
     end
   end
 
@@ -542,15 +562,17 @@ defmodule Wanda.Session do
   end
 
   # :same / :different for an id already queued or admitted in the current turn, else :new.
-  # Only the current turn's admitted inputs count, as `called/2` restricts to the current
-  # batch: an input admitted in an earlier turn may legitimately reuse its id in a new turn.
+  # With no turn running, the immediately preceding turn's admitted inputs still
+  # count (Projection.last_turn_inputs, cleared when the next turn starts): a
+  # retry after `interrupted` must not be journalled and delivered twice. Once
+  # a new turn has started, its inputs are empty and the id may be reused.
   defp duplicate_input(state, %{"id" => id} = input) do
     queued = Enum.find(state.projection.queue, &(&1["id"] == id))
 
     admitted =
       case state.projection.turn do
         %{inputs: inputs} -> Enum.find(inputs, &(&1["id"] == id))
-        _none -> nil
+        _none -> Enum.find(state.projection.last_turn_inputs, &(&1["id"] == id))
       end
 
     # Both retained entries count: a queued match must not mask an admitted entry
@@ -655,9 +677,18 @@ defmodule Wanda.Session do
 
   defp validate_timeouts(_config), do: {:error, {:bad_timeout, :timeouts}}
 
-  defp late(:model), do: "the provider did not answer in time"
-  defp late(:tool), do: "the call did not finish in time, and may have had effects"
-  defp late(_approval_or_hook), do: "no answer came in time"
+  defp late(_state, :model, _meta), do: "the provider did not answer in time"
+
+  defp late(state, :tool, id) when is_binary(id) do
+    if reading?(state, id),
+      do: "the call did not finish in time",
+      else: "the call did not finish in time, and may have had effects"
+  end
+
+  defp late(_state, :tool, _meta),
+    do: "the call did not finish in time, and may have had effects"
+
+  defp late(_state, _approval_or_hook, _meta), do: "no answer came in time"
 
   defp finished(state, ref, result) do
     {kind, meta, _task, emit_ref} = Map.fetch!(state.tasks, ref)

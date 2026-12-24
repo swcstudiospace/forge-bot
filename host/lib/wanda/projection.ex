@@ -25,6 +25,7 @@ defmodule Wanda.Projection do
             gave_up: false,
             failures: 0,
             last_end: nil,
+            last_turn_inputs: [],
             updated_at: 0
 
   @typedoc "An input that was accepted and not yet admitted to a turn."
@@ -39,7 +40,8 @@ defmodule Wanda.Projection do
           results: %{optional(String.t()) => String.t()},
           started: MapSet.t(String.t()),
           outcomes: %{optional(String.t()) => {boolean(), term()}},
-          inputs: [map()]
+          inputs: [map()],
+          calls: %{optional(String.t()) => String.t()}
         }
 
   @type t :: %__MODULE__{
@@ -53,6 +55,7 @@ defmodule Wanda.Projection do
           gave_up: boolean(),
           failures: non_neg_integer(),
           last_end: String.t() | nil,
+          last_turn_inputs: [map()],
           updated_at: integer()
         }
 
@@ -75,7 +78,19 @@ defmodule Wanda.Projection do
     # Only the kind of the error and the top stack frame (module.function/arity, no args)
     # are logged: messages/values can hold what the session holds. The {:error,:corrupt}
     # return is what Session.init stops on and the warden marks the session down for.
-    error in [FunctionClauseError, KeyError, BadMapError, Protocol.UndefinedError, ArgumentError] ->
+    error in [
+      FunctionClauseError,
+      KeyError,
+      BadMapError,
+      Protocol.UndefinedError,
+      ArgumentError,
+      CaseClauseError,
+      MatchError,
+      ArithmeticError,
+      BadArgumentError,
+      UndefinedFunctionError,
+      IndexError
+    ] ->
       kind =
         case error do
           %_{__struct__: struct} -> inspect(struct)
@@ -189,10 +204,11 @@ defmodule Wanda.Projection do
       results: %{},
       started: MapSet.new(),
       outcomes: %{},
-      inputs: []
+      inputs: [],
+      calls: %{}
     }
 
-    %{state | turn: turn, turns: state.turns + 1}
+    %{state | turn: turn, turns: state.turns + 1, last_turn_inputs: []}
   end
 
   # The content of an admitted input is what was accepted under its id.
@@ -216,11 +232,26 @@ defmodule Wanda.Projection do
   defp entry(state, %{"kind" => "assistant", "calls" => calls} = row) do
     message = %{"role" => "assistant", "text" => row["text"], "calls" => calls}
 
+    # Every batch of the turn is kept by id, not only the last: a hook/approval
+    # or a still-running call of an earlier batch must still be classified.
+    prior = Map.get(state.turn, :calls, %{})
+
+    seen =
+      if is_list(calls) do
+        Enum.reduce(calls, prior, fn
+          %{"id" => id, "name" => name}, acc when is_binary(id) -> Map.put(acc, id, name)
+          _call, acc -> acc
+        end)
+      else
+        prior
+      end
+
     turn = %{
       state.turn
       | last: :assistant,
         replies: state.turn.replies + 1,
         batch: calls,
+        calls: seen,
         stop: row["stop"],
         results: %{},
         started: MapSet.new(),
@@ -259,8 +290,12 @@ defmodule Wanda.Projection do
 
   # A turn that did not finish leaves the queue waiting for the next input, so that a failing
   # request is not made again and again.
-  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}),
-    do: %{state | turn: nil, last_end: reason, held: reason != "text_response"}
+  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}) do
+    # Keep the ended turn's admitted inputs until the next turn starts, so a
+    # retry after `interrupted` (turn nil, nothing queued) is still a duplicate.
+    last = if state.turn, do: Map.get(state.turn, :inputs, []), else: state.last_turn_inputs
+    %{state | turn: nil, last_end: reason, held: reason != "text_response", last_turn_inputs: last}
+  end
 
   # A process records `busy` before it works and `rest` when it is done. Each `busy` that is never
   # matched is a failure, until a stable run forgets them.

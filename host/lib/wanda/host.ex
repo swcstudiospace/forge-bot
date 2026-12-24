@@ -235,14 +235,19 @@ defmodule Wanda.Host do
 
   # Waits out a restart. A session that dies with the request in hand may or may not have taken it,
   # which only the caller can decide what to do about.
-  defp call(config, session, request, deadline) do
-    case attempt(config, session, request, deadline) do
-      {:error, :restarting} = waiting ->
+  defp call(config, session, request, deadline), do: call(config, session, request, deadline, nil)
+
+  # The warden is ensured once and reused across retries (F-90): only a dead
+  # warden is re-ensured, so retries cannot start a second warden/session race.
+  # An exhausted budget answers {:error, :restarting} to the caller.
+  defp call(config, session, request, deadline, warden) do
+    case attempt(config, session, request, deadline, warden) do
+      {:error, :restarting, warden} ->
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(20)
-          call(config, session, request, deadline)
+          call(config, session, request, deadline, warden)
         else
-          waiting
+          {:error, :restarting}
         end
 
       done ->
@@ -279,18 +284,41 @@ defmodule Wanda.Host do
     end
   end
 
-  defp attempt(config, session, request, deadline) do
+  defp attempt(config, session, request, deadline, warden) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
-      {:error, :restarting}
+      {:error, :restarting, warden}
     else
-      with {:ok, warden} <- ensure(config, session),
-           {:ok, pid} <- locate(warden, remaining) do
-        deliver(pid, request, deadline - System.monotonic_time(:millisecond))
+      warden =
+        if is_pid(warden) and Process.alive?(warden),
+          do: {:ok, warden},
+          else: ensure(config, session)
+
+      case warden do
+        {:ok, warden} ->
+          case locate(warden, remaining) do
+            {:ok, pid} ->
+              case deliver(pid, request, deadline - System.monotonic_time(:millisecond)) do
+                {:error, :restarting} -> {:error, :restarting, warden}
+                done -> done
+              end
+
+            {:error, :restarting} ->
+              {:error, :restarting, warden}
+
+            other ->
+              other
+          end
+
+        {:error, _reason} = error ->
+          {:error, :restarting, nil} |> tap_error(error)
       end
     end
   end
+
+  # ensure/2 failure also waits out the budget as :restarting (nothing was sent).
+  defp tap_error(waiting, _error), do: waiting
 
   # Nothing has been sent yet, so a warden that is gone or still starting its session is waited for.
   defp locate(warden, remaining) when remaining > 0 do
@@ -412,11 +440,17 @@ defmodule Wanda.Host do
   # Property names as strings (atom and string keys both encode to the same JSON
   # name), or nil when `properties` is present but not a map.
   defp prop_keys(params) do
-    props = Map.get(params, "properties", Map.get(params, :properties, %{}))
+    # String and atom spellings together are ambiguous (F-86): refuse rather
+    # than silently letting one win and encoding differently to the core.
+    if Map.has_key?(params, "properties") and Map.has_key?(params, :properties) do
+      nil
+    else
+      props = Map.get(params, "properties", Map.get(params, :properties, %{}))
 
-    if is_map(props),
-      do: Enum.map(Map.keys(props), &key_string/1),
-      else: nil
+      if is_map(props),
+        do: Enum.map(Map.keys(props), &key_string/1),
+        else: nil
+    end
   end
 
   defp key_string(key) when is_binary(key), do: key
@@ -453,7 +487,8 @@ defmodule Wanda.Host do
     required = Map.get(params, "required", Map.get(params, :required, []))
     keys = prop_keys(params)
 
-    json_safe?(params) and is_list(keys) and is_list(required) and
+    not (Map.has_key?(params, "required") and Map.has_key?(params, :required)) and
+      json_safe?(params) and is_list(keys) and is_list(required) and
       Enum.all?(required, &name?/1) and required == Enum.uniq(required) and
       Enum.all?(required, &(&1 in keys))
   end
@@ -520,9 +555,23 @@ defmodule Wanda.Host do
   # Remaining components are kept after a link (its target may be relative, with ..).
   defp resolve(path, links \\ 40) do
     # An empty (or ~) path names nothing definite: refuse it rather than resolving to cwd.
-    if not is_binary(path) or path == "" or path == "~" or String.starts_with?(path, "~/"),
-      do: :unresolved,
-      else: resolve_path(path, links)
+    # A "~" component anywhere (e.g. foo/~/baz) is likewise unresolved, never literal.
+    # A cwd failure (File.cwd!/0 raises) is :unresolved (fail closed, deny-all at
+    # turn time), never an exception that crashes the session process.
+    cond do
+      not is_binary(path) or path == "" ->
+        :unresolved
+
+      "~" in Path.split(path) or String.starts_with?(path, "~/") ->
+        :unresolved
+
+      true ->
+        try do
+          resolve_path(path, links)
+        rescue
+          _error -> :unresolved
+        end
+    end
   end
 
   defp resolve_path(path, links) do
