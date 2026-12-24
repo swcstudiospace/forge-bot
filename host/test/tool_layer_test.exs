@@ -181,9 +181,10 @@ defmodule Wanda.ToolLayerTest do
     end
   end
 
-  test "plan mode, which runs only reads, lets a job be ended" do
+  test "plan mode, which runs only reads, does not let a job be ended" do
     reads = for %{"class" => "read", "name" => name} <- Tools.tools(), do: name
-    assert Enum.sort(reads) == ~w(job_kill job_poll job_wait list read search)
+    assert Enum.sort(reads) == ~w(job_poll job_wait list read search)
+    assert %{"class" => "execute"} = Enum.find(Tools.tools(), &(&1["name"] == "job_kill"))
   end
 
   test "two looks at one job in one reply do not give the same output twice" do

@@ -290,7 +290,7 @@ defmodule Wanda.Journal do
   end
 
   defp keep(file, bytes) do
-    with {:ok, fd} <- :file.open(file, [:write, :raw, :binary]) do
+    with {:ok, fd} <- :file.open(file, [:append, :raw, :binary]) do
       result = with :ok <- :file.write(fd, bytes), do: :file.datasync(fd)
       _ = :file.close(fd)
       result

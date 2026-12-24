@@ -295,7 +295,7 @@ defmodule Wanda.Executor.Guest.Commands do
   defp answers?("job_kill", %{"ended_it" => ended_it} = result) when is_boolean(ended_it) do
     (not is_map_key(result, "exit_code") or is_integer(result["exit_code"]) or
        is_nil(result["exit_code"])) and
-      (not is_map_key(result, "signal") or is_integer(result["signal]) or
+      (not is_map_key(result, "signal") or is_integer(result["signal"]) or
          is_nil(result["signal"])) and
       Enum.all?(["timed_out", "killed"], fn key ->
         not is_map_key(result, key) or result[key] in [true, false, nil]

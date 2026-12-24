@@ -33,9 +33,9 @@ defmodule Wanda.Policy.JsonFile do
   # open would still block it; `Wanda.Policy.read/1` bounds that with its task timeout
   # and denies every tool rather than hang the turn.
   defp read(path) do
-    # `File.open/3` gives back what the reader returns: the text, `:eof` for an empty
-    # file, or the reader's own `{:error, reason}` — and `{:error, reason}` itself when
-    # the file cannot be opened at all.
+    # `File.open/3` with a function gives back `{:ok, fun_result}` when the file
+    # opens and `{:error, reason}` when it does not, so the reader's result is
+    # unwrapped one level.
     reader = fn fd ->
       case IO.binread(fd, @max_bytes + 1) do
         text when is_binary(text) -> {:read, text, File.stat(path)}
@@ -44,10 +44,11 @@ defmodule Wanda.Policy.JsonFile do
     end
 
     case File.open(path, [:read, :binary], reader) do
-      {:read, text, _stat} when byte_size(text) > @max_bytes -> {:error, :too_large}
-      {:read, text, {:ok, %File.Stat{type: :regular}}} -> {:ok, text}
-      {:read, _text, _stat} -> {:error, :malformed}
-      :eof -> {:ok, ""}
+      {:ok, {:read, text, _stat}} when byte_size(text) > @max_bytes -> {:error, :too_large}
+      {:ok, {:read, text, {:ok, %File.Stat{type: :regular}}}} -> {:ok, text}
+      {:ok, {:read, _text, _stat}} -> {:error, :malformed}
+      {:ok, :eof} -> {:ok, ""}
+      {:ok, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
   end

@@ -69,6 +69,22 @@ defmodule Wanda.JournalTest do
     end
   end
 
+  test "a second cut appends to journal.log.torn instead of overwriting it", context do
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    whole = File.read!(file)
+    File.rm_rf!(torn(context.dir))
+
+    for cut <- [5, 9] do
+      File.write!(file, whole <> binary_part(whole, 0, cut))
+      assert {:ok, journal, _commits} = Journal.open(context.dir, context.lease)
+      Journal.close(journal)
+    end
+
+    assert File.read!(torn(context.dir)) ==
+             binary_part(whole, 0, 5) <> binary_part(whole, 0, 9)
+  end
+
   test "a damaged last frame is cut and kept aside", context do
     context |> written(2) |> Journal.close()
     file = Journal.path(context.dir)
