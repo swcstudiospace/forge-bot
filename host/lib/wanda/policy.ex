@@ -75,10 +75,11 @@ defmodule Wanda.Policy do
         :exit, _reason -> false
       end
 
-    try do
-      key = {__MODULE__, :reported}
-      reported = :persistent_term.get(key, %{})
-      fresh = problems -- Map.get(reported, source, [])
+    fresh =
+      try do
+        key = {__MODULE__, :reported}
+        reported = :persistent_term.get(key, %{})
+        fresh = problems -- Map.get(reported, source, [])
 
       # A healthy source keeps no entry: storing `[]` for every distinct source would
       # fill the bound with silence and reset it, re-logging staying problems.
@@ -94,18 +95,19 @@ defmodule Wanda.Policy do
             Map.put(reported, source, problems)
         end
 
-      :persistent_term.put(key, reported)
-      if locked, do: Enum.each(fresh, fn {level, message} -> Logger.log(level, message) end)
-    after
-      if locked do
-        try do
-          :global.del_lock(lock, [node()])
-        catch
-          :exit, _reason -> :ok
+        :persistent_term.put(key, reported)
+        if locked, do: fresh, else: []
+      after
+        if locked do
+          try do
+            :global.del_lock(lock, [node()])
+          catch
+            :exit, _reason -> :ok
+          end
         end
       end
-    end
 
+    if locked, do: Enum.each(fresh, fn {level, message} -> Logger.log(level, message) end)
     :ok
   end
 

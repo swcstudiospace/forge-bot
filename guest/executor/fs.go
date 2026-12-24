@@ -245,6 +245,38 @@ type writeResult struct {
 	Size int    `json:"size"`
 }
 
+// noLinkComponents refuses a path whose directory components include a link, checked here at
+// write time so no round-trip separates the check from the write it guards. Absent components
+// are left for the write to make or refuse.
+func (s *Server) noLinkComponents(path string) *opError {
+	dir := filepath.Dir(path)
+	if dir == "." {
+		return nil
+	}
+	prefix := ""
+	for _, part := range strings.Split(dir, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		if prefix == "" {
+			prefix = part
+		} else {
+			prefix = filepath.Join(prefix, part)
+		}
+		info, err := s.root.Lstat(prefix)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return classify(err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fail("not_a_file", "the path is a link: write what it names")
+		}
+	}
+	return nil
+}
+
 // write replaces a whole file in one step, only if it is what the caller expects: the file with the
 // given hash, or no file at all. The new content is on disk before the check, so that little comes
 // between the check and the replacement. A command that runs at that moment can still change the file
@@ -277,6 +309,9 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 
+	if failure := s.noLinkComponents(path); failure != nil {
+		return nil, failure
+	}
 	// A request that is bound to fail makes nothing, not even a directory.
 	if _, failure := s.expect(ctx, path, request.ExpectHash); failure != nil {
 		return nil, failure
@@ -301,6 +336,11 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	// The last moment at which a kill leaves the file as it was.
 	if ctx.Err() != nil {
 		return nil, stopped()
+	}
+	// Re-checked here, immediately before the rename: a component replaced by a
+	// link while the content was staged must not be written through.
+	if failure := s.noLinkComponents(path); failure != nil {
+		return nil, failure
 	}
 	// A link fails where a rename would replace a file that a command made just now.
 	var err error

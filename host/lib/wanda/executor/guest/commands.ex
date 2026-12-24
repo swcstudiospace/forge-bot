@@ -281,7 +281,7 @@ defmodule Wanda.Executor.Guest.Commands do
 
   # Counters and `more` are left out by older guests, above all of an exited job and of a
   # repeat look, which reads none of them: what is there must be sound, the rest defaults.
-  defp answers?("job_wait", %{"state" => state} = result) when is_binary(state) do
+  defp answers?("job_wait", %{"state" => state} = result) when state in ["running", "exited"] do
     (not is_map_key(result, "more") or is_boolean(result["more"])) and
       Enum.all?(["stdout_next", "stderr_next", "stdout_lost", "stderr_lost"], fn key ->
         not is_map_key(result, key) or

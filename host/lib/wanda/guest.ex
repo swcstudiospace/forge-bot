@@ -389,6 +389,7 @@ defmodule Wanda.Guest do
   # Only an answer that says the job ended (or already had) ends the watch: `%{}` from
   # an older guest that did not kill it must not make the host forget a running job.
   defp over?("job_kill", {:ok, %{"ended_it" => true}}), do: true
+  defp over?("job_kill", {:ok, %{"ended_it" => false}}), do: false
   defp over?("job_kill", {:ok, %{"exit_code" => code}}) when is_integer(code), do: true
   defp over?("job_wait", {:ok, %{"state" => "exited"}}), do: true
   defp over?(op, {:error, "not_found", _message}), do: op in ["job_kill", "job_wait"]

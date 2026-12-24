@@ -475,22 +475,29 @@ defmodule Wanda.Executor.Guest.Files do
   # otherwise reach `.git` under a name the spelling check above passes.
   # Only a stat that says `link` blocks; anything else (absent, unreadable)
   # is left for the write itself to refuse.
+  # Checked on the same decoded spelling `outside_git/1` uses, so a component
+  # reached only through that spelling is the prefix stat'ed here. The guest
+  # repeats this at write time, where no round-trip separates check and write.
   defp no_link(opts, path) do
-    prefixes =
-      path
-      |> Shown.normalize()
-      |> String.split("/")
-      |> Enum.scan("", fn name, _seen -> name end)
-      |> Enum.with_index(1)
-      |> Enum.map(fn {_name, count} ->
-        path |> Shown.normalize() |> String.split("/") |> Enum.take(count) |> Enum.join("/")
-      end)
+    case decoded_for_check(path) do
+      {:ok, decoded_path} ->
+        prefixes =
+          decoded_path
+          |> Shown.normalize()
+          |> String.split("/")
+          |> Enum.scan("", fn name, seen ->
+            if seen == "", do: name, else: seen <> "/" <> name
+          end)
 
-    if Enum.any?(prefixes, fn prefix ->
-         match?({:ok, %{"kind" => "link"}}, request(opts, "stat", %{"path" => prefix}))
-       end),
-       do: {:error, "the path is a link: write what it names"},
-       else: :ok
+        if Enum.any?(prefixes, fn prefix ->
+             match?({:ok, %{"kind" => "link"}}, request(opts, "stat", %{"path" => prefix}))
+           end),
+           do: {:error, "the path is a link: write what it names"},
+           else: :ok
+
+      :error ->
+        {:error, "nothing under .git is written or edited"}
+    end
   end
 
   # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary
@@ -499,12 +506,10 @@ defmodule Wanda.Executor.Guest.Files do
   # settled after many rounds or holds a NUL. A bounded 3 rounds let a separator or the
   # dot of `.git` encoded more times than that through, to be decoded again downstream.
   defp outside_git(path) do
-    case fully_decoded(path) do
+    case decoded_for_check(path) do
       {:ok, decoded_path} ->
         names =
           decoded_path
-          |> String.normalize(:nfkc)
-          |> String.replace(["\\", "／", "＼", "∕", "⁄", "╲", "⧵"], "/")
           |> String.split("/")
           |> Enum.map(&git_name/1)
 
@@ -527,8 +532,23 @@ defmodule Wanda.Executor.Guest.Files do
     |> decoded()
     |> String.split(":", parts: 2)
     |> hd()
-    |> String.trim_trailing(" \t.")
+    |> then(&Regex.replace(~r/[ \t.]+$/, &1, ""))
     |> String.downcase(:ascii)
+  end
+
+  # The one decoded spelling both checks share: percent-decoded until settled,
+  # NFKC-folded, with every separator spelling folded to `/`.
+  defp decoded_for_check(path) do
+    case fully_decoded(path) do
+      {:ok, decoded_path} ->
+        {:ok,
+         decoded_path
+         |> String.normalize(:nfkc)
+         |> String.replace(["\\", "／", "＼", "∕", "⁄", "╲", "⧵"], "/")}
+
+      :error ->
+        :error
+    end
   end
 
   defp fully_decoded(path), do: fully_decoded(path, 16)

@@ -181,7 +181,7 @@ defmodule Wanda.Journal do
             end
 
           _neither ->
-            if hint == :legacy and size in 1..@max_frame and
+            if hint in [:legacy, :either] and size in 1..@max_frame and
                  byte_size(legacy_rest) < size,
                do: {:ok, Enum.reverse(commits), at},
                else: {:error, :corrupt}
@@ -226,7 +226,7 @@ defmodule Wanda.Journal do
 
       # A legacy header cut short: its CRC may not be all there, but what payload
       # there is cannot be the whole of a frame that fits.
-      hint == :legacy ->
+      hint in [:legacy, :either] ->
         byte_size(rest) < 4 or byte_size(rest) - 4 < size
 
       true ->
