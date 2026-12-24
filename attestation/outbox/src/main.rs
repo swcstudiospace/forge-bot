@@ -252,6 +252,21 @@ fn lossy_lines(bytes: &[u8]) -> Vec<String> {
 }
 
 fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Vec<OutboxEntry>> {
+    parse_entries_inner(data_dir, name, bytes, true)
+}
+
+/// F-20: `write_quarantine=false` is the read-only path (e.g. `pending`,
+/// which holds no lock): corrupt lines are skipped with a warning and
+/// never written out, so repeated listings cannot duplicate quarantine
+/// files or race a concurrent flush. Locked writers pass `true` so
+/// corrupt lines are preserved before the next `write_entries`
+/// overwrites them.
+fn parse_entries_inner(
+    data_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    write_quarantine: bool,
+) -> Result<Vec<OutboxEntry>> {
     let mut out = Vec::new();
     let mut bad: Vec<String> = Vec::new();
     for line in lossy_lines(bytes) {
@@ -263,15 +278,30 @@ fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<Vec<
             Err(_) => bad.push(line),
         }
     }
-    let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
-    quarantine(data_dir, name, &refs)?;
+    if write_quarantine {
+        let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
+        quarantine(data_dir, name, &refs)?;
+    } else if !bad.is_empty() {
+        eprintln!(
+            "outbox: skipped {} corrupt line(s) in {name} (read-only; not quarantined)",
+            bad.len()
+        );
+    }
     Ok(out)
 }
 
 fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+    read_entries_inner(data_dir, true)
+}
+
+fn read_entries_readonly(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+    read_entries_inner(data_dir, false)
+}
+
+fn read_entries_inner(data_dir: &Path, write_quarantine: bool) -> Result<Vec<OutboxEntry>> {
     let path = outbox_path(data_dir);
     match std::fs::read(&path) {
-        Ok(bytes) => parse_entries_lossy(data_dir, "outbox.jsonl", &bytes),
+        Ok(bytes) => parse_entries_inner(data_dir, "outbox.jsonl", &bytes, write_quarantine),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -552,32 +582,36 @@ impl Drop for WriteFence {
 fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) -> Result<()> {
     lock.assert_held()?;
     std::fs::create_dir_all(data_dir)?;
-    let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", lock_token()));
-    let mut text = String::new();
-    for e in entries {
-        text.push_str(&serde_json::to_string(e)?);
-        text.push('\n');
-    }
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-    }
-    // F-88: hold the write fence across assert+rename so the fencing
-    // check and the rename are atomic w.r.t. any other writer.
+    // F-19: acquire the fence BEFORE creating the tmp file, so a busy
+    // fence (120s bail) or a failed assert_held leaks no tmp file.
+    // F-88: hold the fence across assert+rename (atomic vs. writers).
     let _fence = WriteFence::acquire(data_dir)?;
-    lock.assert_held()?;
-    if let Err(e) = std::fs::rename(&tmp, outbox_path(data_dir)) {
+    let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", lock_token()));
+    let result = (|| -> Result<()> {
+        lock.assert_held()?;
+        let mut text = String::new();
+        for e in entries {
+            text.push_str(&serde_json::to_string(e)?);
+            text.push('\n');
+        }
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
+        lock.assert_held()?;
+        std::fs::rename(&tmp, outbox_path(data_dir))?;
+        std::fs::File::open(data_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
     }
-    // Fsync the parent directory so the rename itself survives power loss.
-    std::fs::File::open(data_dir)?.sync_all()?;
-    Ok(())
+    result
 }
 
 /// Append-only spill file `submit` writes to when the outbox lock is held
@@ -589,9 +623,18 @@ fn spill_path(data_dir: &Path) -> PathBuf {
     data_dir.join("outbox-spill.jsonl")
 }
 
-fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+fn read_spill_entries_readonly(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+    read_spill_entries_inner(data_dir, false)
+}
+
+fn read_spill_entries_inner(
+    data_dir: &Path,
+    write_quarantine: bool,
+) -> Result<Vec<OutboxEntry>> {
     match std::fs::read(spill_path(data_dir)) {
-        Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
+        Ok(bytes) => {
+            parse_entries_inner(data_dir, "outbox-spill.jsonl", &bytes, write_quarantine)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -814,9 +857,15 @@ fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_claim_entries(data_dir: &Path, claim: &Path) -> Result<Vec<OutboxEntry>> {
+fn read_claim_entries(
+    data_dir: &Path,
+    claim: &Path,
+    write_quarantine: bool,
+) -> Result<Vec<OutboxEntry>> {
     match std::fs::read(claim) {
-        Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
+        Ok(bytes) => {
+            parse_entries_inner(data_dir, "outbox-spill.jsonl", &bytes, write_quarantine)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.into()),
     }
@@ -824,7 +873,11 @@ fn read_claim_entries(data_dir: &Path, claim: &Path) -> Result<Vec<OutboxEntry>>
 
 /// F-87: entries stranded in orphan claims, excluding any already
 /// merged into `entries` (crash after persist, before claim unlink).
-fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<Vec<OutboxEntry>> {
+fn orphan_claim_entries(
+    data_dir: &Path,
+    entries: &[OutboxEntry],
+    write_quarantine: bool,
+) -> Result<Vec<OutboxEntry>> {
     // F-12: multiset dedup on the verdict alone. seq differs after
     // merge (claims carry spill seq=0), and status/log_index/attempts
     // mutate after delivery (acked, attempts burned, log_index set),
@@ -840,7 +893,7 @@ fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Result<Vec<
     }
     let mut out = Vec::new();
     for claim in orphan_claim_files(data_dir) {
-        for e in read_claim_entries(data_dir, &claim)? {
+        for e in read_claim_entries(data_dir, &claim, write_quarantine)? {
             let k = key_of(&e);
             match known.get_mut(&k) {
                 Some(c) if *c > 0 => *c -= 1,
@@ -863,7 +916,7 @@ fn sweep_orphan_claims(
     if claims.is_empty() {
         return Ok(());
     }
-    let mut fresh = orphan_claim_entries(data_dir, entries)?;
+    let mut fresh = orphan_claim_entries(data_dir, entries, true)?;
     if !fresh.is_empty() {
         for e in fresh.iter_mut() {
             e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
@@ -1002,9 +1055,9 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// F-61/F-10: verify `index` by walking bounded `verify_attestation_range`
 /// windows (<=100 entries each, matching the canister cap) to the tip,
 /// instead of one unbounded `verify_attestation[_full]` walk that traps
-/// on long logs. No window root is taken from an uncertified query:
-/// an empty expected root anchors inside consensus (certified ROOT at
-/// the tip, stored end-of-window hash for intermediate windows).
+/// on long logs. F-17: the canister anchors an empty expected root
+/// only at the tip (certified ROOT); intermediate windows must pass
+/// the window end root explicitly, chained to a final tip window.
 /// F-91: consistent `(count, log_root)` snapshot: the count is re-read
 /// after the root, so an append between queries retries instead of
 /// pairing a stale count with a newer root (which spuriously fails).
@@ -1029,6 +1082,27 @@ async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u6
     anyhow::bail!("attestation log changed during verify snapshot");
 }
 
+/// F-17: explicit end root for an intermediate window (entry_hash of
+/// its last entry). The final window instead passes "" and anchors to
+/// the canister's certified ROOT inside consensus; chaining windows
+/// this way proves canonical membership, unlike a bare empty root.
+async fn fetch_entry_hash(
+    agent: &Agent,
+    canister: &Principal,
+    index: u64,
+) -> Result<String> {
+    let bytes = agent
+        .query(canister, "get_attestation")
+        .with_arg(Encode!(&index)?)
+        .call()
+        .await?;
+    let record = Decode!(bytes.as_slice(), Option<Attestation>)?;
+    match record {
+        Some(r) if r.log_index == index => Ok(r.entry_hash),
+        _ => anyhow::bail!("no attestation at index {index} for window end root"),
+    }
+}
+
 async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
     // F-91: retry the whole walk when the log grew under the snapshot.
     for _attempt in 0..5 {
@@ -1040,9 +1114,14 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         let mut ok = true;
         while start < count {
             let end = (start + 100).min(count);
-            // F-10: never anchor a window to an uncertified
-            // get_attestation/log_root query; empty = canister-anchored.
-            let expected_end_root = String::new();
+            // F-17: final window passes "" (certified ROOT inside
+            // consensus); intermediate windows pass their explicit
+            // end root so the chain of windows reaches the tip.
+            let expected_end_root = if end == count {
+                String::new()
+            } else {
+                fetch_entry_hash(agent, canister, end - 1).await?
+            };
             let bytes = agent
                 .update(canister, "verify_attestation_range")
                 .with_arg(Encode!(&start, &end, &expected_end_root)?)
@@ -1116,10 +1195,12 @@ async fn main() -> Result<()> {
         }
         "pending" => {
             let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
-            let mut entries = read_entries(&data_dir)?;
-            entries.extend(read_spill_entries(&data_dir)?);
+            // F-20: read-only listing — never quarantine (write files)
+            // without holding the lock; corrupt lines are skipped.
+            let mut entries = read_entries_readonly(&data_dir)?;
+            entries.extend(read_spill_entries_readonly(&data_dir)?);
             // F-87: count orphan-claim entries recovered on next flush.
-            entries.extend(orphan_claim_entries(&data_dir, &entries)?);
+            entries.extend(orphan_claim_entries(&data_dir, &entries, false)?);
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())
@@ -1303,8 +1384,14 @@ async fn main() -> Result<()> {
                             false
                         } else {
                             let end = (index + 100).min(cnt);
-                            // F-10: empty = canister-anchored, never query-supplied.
-                            let end_root = String::new();
+                            // F-17: "" anchors only at the tip; an
+                            // intermediate window needs its explicit end
+                            // root (verify_chain then chains to the tip).
+                            let end_root = if end == cnt {
+                                String::new()
+                            } else {
+                                fetch_entry_hash(&agent, &canister, end - 1).await?
+                            };
                             let b = agent
                                 .update(&canister, "verify_attestation_full_bounded")
                                 .with_arg(Encode!(&index, &exp, &end, &end_root)?)
@@ -1323,8 +1410,14 @@ async fn main() -> Result<()> {
                             false
                         } else {
                             let end = (index + 100).min(cnt);
-                            // F-10: empty = canister-anchored, never query-supplied.
-                            let end_root = String::new();
+                            // F-17: "" anchors only at the tip; an
+                            // intermediate window needs its explicit end
+                            // root (verify_chain then chains to the tip).
+                            let end_root = if end == cnt {
+                                String::new()
+                            } else {
+                                fetch_entry_hash(&agent, &canister, end - 1).await?
+                            };
                             let b = agent
                                 .update(&canister, "verify_attestation_bounded")
                                 .with_arg(Encode!(&index, &findings_hash, &end, &end_root)?)
@@ -1535,12 +1628,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("outbox-spill.claim.999"), format!("{}\n", serde_json::to_string(&claim).unwrap())).unwrap();
         let merged = OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 };
-        let fresh = orphan_claim_entries(&dir, &[merged]).unwrap();
+        let fresh = orphan_claim_entries(&dir, &[merged], true).unwrap();
         assert!(fresh.is_empty(), "already-merged claim must not re-queue: {fresh:?}");
         // Legitimate duplicate: a second identical verdict not in entries stays.
         let extra = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
         std::fs::write(dir.join("outbox-spill.claim.1000"), format!("{}\n", serde_json::to_string(&extra).unwrap())).unwrap();
-        let fresh = orphan_claim_entries(&dir, &[OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 }]).unwrap();
+        let fresh = orphan_claim_entries(&dir, &[OutboxEntry { seq: 7, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 }], true).unwrap();
         assert_eq!(fresh.len(), 1, "one unmatched duplicate copy must be recovered");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1562,6 +1655,76 @@ mod tests {
         assert!(reset_entry(&mut e));
         assert_eq!(e.status, "pending");
         assert_eq!(e.attempts, 0);
+    }
+
+    #[test]
+    fn write_entries_failure_leaves_no_tmp() {
+        // F-19: a fenced-out write must not leak outbox.jsonl.tmp.*.
+        let dir = temp_data_dir("tmpfail");
+        let lock = acquire_lock(&dir).unwrap();
+        std::fs::write(dir.join("outbox.lock"), "successor-token").unwrap();
+        assert!(write_entries(&dir, &[], &lock).is_err());
+        let leaked: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with("outbox.jsonl.tmp."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(leaked.is_empty(), "tmp files leaked: {leaked:?}");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_read_never_quarantines() {
+        // F-20: pending-style reads write no *.corrupt.* files, however
+        // often repeated; the locked read still quarantines.
+        let dir = temp_data_dir("readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = OutboxEntry {
+            seq: 0,
+            status: "pending".to_string(),
+            verdict: sample(),
+            log_index: None,
+            attempts: 0,
+        };
+        std::fs::write(
+            dir.join("outbox.jsonl"),
+            format!("{}\nnot-json\n", serde_json::to_string(&good).unwrap()),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let entries = read_entries_readonly(&dir).unwrap();
+            assert_eq!(entries.len(), 1);
+        }
+        let corrupt: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.contains(".corrupt."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(corrupt.is_empty(), "readonly read quarantined: {corrupt:?}");
+        assert_eq!(read_entries(&dir).unwrap().len(), 1);
+        let corrupt: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.contains(".corrupt."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(corrupt.len(), 1, "locked read must quarantine once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

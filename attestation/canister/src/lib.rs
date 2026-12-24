@@ -311,15 +311,28 @@ fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
     entry.log_index != u64::MAX && dedup_key(&entry_input(entry), &entry.attested_by) == key
 }
 
-/// Index of the tip entry if it is an orphaned duplicate of `key`: a
-/// prior `attest` trapped after LOG/ROOT/COUNT but before DEDUP and
+/// First entry in iteration order that is valid and matches `key`.
+/// Callers pass entries newest-first, so a buried orphan (F-16) is
+/// found even after later verdicts were attested on top of it.
+fn find_orphan_index<'a>(
+    entries: impl Iterator<Item = (u64, &'a Attestation)>,
+    key: &str,
+    is_valid: impl Fn(u64, &Attestation) -> bool,
+) -> Option<u64> {
+    entries
+        .find(|(k, v)| is_valid(*k, v) && entry_matches_dedup_key(v, key))
+        .map(|(k, _)| k)
+}
+
+/// Index of an orphaned duplicate of `key` anywhere in the log: a prior
+/// `attest` trapped after LOG/ROOT/COUNT but before DEDUP and
 /// REVIEWER_COUNTS, so a retry dedup-misses yet must converge to the
-/// orphan instead of appending the same verdict again.
-fn orphan_tip_index(key: &str) -> Option<u64> {
+/// orphan instead of appending the same verdict again. Scanning only
+/// the tip (F-16) missed orphans buried under later entries.
+fn orphan_index(key: &str) -> Option<u64> {
     LOG.with(|l| {
-        l.borrow().iter().next_back().and_then(|(k, v)| {
-            (is_valid_stored_entry(k, &v) && entry_matches_dedup_key(&v, key)).then_some(k)
-        })
+        let log = l.borrow();
+        find_orphan_index(log.iter().rev().map(|(k, v)| (k, &v)), key, is_valid_stored_entry)
     })
 }
 
@@ -430,9 +443,9 @@ fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
             prev.log_index == idx - 1
                 && prev.entry_hash.eq_ignore_ascii_case(&entry.prev_hash)
         }
-        // Isolated unit contexts have no stored predecessor; the
-        // recompute+binding checks above already passed.
-        None => true,
+        // F-18: fail closed — a missing predecessor is a gap in
+        // history, never a unit-test convenience in production.
+        None => false,
     }
 }
 
@@ -538,7 +551,7 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     // the reviewer quota, neither of which ran for the orphan) instead
     // of appending the identical verdict again.
     reconcile_state();
-    if let Some(orphan_idx) = orphan_tip_index(&key) {
+    if let Some(orphan_idx) = orphan_index(&key) {
         let orphan_reviewer_count =
             REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
         DEDUP.with(|d| {
@@ -833,19 +846,19 @@ fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
 /// F-8/F-95/F-101: a caller-supplied expected root is always respected,
 /// including at the tip (so a caller pinning a root to detect a
 /// fork/reorg is never silently certified against a different root).
-/// Only an empty expectation anchors inside consensus: the certified
-/// ROOT at the tip, or the stored end-of-window entry_hash for
-/// intermediate windows (F-10).
+/// Only an empty expectation at the tip anchors inside consensus (the
+/// certified ROOT). F-17: an empty expectation for an intermediate
+/// window must never anchor to the stored end-of-window entry_hash —
+/// that proved only internal consistency, not canonical membership —
+/// so it yields "" (no hex root can match it) and verification fails
+/// closed. Callers chaining intermediate windows must supply the
+/// window end root explicitly and chain the final window to the tip.
 fn effective_end_root(end: u64, expected_end_root: &str) -> String {
     if !expected_end_root.is_empty() {
         return expected_end_root.to_string();
     }
     if end == count() {
         hex::encode(current_root())
-    } else if end > 0 {
-        get_attestation(end - 1)
-            .map(|a| a.entry_hash)
-            .unwrap_or_default()
     } else {
         String::new()
     }
@@ -1217,7 +1230,8 @@ mod tests {
         let mut sentinel = e1.clone();
         sentinel.log_index = u64::MAX;
         assert!(!is_valid_stored_entry(2, &sentinel));
-        assert!(is_valid_stored_entry(1, &e1));
+        // F-18: predecessor idx-1 is not stored here, so e1 fails closed.
+        assert!(!is_valid_stored_entry(1, &e1));
         let (count, root) = reconcile_target(Some(&(1, e1.clone())), genesis_root());
         assert_eq!(count, 2);
         assert_eq!(root, root_of(&e1));
@@ -1250,6 +1264,42 @@ mod tests {
         let pinned = "f".repeat(64);
         assert_eq!(effective_end_root(count(), &pinned), pinned);
         assert_eq!(effective_end_root(count(), ""), hex::encode(current_root()));
+        // F-17: empty root for an intermediate window never anchors to a
+        // stored entry_hash; it fails closed instead of downgrading to
+        // internal consistency.
+        assert_eq!(effective_end_root(count().saturating_add(1), ""), "");
+        assert_eq!(effective_end_root(0, ""), "");
+        assert_eq!(effective_end_root(5, &pinned), pinned);
+    }
+
+    #[test]
+    fn buried_orphan_is_found_below_tip() {
+        // F-16: orphan at idx0, later verdicts at idx1/idx2 on top.
+        fn record_ci(idx: u64, ts: u64, prev_root: [u8; 32], ci: &str) -> Attestation {
+            let mut input = sample();
+            input.ci_run_id = ci.to_string();
+            let attested_by = input.reviewer_principal.clone();
+            let prev_hash = hex::encode(prev_root);
+            let h = chain_hash(&prev_root, &prev_hash, idx, &input, ts, &attested_by);
+            Attestation::from_input(&input, idx, ts, attested_by, prev_hash, hex::encode(h))
+        }
+        let e0 = record_ci(0, 100, genesis_root(), "orphan");
+        let e1 = record_ci(1, 200, root_of(&e0), "later-1");
+        let e2 = record_ci(2, 300, root_of(&e1), "later-2");
+        let mut orphan_input = sample();
+        orphan_input.ci_run_id = "orphan".to_string();
+        let key = dedup_key(&orphan_input, &orphan_input.reviewer_principal);
+        let entries = [(0u64, &e0), (1, &e1), (2, &e2)];
+        // Newest-first scan finds the buried orphan, not just the tip.
+        assert_eq!(
+            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, *v)), &key, |_, _| true),
+            Some(0)
+        );
+        // An invalid orphan is skipped (fail closed), never adopted.
+        assert_eq!(
+            find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, *v)), &key, |k, _| k != 0),
+            None
+        );
     }
 
     #[test]
