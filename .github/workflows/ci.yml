@@ -19,8 +19,8 @@ jobs:
     name: Plan check
     needs: [bazel, nexus-host, attestation]
     if: always()
-    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # GitHub-hosted, like the Bazel job: the pull request's code runs here too.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Require the Bazel and host tests
@@ -87,11 +87,12 @@ jobs:
 
   bazel:
     name: Bazel test
-    # Only the runner pool has the Rattle compiler, so this job runs there whatever CI_RUNNER says.
-    # It runs the pull request's own code: each job gets a new VM that is deleted afterwards, the job
-    # token can only read, and an outside contributor's run waits for a maintainer's approval.
-    runs-on: [self-hosted, ci-pool]
-    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests.
+    # A GitHub-hosted runner, whatever CI_RUNNER says. It runs the pull request's own code on a new VM
+    # that is deleted afterwards, the job token can only read, and an outside contributor's run waits
+    # for a maintainer's approval. 24.04 has the glibc that the build needs.
+    runs-on: ubuntu-24.04
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests: a
+    # cold run takes about a quarter of an hour.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,16 +112,9 @@ jobs:
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
-      # Rattle publishes no compiler, so the pool's image holds one for each pinned commit. The commit
-      # is the one that the checked source is at. Without the compiler the job fails, so it never
-      # passes with core/ left out.
+      # The compiler this repository publishes for the pinned commit, checked against its digest. Without
+      # it the job fails, so it never passes with core/ left out.
       - name: Use the Rattle compiler
-        run: |
-          set -euo pipefail
-          compiler="/opt/rattle/$(git -C .rattle rev-parse --verify HEAD)/rattle"
-          if [[ ! -x "$compiler" ]]; then
-            echo "::error::No Rattle compiler at $compiler in this runner's image"
-            exit 1
-          fi
-          toolchain/use-rattle.sh "$compiler"
+        run: toolchain/use-release-rattle.sh
+      # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
       - run: toolchain/test.sh
