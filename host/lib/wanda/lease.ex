@@ -6,32 +6,48 @@ defmodule Wanda.Lease do
   Each holder has an epoch, one higher than the last, and a file `lease.<epoch>` that names it. The
   file is made with a hard link, which fails if it exists, so two claimants cannot both get an
   epoch. A holder is superseded as soon as a higher epoch exists. A dead process is told from a
-  live one by its process id together with its start time and the boot it ran in.
+  live one by its process id together with its start time and the boot it ran in. A process that
+  dies without releasing the lease loses it for that reason alone.
+
+  All of this is read from `/proc`, and a process id means something only in its own PID
+  namespace. Every process that may claim a lease of a directory has to run on one Linux machine,
+  in one PID namespace. A holder in another namespace would be taken for dead, and the lease taken
+  from it. Without `/proc` no lease is given.
   """
 
-  @enforce_keys [:dir, :epoch]
-  defstruct [:dir, :epoch]
+  require Logger
 
-  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer()}
+  @enforce_keys [:dir, :epoch, :claim]
+  defstruct [:dir, :epoch, :claim]
+
+  # `claim` is what this holder wrote into its file, which no other holder writes.
+  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer(), claim: binary()}
 
   @doc "Takes the lease for the calling process, unless a live process holds it."
-  @spec acquire(Path.t()) :: {:ok, t()} | {:error, :locked | term()}
-  def acquire(dir) do
-    with :ok <- File.mkdir_p(dir) do
+  @spec acquire(Path.t(), Path.t()) :: {:ok, t()} | {:error, :locked | :no_proc | term()}
+  def acquire(dir, proc \\ "/proc") do
+    with {:ok, self} <- identity(proc),
+         :ok <- mkdir_durable(dir) do
       current = highest(dir)
 
-      if current > 0 and not released?(dir, current) and alive?(holder(dir, current)) do
+      if current > 0 and not released?(dir, current) and
+           alive?(holder(dir, current), proc, self["boot"]) do
         {:error, :locked}
       else
-        claim(dir, current + 1)
+        claim(dir, current + 1, self)
       end
     end
   end
 
   @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  def held?(%__MODULE__{dir: dir, epoch: epoch}),
-    do: highest(dir) == epoch and not released?(dir, epoch)
+  # Asked before every commit, so the directory is not listed. The next holder takes the next
+  # epoch, and a holder after that one removes this file.
+  def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) do
+    File.read(file(dir, epoch)) == {:ok, claim} and
+      not File.exists?(file(dir, epoch + 1)) and
+      not released?(dir, epoch)
+  end
 
   @doc "Gives the lease up. The file stays, so that the epoch is never used again."
   @spec release(t()) :: :ok
@@ -40,23 +56,62 @@ defmodule Wanda.Lease do
     :ok
   end
 
-  defp claim(dir, epoch) do
+  # A new directory is durable only once its parent is. The parent is synced even when `dir` was
+  # there already, as whoever made it may have died before doing so.
+  defp mkdir_durable(dir) do
+    parent = Path.dirname(dir)
+
+    made =
+      with {:error, :enoent} when parent != dir <- File.mkdir(dir),
+           :ok <- mkdir_durable(parent),
+           do: File.mkdir(dir)
+
+    case made do
+      :ok -> sync_dir(parent)
+      {:error, :eexist} -> if File.dir?(dir), do: sync_dir(parent), else: {:error, :enotdir}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp sync_dir(dir) do
+    with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
+      result = :file.sync(fd)
+      _ = :file.close(fd)
+      result
+    end
+  end
+
+  # What a claim says of the calling process, which others need to tell whether it still lives.
+  defp identity(proc) do
+    started = start_time(proc, System.pid())
+    boot = boot_id(proc)
+
+    if started && boot do
+      {:ok,
+       %{
+         "os_pid" => System.pid(),
+         "started" => started,
+         "boot" => boot,
+         "process" => List.to_string(:erlang.pid_to_list(self()))
+       }}
+    else
+      Logger.error("no lease is given: #{proc} does not say which processes live (Linux only)")
+      {:error, :no_proc}
+    end
+  end
+
+  defp claim(dir, epoch, self) do
     draft = Path.join(dir, "lease.draft.#{System.pid()}.#{System.unique_integer([:positive])}")
 
-    holder = %{
-      "os_pid" => System.pid(),
-      "started" => start_time(System.pid()),
-      "boot" => boot_id(),
-      "process" => List.to_string(:erlang.pid_to_list(self()))
-    }
+    claim = JSON.encode!(self)
 
-    with :ok <- File.write(draft, JSON.encode!(holder), [:sync]) do
+    with :ok <- File.write(draft, claim, [:sync]) do
       result = File.ln(draft, file(dir, epoch))
       _ = File.rm(draft)
 
       case result do
         :ok ->
-          taken(dir, epoch)
+          taken(dir, %__MODULE__{dir: dir, epoch: epoch, claim: claim})
 
         {:error, :eexist} ->
           {:error, :locked}
@@ -68,13 +123,16 @@ defmodule Wanda.Lease do
   end
 
   # A claimant that was slow may be given an epoch whose file was pruned. It is not the holder.
-  defp taken(dir, epoch) do
-    if highest(dir) == epoch do
+  defp taken(dir, %__MODULE__{epoch: epoch} = lease) do
+    # The link is durable only once the directory is. A lease that is not is given back.
+    with true <- highest(dir) == epoch,
+         :ok <- sync_dir(dir) do
       prune(dir, epoch)
-      {:ok, %__MODULE__{dir: dir, epoch: epoch}}
+      {:ok, lease}
     else
-      _ = File.rm(file(dir, epoch))
-      {:error, :locked}
+      failed ->
+        _ = File.rm(file(dir, epoch))
+        if failed == false, do: {:error, :locked}, else: failed
     end
   end
 
@@ -110,17 +168,21 @@ defmodule Wanda.Lease do
     end
   end
 
-  defp alive?(%{"os_pid" => os_pid, "started" => started, "boot" => boot, "process" => process})
+  defp alive?(
+         %{"os_pid" => os_pid, "started" => started, "boot" => boot, "process" => process},
+         proc,
+         current_boot
+       )
        when is_binary(os_pid) and is_binary(process) do
     cond do
-      boot != boot_id() or start_time(os_pid) != started -> false
+      boot != current_boot or start_time(proc, os_pid) != started -> false
       # This BEAM: the holder is one of its processes, which may have died since.
       os_pid == System.pid() -> process_alive?(process)
       true -> true
     end
   end
 
-  defp alive?(_unreadable), do: false
+  defp alive?(_unreadable, _proc, _boot), do: false
 
   # A name that is no process of this node holds nothing.
   defp process_alive?(process) do
@@ -130,8 +192,8 @@ defmodule Wanda.Lease do
   end
 
   # The 22nd field of /proc/<pid>/stat, counted after the name, which may hold spaces.
-  defp start_time(os_pid) do
-    case File.read("/proc/#{os_pid}/stat") do
+  defp start_time(proc, os_pid) do
+    case File.read("#{proc}/#{os_pid}/stat") do
       {:ok, stat} ->
         stat |> String.split(")") |> List.last() |> String.split() |> Enum.at(19)
 
@@ -140,8 +202,8 @@ defmodule Wanda.Lease do
     end
   end
 
-  defp boot_id do
-    case File.read("/proc/sys/kernel/random/boot_id") do
+  defp boot_id(proc) do
+    case File.read("#{proc}/sys/kernel/random/boot_id") do
       {:ok, id} -> String.trim(id)
       {:error, _reason} -> nil
     end

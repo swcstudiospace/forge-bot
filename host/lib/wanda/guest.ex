@@ -10,6 +10,7 @@ defmodule Wanda.Guest do
 
   Any process may make requests. A request whose caller dies is killed in the guest. When the
   executor dies this process stops, every waiting caller is told, and a supervisor starts another.
+  An executor that no longer reads, or no longer answers, stops it too, as `:unresponsive`.
   """
 
   use GenServer
@@ -19,14 +20,19 @@ defmodule Wanda.Guest do
   @greet_within 10_000
   @restart_within 2_000
   @answer_within 60_000
+  # How long the guest may take to accept a message, and the executor to answer a kill.
+  @hand_over 30_000
+  @kill_within 10_000
 
   @type failure :: {:error, code :: String.t(), message :: String.t()}
 
   @doc """
   Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
   that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
-  program is given) and `token_by: :frame`, which sends the token as a first frame instead of in the
-  environment.
+  program is given) and `token_by`. `:frame` sends the token as a first frame and is the default
+  without `args`; `:env` puts it in the environment, where commands can read it from `/proc`, and is
+  the default with `args`. `greet_within` and `kill_within` are how many milliseconds the executor
+  may take to greet and to answer a kill.
   """
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
@@ -42,7 +48,7 @@ defmodule Wanda.Guest do
   Makes one request and folds its output, as it arrives, into `acc` with `fun`. `timeout` is how
   long to wait for the answer before giving up and killing the request. With `interrupt`, the id of
   a call, a `{:wanda_interrupt, id}` message asks the guest to end the request, whose answer still
-  comes.
+  comes. `hand_over` is how long the guest may take to accept a message before it is stopped.
   """
   @spec stream(
           GenServer.server(),
@@ -60,10 +66,10 @@ defmodule Wanda.Guest do
 
       pid ->
         monitor = Process.monitor(pid)
+        within = Keyword.get(opts, :hand_over, @hand_over)
 
         try do
-          # No limit on the hand-over: a call given up here could still run.
-          case GenServer.call(pid, {:request, op, fields}, :infinity) do
+          case tell(pid, {:request, op, fields}, within) do
             {:ok, id} ->
               deadline = now() + Keyword.get(opts, :timeout, @answer_within)
 
@@ -72,6 +78,7 @@ defmodule Wanda.Guest do
                 id: id,
                 monitor: monitor,
                 deadline: deadline,
+                hand_over: within,
                 interrupt: Keyword.get(opts, :interrupt)
               }
 
@@ -86,6 +93,17 @@ defmodule Wanda.Guest do
           Process.demonitor(monitor, [:flush])
         end
     end
+  end
+
+  # A guest that does not take a message in time is stuck writing to an executor that no longer
+  # reads. Ending it closes that executor's input, and drops what was not yet handed over, so a
+  # request that is given up here does not run later.
+  defp tell(pid, message, within) do
+    GenServer.call(pid, message, within)
+  catch
+    :exit, {:timeout, _call} = reason ->
+      Process.exit(pid, :unresponsive)
+      exit(reason)
   end
 
   # A guest that its supervisor is starting again is waited for: nothing has been sent to it yet.
@@ -103,7 +121,7 @@ defmodule Wanda.Guest do
   defp await(%{pid: pid, id: id, monitor: monitor, interrupt: interrupt} = wait, acc, fun) do
     receive do
       {:wanda_interrupt, ^interrupt} when is_binary(interrupt) ->
-        :ok = GenServer.call(pid, {:interrupt, id}, :infinity)
+        :ok = tell(pid, {:interrupt, id}, wait.hand_over)
         await(wait, acc, fun)
 
       {:wanda_guest, ^pid, ^id, {:output, name, data}} ->
@@ -117,7 +135,7 @@ defmodule Wanda.Guest do
     after
       max(wait.deadline - now(), 0) ->
         # Once the guest has let the request go, it sends nothing more for it.
-        :ok = GenServer.call(pid, {:abandon, id}, :infinity)
+        :ok = tell(pid, {:abandon, id}, wait.hand_over)
         flush(pid, id)
         {{:error, "timeout", "the guest did not answer"}, acc}
     end
@@ -137,7 +155,12 @@ defmodule Wanda.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    args = Keyword.get_lazy(opts, :args, fn -> ["--root", Keyword.fetch!(opts, :root)] end)
+    by = if Keyword.has_key?(opts, :args), do: :env, else: :frame
+    token_by = Keyword.get(opts, :token_by, by)
+
+    args =
+      Keyword.get_lazy(opts, :args, fn -> root_args(token_by, Keyword.fetch!(opts, :root)) end)
+
     token = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
     unset = for {name, _value} <- System.get_env(), do: {to_charlist(name), false}
 
@@ -146,7 +169,7 @@ defmodule Wanda.Guest do
           do: {to_charlist(name), to_charlist(value)}
 
     {secret, first} =
-      case Keyword.get(opts, :token_by, :env) do
+      case token_by do
         :env -> {[{~c"WANDA_EXECUTOR_TOKEN", to_charlist(token)}], []}
         :frame -> {[], [token]}
       end
@@ -162,13 +185,18 @@ defmodule Wanda.Guest do
     ]
 
     with {:ok, port} <- open(executor, options),
-         :ok <- greet(port, token, first) do
-      # `started` holds the job of each caller of `job_start` that may still be on its way.
-      {:ok, %{port: port, next: 1, pending: %{}, started: %{}}}
+         :ok <- greet(port, token, first, Keyword.get(opts, :greet_within, @greet_within)) do
+      # `started` holds the job of each caller of `job_start` that may still be on its way, and
+      # `probe` the kill whose answer shows that the executor still listens.
+      state = %{port: port, next: 1, pending: %{}, started: %{}, probe: nil}
+      {:ok, Map.put(state, :kill_within, Keyword.get(opts, :kill_within, @kill_within))}
     else
       {:error, reason} -> {:stop, reason}
     end
   end
+
+  defp root_args(:frame, root), do: ["--token-frame", "--root", root]
+  defp root_args(:env, root), do: ["--root", root]
 
   defp open(executor, options) do
     {:ok, Port.open({:spawn_executable, executor}, options)}
@@ -176,7 +204,7 @@ defmodule Wanda.Guest do
     error in ErlangError -> {:error, {:executor, error.original}}
   end
 
-  defp greet(port, token, first) do
+  defp greet(port, token, first, within) do
     hello = JSON.encode!(%{type: "hello", v: @version, token: token})
     Enum.each(first ++ [hello], &(true = Port.command(port, &1)))
 
@@ -190,7 +218,7 @@ defmodule Wanda.Guest do
       {^port, {:exit_status, status}} ->
         {:error, {:executor_exit, status}}
     after
-      @greet_within -> {:error, :greeting_timeout}
+      within -> {:error, :greeting_timeout}
     end
   end
 
@@ -203,7 +231,15 @@ defmodule Wanda.Guest do
         command(state, frame)
         monitor = Process.monitor(caller)
         # Whose job a `job_start` makes, which ending it has to say.
-        entry = %{caller: caller, monitor: monitor, seq: 0, op: op, owner: fields["owner"]}
+        entry = %{
+          caller: caller,
+          monitor: monitor,
+          seq: 0,
+          op: op,
+          owner: fields["owner"],
+          job: fields["job"]
+        }
+
         state = %{state | next: state.next + 1, pending: Map.put(state.pending, id, entry)}
         {:reply, {:ok, id}, state}
 
@@ -223,7 +259,7 @@ defmodule Wanda.Guest do
   def handle_info({port, {:data, frame}}, %{port: port} = state) do
     case JSON.decode(frame) do
       {:ok, %{"id" => id, "type" => "final"} = final} ->
-        {:noreply, finish(state, id, final)}
+        {:noreply, state |> heard(id) |> finish(id, final)}
 
       {:ok, %{"id" => id, "type" => name, "seq" => seq, "data_b64" => data}}
       when name in ["stdout", "stderr"] and is_binary(data) ->
@@ -237,9 +273,12 @@ defmodule Wanda.Guest do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state),
     do: {:stop, {:executor_exit, status}, state}
 
+  def handle_info({:silent, id}, %{probe: {id, _timer}} = state),
+    do: {:stop, :unresponsive, state}
+
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
       when is_map_key(state.started, monitor) do
-    {{job, owner}, started} = Map.pop(state.started, monitor)
+    {{job, owner, _id}, started} = Map.pop(state.started, monitor)
     state = %{state | started: started}
 
     if reason == :normal,
@@ -262,6 +301,9 @@ defmodule Wanda.Guest do
     case {state.pending[id], decoded} do
       # A request that nobody waits for any more.
       {nil, _decoded} ->
+        {:noreply, state}
+
+      {%{caller: nil}, _decoded} ->
         {:noreply, state}
 
       {%{seq: last} = entry, {:ok, bytes}} when seq == last + 1 ->
@@ -288,18 +330,49 @@ defmodule Wanda.Guest do
       {entry, pending} ->
         answer = outcome(final)
         send(entry.caller, {:wanda_guest, self(), id, {:final, answer}})
-        answered(%{state | pending: pending}, entry, answer)
+        answered(%{state | pending: pending}, id, entry, answer)
     end
   end
 
   # A caller that has its job's id still has to hand it on. It is watched until it ends: one that
   # is killed or crashes, before or after this answer, has not, and its job is ended.
-  defp answered(state, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
-    do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner})}
+  defp answered(state, id, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
+    do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner, id})}
 
-  defp answered(state, entry, _answer) do
+  defp answered(state, _id, entry, answer) do
     Process.demonitor(entry.monitor, [:flush])
-    state
+    if over?(entry.op, answer), do: forget(state, entry.job, entry.owner), else: state
+  end
+
+  # Whether an answer about a job says that nothing of it is left to end.
+  defp over?("job_kill", {:ok, _result}), do: true
+  defp over?("job_wait", {:ok, %{"state" => "exited"}}), do: true
+  defp over?(op, {:error, "not_found", _message}), do: op in ["job_kill", "job_wait"]
+  defp over?(_op, _answer), do: false
+
+  # A caller that lives long would otherwise be watched once for every job it ever started.
+  defp forget(state, job, owner) do
+    case Enum.find(state.started, &match?({_monitor, {^job, ^owner, _id}}, &1)) do
+      {monitor, _started} ->
+        Process.demonitor(monitor, [:flush])
+        %{state | started: Map.delete(state.started, monitor)}
+
+      nil ->
+        state
+    end
+  end
+
+  # The caller of request `id` gave up with the answer on its way: it never read the id of the job
+  # that the answer named.
+  defp end_unread(state, id) do
+    case Enum.find(state.started, &match?({_monitor, {_job, _owner, ^id}}, &1)) do
+      {monitor, {job, owner, ^id}} ->
+        Process.demonitor(monitor, [:flush])
+        end_job(%{state | started: Map.delete(state.started, monitor)}, job, owner)
+
+      nil ->
+        state
+    end
   end
 
   defp outcome(%{"ok" => true, "result" => result}), do: {:ok, result}
@@ -322,7 +395,7 @@ defmodule Wanda.Guest do
   defp abandon(state, id) do
     case state.pending[id] do
       nil ->
-        state
+        end_unread(state, id)
 
       %{caller: nil} ->
         state
@@ -338,12 +411,25 @@ defmodule Wanda.Guest do
     end
   end
 
-  # The answer to the kill itself has an id that nothing waits for.
+  # The answer to the kill itself has an id that nothing waits for. The executor gives it at once,
+  # however busy it is, so one that does not is wedged.
   defp kill(state, target) do
-    {:ok, frame} = frame(%{"id" => "k#{state.next}", "op" => "kill", "target" => target})
+    id = "k#{state.next}"
+    {:ok, frame} = frame(%{"id" => id, "op" => "kill", "target" => target})
     command(state, frame)
-    %{state | next: state.next + 1}
+    state = %{state | next: state.next + 1}
+
+    if state.probe,
+      do: state,
+      else: %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
   end
+
+  defp heard(%{probe: {id, timer}} = state, id) do
+    Process.cancel_timer(timer)
+    %{state | probe: nil}
+  end
+
+  defp heard(state, _id), do: state
 
   defp frame(message) do
     frame = JSON.encode!(message)

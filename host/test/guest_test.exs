@@ -243,6 +243,189 @@ defmodule Wanda.GuestTest do
     assert Enum.all?(answers, &match?({:ok, %{"total_lines" => 1}}, &1))
   end
 
+  # A stand-in executor: `recv` reads one frame and `send` writes one. It greets, unless told not
+  # to, and then does `body`.
+  defp fake(context, body, greeting \\ ~s(recv >/dev/null; send '{"type":"hello","v":1}')) do
+    path = Path.join(context.base, "fake-#{System.unique_integer([:positive])}")
+
+    File.write!(path, """
+    #!/bin/sh
+    export PATH=/usr/bin:/bin
+    cd '#{context.base}'
+    send() {
+      n=$(printf %s "$1" | wc -c)
+      printf "\\000\\000\\\\$(printf %03o $((n / 256)))\\\\$(printf %03o $((n % 256)))"
+      printf %s "$1"
+    }
+    recv() {
+      set -- $(head -c 4 | od -An -tu1)
+      [ $# -eq 4 ] || exit 1
+      head -c $(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))
+    }
+    #{greeting}
+    #{body}
+    """)
+
+    File.chmod!(path, 0o700)
+    path
+  end
+
+  # The stand-ins read no token frame, so the token goes to them in the environment.
+  defp start_guest(context, executor, opts \\ []) do
+    opts = [executor: executor, root: context.tree, token_by: :env] ++ opts
+    start_supervised({Guest, opts}, id: make_ref(), restart: :temporary)
+  end
+
+  test "a command cannot read the executor's token in its environment", context do
+    command = "tr '\\0' '\\n' </proc/$PPID/environ"
+
+    assert {:ok, %{"exit_code" => 0, "stdout" => environ}} =
+             run(context, "shell", %{"command" => command})
+
+    refute environ =~ "WANDA_EXECUTOR_TOKEN"
+  end
+
+  test "a request that runs out of time is killed, and the guest stays", context do
+    {:ok, guest} = start_guest(context, Path.expand("guest/wanda-executor"), kill_within: 5_000)
+    fields = %{"argv" => ["/bin/sh", "-c", "echo $$ > pid; exec sleep 100"]}
+
+    assert {:error, "timeout", _} = Guest.request(guest, "exec", fields, timeout: 2_000)
+    pid = written_pid(Path.join(context.tree, "pid"))
+    eventually(fn -> not running?(pid) end)
+    # The kill was answered, so nothing is left waiting to stop the guest.
+    eventually(fn -> :sys.get_state(guest).probe == nil end)
+    assert {:ok, _} = Guest.request(guest, "exec", %{"argv" => ["/bin/true"]})
+  end
+
+  test "a job whose answer came as its caller gave up is ended", context do
+    executor =
+      fake(context, """
+      recv >/dev/null
+      : > taken
+      while [ ! -e go ]; do sleep 0.01; done
+      send '{"id":"r1","type":"final","ok":true,"result":{"job":"job-1"}}'
+      while frame=$(recv); do echo "$frame" >> got; done
+      """)
+
+    {:ok, guest} = start_guest(context, executor)
+    test = self()
+    fields = %{"argv" => ["x"]}
+
+    caller =
+      spawn(fn ->
+        send(test, {:answer, Guest.request(guest, "job_start", fields, timeout: 2_000)})
+        Process.sleep(:infinity)
+      end)
+
+    on_exit(fn -> Process.exit(caller, :kill) end)
+    eventually(fn -> File.exists?(Path.join(context.base, "taken")) end)
+    # The answer reaches the guest's mailbox first, and the caller's giving up behind it.
+    :sys.suspend(guest)
+    File.write!(Path.join(context.base, "go"), "")
+
+    eventually(fn ->
+      {:messages, messages} = Process.info(guest, :messages)
+      Enum.any?(messages, &match?({:"$gen_call", _, {:abandon, "r1"}}, &1))
+    end)
+
+    :sys.resume(guest)
+    assert_receive {:answer, {:error, "timeout", _}}, 20_000
+
+    eventually(fn ->
+      case File.read(Path.join(context.base, "got")) do
+        {:ok, got} -> got =~ ~s("job_kill") and got =~ ~s("job-1")
+        {:error, _not_yet} -> false
+      end
+    end)
+  end
+
+  test "output for a job that nobody waits for is dropped", context do
+    executor =
+      fake(context, """
+      recv >/dev/null
+      recv >/dev/null
+      send '{"id":"r1","type":"stdout","seq":1,"data_b64":"eA=="}'
+      send '{"id":"k2","type":"final","ok":true,"result":{}}'
+      send '{"id":"r1","type":"final","ok":false,"error":{"code":"killed","message":"x"}}'
+      recv >/dev/null
+      send '{"id":"r3","type":"final","ok":true,"result":{}}'
+      cat >/dev/null
+      """)
+
+    {:ok, guest} = start_guest(context, executor)
+
+    assert {:error, "timeout", _} = Guest.request(guest, "job_start", %{}, timeout: 100)
+    assert {:ok, %{}} = Guest.request(guest, "stat", %{})
+  end
+
+  test "a job that is known to be over is no longer watched for", context do
+    start = fn argv ->
+      {:ok, %{"job" => job}} = Guest.request(context.guest, "job_start", %{"argv" => argv})
+      job
+    end
+
+    ended = start.(["/bin/true"])
+    killed = start.(["/bin/sleep", "100"])
+    assert map_size(:sys.get_state(context.guest).started) == 2
+
+    fields = %{"job" => ended, "timeout_ms" => 20_000}
+    assert {:ok, %{"state" => "exited"}} = Guest.request(context.guest, "job_wait", fields)
+    assert {:ok, _} = Guest.request(context.guest, "job_kill", %{"job" => killed})
+    assert :sys.get_state(context.guest).started == %{}
+  end
+
+  @tag :capture_log
+  test "an executor that answers nothing stops the guest", context do
+    {:ok, guest} = start_guest(context, fake(context, "cat >/dev/null"), kill_within: 100)
+    monitor = Process.monitor(guest)
+
+    assert {:error, "timeout", _} = Guest.request(guest, "stat", %{}, timeout: 100)
+    assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
+  end
+
+  @tag :capture_log
+  test "a guest that takes no more requests is stopped", context do
+    monitor = Process.monitor(context.guest)
+    # As one that is stuck writing to an executor that no longer reads.
+    :sys.suspend(context.guest)
+
+    assert {:error, "unavailable", _} = Guest.request(context.guest, "stat", %{}, hand_over: 100)
+
+    assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
+  end
+
+  @tag :capture_log
+  test "an executor that breaks the protocol stops the guest", context do
+    for frame <- [
+          ~s({"id":"r1","type":"stdout","seq":2,"data_b64":"eA=="}),
+          ~s({"id":"r1","type":"stdout","seq":1,"data_b64":"!"}),
+          ~s({"id":"r1","type":"progress"})
+        ] do
+      body = "recv >/dev/null; send '#{frame}'; cat >/dev/null"
+      {:ok, guest} = start_guest(context, fake(context, body))
+      monitor = Process.monitor(guest)
+
+      assert {:error, "unavailable", _} = Guest.request(guest, "stat", %{})
+      assert_receive {:DOWN, ^monitor, :process, _pid, :protocol}, 20_000
+    end
+  end
+
+  @tag :capture_log
+  test "a guest does not start without an executor that greets it", context do
+    missing = Path.join(context.base, "missing")
+    assert {:error, {{:executor, :enoent}, _}} = start_guest(context, missing)
+
+    refusing = ~s(recv >/dev/null; send '{"type":"error","reason":"token"}')
+    assert {:error, {:refused, _}} = start_guest(context, fake(context, "", refusing))
+
+    exiting = "recv >/dev/null; exit 3"
+    assert {:error, {{:executor_exit, 3}, _}} = start_guest(context, fake(context, "", exiting))
+
+    silent = fake(context, "", "cat >/dev/null")
+
+    assert {:error, {:greeting_timeout, _}} = start_guest(context, silent, greet_within: 100)
+  end
+
   test "arguments that are not as a tool takes them are refused", context do
     assert {:error, _} = run(context, "read", %{"path" => 1})
     assert {:error, _} = run(context, "edit", %{"path" => "a", "old" => "x"})

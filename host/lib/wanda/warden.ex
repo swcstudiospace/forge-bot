@@ -108,9 +108,14 @@ defmodule Wanda.Warden do
 
   defp start(state) do
     case Session.start_link({state.config, state.id, self()}) do
-      {:ok, session} -> %{state | session: session}
-      {:error, reason} when reason in [:gave_up, :corrupt, :locked] -> %{state | down: reason}
-      {:error, _reason} -> retry(state)
+      {:ok, session} ->
+        %{state | session: session}
+
+      {:error, reason} when reason in [:gave_up, :corrupt, :locked, :no_proc] ->
+        %{state | down: reason}
+
+      {:error, _reason} ->
+        retry(state)
     end
   end
 

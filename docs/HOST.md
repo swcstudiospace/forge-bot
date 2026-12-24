@@ -21,7 +21,7 @@ A session calls the model, the executor, the approver, the questioner and the ho
 What a call may do is decided by the core ([PROTOCOL.md](PROTOCOL.md#the-policy)). The host gives it three things as each turn opens.
 
 - **The declarations.** Each tool declares its effect class and may declare a decision.
-- **The operator's rules** (`policy`, a `Wanda.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Wanda.Policy.JsonFile` reads them from a file. When they cannot be read, within 2 s, every tool is denied for that turn.
+- **The operator's rules** (`policy`, a `Wanda.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Wanda.Policy.JsonFile` reads them from a file, named by an absolute path. When they cannot be read, within 2 s, every tool is denied for that turn.
 - **The mode.** `Wanda.Host.mode/3` puts a session in plan mode or takes it out. The change is journalled before it holds, so it outlives a restart. It holds at once for every call that has not started, and an approval that is open when plan mode starts is refused. A call or a background job that is already running is not ended.
 
 `clarify` (`Wanda.Clarify`) is the host's own tool: the model puts a question, the configured `Wanda.Questioner` answers it, and the executor never sees it. It is a pure wait, so a new message from the operator sets it aside. A question is not a permission, and an answer allows nothing. With no questioner, the model is told that no one is there.
@@ -30,7 +30,7 @@ Approvals are of one call. The approver sees the arguments that will run, and no
 
 ## The journal
 
-One file for each session, `<root>/<session>/journal.log`: a run of frames, each a 4-byte length, a 4-byte CRC-32 and a JSON object `{seq, parent, at, entries}`. A frame is one commit and is made durable before anything acts on it. A last frame that a crash cut short is removed when the journal is next opened. A damaged frame with more behind it stops the session from starting at all.
+One file for each session, `<root>/<session>/journal.log`: a run of frames, each a 4-byte length, a CRC-32 of the length, a CRC-32 of the payload and a JSON object `{seq, parent, at, entries}`. A frame is one commit and is made durable before anything acts on it; for a new log its directory and that directory's parents are synced too. A last frame that a crash cut short is removed when the journal is next opened: the host logs an error and appends the bytes it cut to `journal.log.torn` beside the log. A damaged frame with more behind it, including a damaged length, stops the session from starting at all, and nothing is changed.
 
 | `kind` | Written when |
 |---|---|

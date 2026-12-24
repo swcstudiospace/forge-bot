@@ -76,10 +76,12 @@ defmodule Wanda.Guests.Keeper do
 
   defp detach(nil), do: :ok
 
-  # One that has ended already is detached.
+  # One that has ended already is detached. One that will not stop, stuck writing to its executor,
+  # is killed.
   defp detach(guest) do
-    GenServer.stop(guest)
+    GenServer.stop(guest, :normal, 5_000)
   catch
+    :exit, {:timeout, _} -> Process.exit(guest, :kill)
     :exit, _gone -> :ok
   end
 

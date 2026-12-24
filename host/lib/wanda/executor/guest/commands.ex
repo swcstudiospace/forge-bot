@@ -38,14 +38,16 @@ defmodule Wanda.Executor.Guest.Commands do
     }
 
     {answer, output} =
-      Guest.stream(guest(opts), "exec", fields, nothing(), collect(emit),
+      Guest.stream(guest(opts), "exec", fields, nothing(), live(emit),
         timeout: timeout + @answer_margin_ms
       )
 
+    # Nothing follows: what was held of a cut character is passed on as it is.
+    flush(output, emit)
     stdout = readable(output["stdout"])
     stderr = readable(output["stderr"])
 
-    case answer do
+    case checked(answer, "exec") do
       {:ok, result} ->
         content = %{
           "exit_code" => result["exit_code"],
@@ -108,6 +110,10 @@ defmodule Wanda.Executor.Guest.Commands do
   def job_wait(_args, _owner, _call_id, _offsets, _emit, _opts), do: refused("job_wait")
 
   defp output({job, owner}, offsets, timeout, emit, opts, extra) do
+    # An earlier call of the reply gives the output; this one only says how the job stands.
+    repeat = Map.get(offsets, :repeat, false)
+    emit = if repeat, do: fn _output -> :ok end, else: emit
+
     fields = %{
       "job" => job,
       "owner" => owner,
@@ -122,31 +128,15 @@ defmodule Wanda.Executor.Guest.Commands do
         guest(opts),
         "job_wait",
         fields,
-        Map.put(nothing(), "cut", %{"stdout" => "", "stderr" => ""}),
+        nothing(),
         live(emit),
         [timeout: timeout + @answer_margin_ms] ++ extra
       )
 
-    case answer do
+    case checked(answer, "job_wait") do
       {:ok, state} ->
-        running = state["state"] == "running" or state["more"]
-        # With no look to come, what was held of a cut character is passed on as it is.
-        unless running,
-          do: for({name, held} <- output["cut"], held != "", do: emit.({name, held}))
-
-        {stdout, stdout_next} = chunk(output["stdout"], state["stdout_next"], running)
-        {stderr, stderr_next} = chunk(output["stderr"], state["stderr_next"], running)
-
-        content = %{
-          "job" => job,
-          "state" => state["state"],
-          "stdout" => stdout,
-          "stderr" => stderr,
-          "stdout_next" => stdout_next,
-          "stderr_next" => stderr_next,
-          "more" => state["more"],
-          "lost_bytes" => state["stdout_lost"] + state["stderr_lost"]
-        }
+        content =
+          if repeat, do: left_to_first(job, state), else: looked(job, state, output, emit)
 
         ended = Map.take(state, ["exit_code", "signal", "timed_out", "killed"])
         {:ok, Map.merge(content, ended)}
@@ -169,6 +159,37 @@ defmodule Wanda.Executor.Guest.Commands do
 
   def job_kill(_args, _owner, _opts), do: refused("job_kill")
 
+  defp looked(job, state, output, emit) do
+    running = state["state"] == "running" or state["more"]
+    # With no look to come, what was held of a cut character is passed on as it is.
+    unless running, do: flush(output, emit)
+
+    {stdout, stdout_next} = chunk(output["stdout"], state["stdout_next"], running)
+    {stderr, stderr_next} = chunk(output["stderr"], state["stderr_next"], running)
+
+    %{
+      "job" => job,
+      "state" => state["state"],
+      "stdout" => stdout,
+      "stderr" => stderr,
+      "stdout_next" => stdout_next,
+      "stderr_next" => stderr_next,
+      "more" => state["more"],
+      "lost_bytes" => state["stdout_lost"] + state["stderr_lost"]
+    }
+  end
+
+  # Without `stdout_next` and `stderr_next`, so that it does not move where the next look starts.
+  defp left_to_first(job, state) do
+    %{
+      "job" => job,
+      "state" => state["state"],
+      "stdout" => "",
+      "stderr" => "",
+      "note" => "the output is left to the first call on this job in this reply"
+    }
+  end
+
   # Text up to the last whole character, and where the next look starts. A character that the end
   # of a piece cuts is left for that look, while there is one to come.
   defp chunk(pieces, next, running) do
@@ -188,8 +209,8 @@ defmodule Wanda.Executor.Guest.Commands do
     end)
   end
 
-  # As `collect/1`, for a job. A character that a piece cuts is not passed on until the rest of it
-  # comes: the next look reads it again, so a half that was passed on would be seen twice.
+  # Passes output on in whole characters: one that a piece cuts waits for the rest of it. A job's
+  # next look reads it again, so a half that was passed on would be seen twice.
   defp live(emit) do
     fn name, data, output ->
       pending = output["cut"][name] <> data
@@ -203,13 +224,12 @@ defmodule Wanda.Executor.Guest.Commands do
     end
   end
 
-  defp nothing, do: %{"stdout" => [], "stderr" => []}
+  defp nothing do
+    %{"stdout" => [], "stderr" => [], "cut" => %{"stdout" => "", "stderr" => ""}}
+  end
 
-  defp collect(emit) do
-    fn name, data, output ->
-      emit.({name, data})
-      Map.update!(output, name, &[&1, data])
-    end
+  defp flush(output, emit) do
+    for {name, held} <- output["cut"], held != "", do: emit.({name, held})
   end
 
   # What a command wrote need not be text, and a result has to be.
@@ -218,11 +238,45 @@ defmodule Wanda.Executor.Guest.Commands do
   defp argv(command), do: ["/bin/sh", "-c", command]
 
   defp request(opts, op, fields) do
-    case Guest.request(guest(opts), op, fields) do
+    case checked(Guest.request(guest(opts), op, fields), op) do
       {:ok, result} -> {:ok, result}
       {:error, code, message} -> {:error, "#{code}: #{message}"}
     end
   end
+
+  # A guest of another version may leave out what is read here.
+  defp checked({:ok, result}, op) do
+    if answers?(op, result),
+      do: {:ok, result},
+      else: {:error, "internal", "an answer that cannot be read"}
+  end
+
+  defp checked(failure, _op), do: failure
+
+  defp answers?("exec", %{
+         "exit_code" => code,
+         "timed_out" => timed_out,
+         "killed" => killed,
+         "stdout_truncated" => stdout,
+         "stderr_truncated" => stderr
+       }),
+       do: is_integer(code) and Enum.all?([timed_out, killed, stdout, stderr], &is_boolean/1)
+
+  defp answers?("job_wait", %{
+         "state" => state,
+         "more" => more,
+         "stdout_next" => stdout_next,
+         "stderr_next" => stderr_next,
+         "stdout_lost" => stdout_lost,
+         "stderr_lost" => stderr_lost
+       }),
+       do:
+         is_binary(state) and is_boolean(more) and
+           Enum.all?([stdout_next, stderr_next, stdout_lost, stderr_lost], &is_integer/1)
+
+  defp answers?("job_start", %{"job" => job}), do: is_binary(job)
+  defp answers?("job_kill", result), do: is_map(result)
+  defp answers?(_op, _result), do: false
 
   defp guest(opts), do: Keyword.fetch!(opts, :guest)
 
