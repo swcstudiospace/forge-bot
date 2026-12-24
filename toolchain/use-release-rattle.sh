@@ -3,18 +3,17 @@
 # Points the build at the compiler that this repository publishes for the commit in
 # toolchain/RATTLE_COMMIT. Rattle publishes no binary of its own, so without it CI could not build
 # core/. Run it after toolchain/fetch-rattle.sh.
-#   toolchain/use-release-rattle.sh OWNER/REPOSITORY
+#   toolchain/use-release-rattle.sh OWNER/REPOSITORY    (refuses a commit with no published compiler)
 set -euo pipefail
 # The published compiler and the commit it was built from. After moving toolchain/RATTLE_COMMIT,
 # publish that compiler and change both.
 published=3237c1496bb7566637d2bacf51c67d8c984d4e56
 sha256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
-repository="${1:?usage: toolchain/use-release-rattle.sh OWNER/REPOSITORY}"
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-
-[[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
-	echo "$repository is no OWNER/REPOSITORY" >&2; exit 2
+[[ ${1:-} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+	echo "usage: $0 OWNER/REPOSITORY" >&2; exit 2
 }
+repository=$1
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 commit="$(<toolchain/RATTLE_COMMIT)"
 [[ $commit == "$published" ]] || {
 	echo "no compiler is published for $commit; see $0" >&2; exit 1
