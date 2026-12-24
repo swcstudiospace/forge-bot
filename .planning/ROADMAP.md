@@ -21,7 +21,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 - [x] **Phase 4: Core protocol** - Framed port protocol and total JSON parser in Rattle
 - [x] **Phase 5: Turn state machine** - The merged loop and its invariants
 - [x] **Phase 6: OTP host and journal** - Sessions, supervision, durable queues
-- [ ] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
+- [x] **Phase 7: Guest executor and end to end** - One scripted session runs tools and survives kills
 - [ ] **Phase 8: Coding tools** - Files, edits, search, shell and jobs
 - [ ] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
 - [ ] **Phase 10: Forge's own machine** - Kata guest per session under Nomad
@@ -117,7 +117,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. A scripted model drives read, edit and shell and gets one result per call
   2. Path escape attempts, including links, are refused
   3. Output streams while a command runs
-**Plans**: TBD
+**Plans**: 1 plan (07-01)
 
 ### 📋 v2.0 First real session (Planned)
 

@@ -4,9 +4,14 @@ defmodule Forge.Executor do
 
   @doc """
   Runs one call and gives its content, which must have a JSON form. It runs in a process of its
-  own. A call that may be interrupted receives `{:forge_interrupt, id}` and then answers as soon as
-  it can. A call that is cancelled has its process killed.
+  own, and calls `emit` from that process with each piece of output as it arrives, which the
+  session's subscribers get as `{:output, call_id, output}`. A call that may be interrupted
+  receives `{:forge_interrupt, id}` and then answers as soon as it can. A call that is cancelled
+  has its process killed.
   """
-  @callback run(call :: %{id: String.t(), name: String.t(), args: term()}, opts :: term()) ::
-              {:ok, term()} | {:error, term()}
+  @callback run(
+              call :: %{id: String.t(), name: String.t(), args: term()},
+              emit :: (term() -> :ok),
+              opts :: term()
+            ) :: {:ok, term()} | {:error, term()}
 end

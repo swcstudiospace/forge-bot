@@ -15,6 +15,14 @@ elixir_test(
 )
 
 elixir_test(
+    name = "guest_test",
+    size = "small",
+    srcs = [":lib"],
+    data = ["//guest:forge-executor"],
+    tests = ["test/guest_test.exs"],
+)
+
+elixir_test(
     name = "journal_test",
     size = "small",
     srcs = [":lib"],

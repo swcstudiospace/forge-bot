@@ -105,7 +105,10 @@ defmodule Forge.Host do
     end
   end
 
-  @doc "Sends the calling process `{:forge, session, message}` for each delta and ended turn."
+  @doc """
+  Sends the calling process `{:forge, session, message}` for each delta, each piece of a call's
+  output and each ended turn.
+  """
   @spec subscribe(atom(), String.t()) :: :ok
   def subscribe(host, session) do
     {:ok, _owner} = Registry.register(config!(host).events, session, nil)

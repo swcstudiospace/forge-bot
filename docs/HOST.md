@@ -14,7 +14,7 @@ Forge.Host (rest_for_one)
 └── Forge.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver and the hooks through the behaviours `Forge.Provider`, `Forge.Executor`, `Forge.Approver` and `Forge.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused.
+A session calls the model, the executor, the approver and the hooks through the behaviours `Forge.Provider`, `Forge.Executor`, `Forge.Approver` and `Forge.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
 
 ## The journal
 
@@ -58,5 +58,5 @@ At boot, only a journal that shows unfinished work from the last 24 hours starts
 - The repeat, cut and nudge counts of a turn start again when it is taken up.
 - A turn that is taken up at its limit of model calls may make one more request.
 - Model deltas go from the provider to the subscribers and do not pass through the core.
-- A call that is cancelled has its task killed. Whatever that task started outside the BEAM is the executor's to stop.
+- A call that is cancelled has its task killed. Whatever that task started outside the BEAM is the executor's to stop, which the guest executor does ([EXECUTOR.md](EXECUTOR.md)).
 - The journal is read whole when a session starts, and nothing is ever removed from it until compaction is built. `max_journal_bytes` (256 MiB) bounds it: a full session refuses new inputs, and content that does not fit is not kept.

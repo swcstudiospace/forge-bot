@@ -11,9 +11,24 @@ elixir_test(
     tests = ["test/session_test.exs"],
 )
 
+# One session from a prompt to a result, with its tools in the guest executor (Phase 7).
+elixir_test(
+    name = "guest_session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = [
+        "//core/main:forge_core",
+        "//guest:forge-executor",
+    ],
+    tests = ["test/guest_session_test.exs"],
+)
+
 elixir_test(
     name = "format_test",
     size = "small",
-    data = ["test/session_test.exs"],
+    data = [
+        "test/guest_session_test.exs",
+        "test/session_test.exs",
+    ],
     tests = ["//toolchain:format_check.exs"],
 )

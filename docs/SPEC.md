@@ -54,7 +54,7 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
 |---|---|---|---|
 | **Core** | Rattle | Turn state machine, call/result pairing, batch planning, guards, budgets, compaction planning, edit matching, policy decisions | Open a socket to a model, hold a secret, start a process, keep the only copy of state |
 | **Host** | Elixir on Erlang/OTP | Sessions, supervision, the journal, timers, queues, subagent trees, plugin processes, secrets, network | Run a tool command |
-| **Guest** | A small static executor (language chosen in Phase 7) | Shell, files, search, language tools, background jobs | Hold a credential |
+| **Guest** | A small static executor, in Go ([EXECUTOR.md](EXECUTOR.md)) | Shell, files, search, language tools, background jobs | Hold a credential |
 | **Adapters** | Elixir | Session Provider, Space API, plugin transports | Contain agent logic |
 
 Why this split: Rattle has no TLS, JSON or way to start a process, a panic kills the process, and it is an unmaintained research preview. So the core is small, pure and crash-only, and everything it needs from the world is a message. OTP supplies restarts but not durable recovery rules, so those are Forge's own (section 8).

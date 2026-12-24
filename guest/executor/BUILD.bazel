@@ -1,0 +1,25 @@
+# Origin: forge
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "executor",
+    srcs = [
+        "exec.go",
+        "frame.go",
+        "fs.go",
+        "server.go",
+    ],
+    importpath = "github.com/swcstudiospace/forge-bot/guest/executor",
+    visibility = ["//guest:__subpackages__"],
+)
+
+go_test(
+    name = "executor_test",
+    size = "small",
+    srcs = [
+        "format_test.go",
+        "server_test.go",
+    ],
+    data = glob(["*.go"]) + ["//guest:main.go"],
+    embed = [":executor"],
+)
