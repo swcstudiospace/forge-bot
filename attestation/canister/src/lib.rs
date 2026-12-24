@@ -444,7 +444,7 @@ fn orphan_index(key: &str) -> Option<u64> {
             // (never an unbounded `advance_checkpoint_toward` loop over
             // the whole log, F-1); validation stays anchor-based.
             advance_checkpoint(k);
-            is_valid_stored_entry(k, v)
+            dedup_entry_trusted(k, v)
         })
     })
 }
@@ -623,7 +623,15 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
         return anchor_root == genesis_root();
     }
     if !root_cell_ok() {
-        return false;
+        // F-29: short/corrupt ROOT cannot tie successors, but an anchor whose
+        // stored predecessor recomputes exactly to it was walked over LOG and
+        // may anchor validation so reconcile can rewrite ROOT on a long log.
+        if anchor_next > effective_count() {
+            return false;
+        }
+        return LOG.with(|l| l.borrow().get(&(anchor_next - 1))).is_some_and(|e| {
+            e.log_index == anchor_next - 1 && recomputed_entry_root(&e) == Some(anchor_root)
+        });
     }
     let n = effective_count();
     if anchor_next > n || n - anchor_next > MAX_SCAN_PER_CALL {
@@ -664,27 +672,33 @@ fn advance_checkpoint(up_to: u64) {
     // is inched from its predecessor-verified root, and consumers still
     // gate trust via `trusted_checkpoint_anchor` until it ties to ROOT.
     let (raw_next, raw_root) = checkpoint_anchor();
-    let (mut next, mut root) = trusted_checkpoint_anchor();
-    if next == 0
+    let (trusted_next, trusted_root) = trusted_checkpoint_anchor();
+    let (mut next, mut root) = (trusted_next, trusted_root);
+    let adopted_raw = next == 0
         && raw_next > 0
-        && effective_count().saturating_sub(raw_next) > MAX_SCAN_PER_CALL
-    {
+        && effective_count().saturating_sub(raw_next) > MAX_SCAN_PER_CALL;
+    if adopted_raw {
         next = raw_next;
         root = raw_root;
     }
     // F-14: never trust a persisted anchor blindly — its predecessor
     // entry must recompute to the anchor root (genesis: zero root).
-    if next == 0 {
-        if root != genesis_root() {
-            return;
-        }
+    // F-28: a lagging corrupt raw anchor whose predecessor does not
+    // recompute to it is discarded, not returned on forever — walk from
+    // the trusted genesis anchor, which repairs the checkpoint cell.
+    let prev_ok = if next == 0 {
+        root == genesis_root()
     } else {
-        let prev_ok = LOG.with(|l| l.borrow().get(&(next - 1))).is_some_and(|e| {
+        LOG.with(|l| l.borrow().get(&(next - 1))).is_some_and(|e| {
             e.log_index == next - 1 && recomputed_entry_root(&e) == Some(root)
-        });
-        if !prev_ok {
+        })
+    };
+    if !prev_ok {
+        if !(adopted_raw && next != trusted_next) {
             return;
         }
+        next = trusted_next;
+        root = trusted_root;
     }
     let start = (next, root);
     let mut steps = 0u64;
@@ -739,7 +753,10 @@ fn advance_checkpoint_toward(up_to: u64) {
 /// Bounded validity w.r.t. a checkpoint anchor (F-10), replacing the
 /// unbounded walk to genesis on production paths. `get_entry` fetches
 /// a stored entry by index (production: LOG; tests: an in-memory map).
-/// - `idx == 0`: genesis is the anchor; self-validity suffices.
+/// - `idx == 0` is not special: with a non-genesis anchor it must walk
+///   successors to the anchor root like any pre-anchor entry (a
+///   self-consistent forked genesis whose hash was recomputed fails),
+///   and with the genesis anchor it must recompute from the zero root.
 /// - `idx` before the anchor: the checkpoint previously validated the
 ///   chain through `idx`, so a self-valid entry is accepted when it is
 ///   the checkpointed tip (recomputed root equals the anchor root) or
@@ -756,9 +773,6 @@ fn valid_from_anchor(
 ) -> bool {
     if !stored_entry_self_valid(idx, entry) {
         return false;
-    }
-    if idx == 0 {
-        return true;
     }
     if idx < anchor_next {
         // F-14: walk every successor to the anchor and require the
@@ -989,12 +1003,15 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
 /// a tampered-but-self-consistent entry would otherwise be acked and
 /// dropped by the outbox while later verify fails.
 fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
-    if is_valid_stored_entry(idx, entry) {
-        return true;
-    }
-    // F-16: never fall back to a padded short/corrupt ROOT cell.
+    // F-16: never trust against a padded short/corrupt ROOT cell.
     if !root_cell_ok() {
         return false;
+    }
+    // F-25: a genesis-anchor fallback alone never acks (genesis self-validity
+    // is tautological); only a non-genesis ROOT-tied anchor, or the
+    // successor-walk to ROOT below, may trust this entry.
+    if trusted_checkpoint_anchor().0 > 0 && is_valid_stored_entry(idx, entry) {
+        return true;
     }
     let n = effective_count();
     if idx >= n || n - idx > MAX_SCAN_PER_CALL {
@@ -1426,16 +1443,13 @@ pub fn log_root() -> String {
 /// first-read value under a different root. Both fields are read here
 /// within one execution, so no update/reconcile can interleave between
 /// them and the pair always describes one instant of the log.
-/// F-2: pair the COUNT cell with the ROOT cell — both are read within
-/// this one execution, so the pair always coexisted on-chain. The
-/// effective (LOG-tip) count is deliberately NOT used here: after a
-/// trap between the LOG/ROOT and COUNT writes it can name an orphan
-/// tip while ROOT still lags (or vice versa), certifying a pair that
-/// never coexisted. Scans still use `effective_count()` so an orphan
-/// stays visible until the next update reconciles COUNT/ROOT;
-/// `chain_snapshot().0 != effective_count()` is not exposed, so
-/// clients must run an update (or accept the COUNT/ROOT pair) before
-/// trusting the tip — verify paths fail closed on an unreconciled orphan.
+/// F-14/F-32: report the effective LOG tip (the same bound scans and
+/// verify use) paired with the ROOT cell, both read within this one
+/// execution. `chain_snapshot().0 > count()` is the query-visible
+/// signal that the effective tip is an orphan not yet reconciled into
+/// COUNT; when the ROOT write also trapped, verify still fails closed
+/// at that tip until the next update reconciles COUNT/ROOT. Clients
+/// must not treat the snapshot count as the COUNT cell.
 #[ic_cdk::query]
 pub fn chain_snapshot() -> (u64, String) {
     // F-14: report the effective LOG tip (same bound verify/scan paths
@@ -2543,7 +2557,7 @@ mod tests {
         assert!(!chain_window(0, 2, &e1.entry_hash));
         assert_eq!(checkpoint_anchor(), (0, genesis_root()), "verify must not persist checkpoint");
         assert!(!chain_window(0, 2, &"f".repeat(64)));
-        plant(&[], root_of(&e1), 2);
+        plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
         assert!(chain_window(0, 2, &e1.entry_hash));
         assert!(chain_window(0, 2, ""));
     }
@@ -2559,11 +2573,11 @@ mod tests {
         plant(&[(0, e0), (1, e1.clone())], root_of(&e1), 1);
         assert_eq!(count(), 1);
         assert_eq!(effective_count(), 2);
-        // F-2: snapshot pairs COUNT cell with ROOT cell (both read in
-        // one execution), never the effective count with a lagging root.
-        // F-14: snapshot reports the effective tip (2), not lagging COUNT (1).
+        // F-14/F-32: snapshot reports the effective tip (2) paired with ROOT
+        // read in the same execution; 2 > count() (1) signals the lag.
         assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
-        assert_eq!(chain_snapshot(), (count(), log_root()));
+        assert_eq!(chain_snapshot(), (effective_count(), log_root()));
+        assert!(chain_snapshot().0 > count());
         assert!(find_by_pr_page(e1.repo.clone(), e1.pr, 0, 100)
             .iter()
             .any(|a| a.log_index == 1));
@@ -2594,6 +2608,33 @@ mod tests {
         assert_eq!(recomputed_entry_root(&f1), Some(root_of(&f1)));
         assert!(!is_valid_stored_entry(1, &f1), "planted fork anchor must not trust f1");
         assert!(is_valid_stored_entry(1, &e1), "canonical entry still validates from genesis");
+    }
+
+    #[test]
+    fn lagging_corrupt_anchor_and_long_log_corrupt_root_recover() {
+        // F-28/F-29: 151 canonical entries (beyond one window).
+        reset_test_state();
+        let mut entries: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=150u64 {
+            let e = record_ci(i, 100 + i, prev, &format!("long-{i}"));
+            prev = root_of(&e);
+            entries.push((i, e));
+        }
+        let tip_root = prev;
+        plant(&entries, tip_root, 151);
+        store_checkpoint(10, [9u8; 32]); // lagging corrupt anchor, predecessor is canonical e9
+        advance_checkpoint_toward(150);
+        assert_eq!(checkpoint_anchor(), (151, tip_root), "genesis walk repairs corrupt anchor");
+        assert!(is_valid_stored_entry(150, &entries[150].1));
+        // F-29: short ROOT on the long log repairs via reconcile.
+        plant(&entries, tip_root, 151);
+        ROOT.with(|r| { let _ = r.borrow_mut().set(vec![0u8; 3]); });
+        assert!(!root_cell_ok());
+        let found = reconcile_state();
+        assert_eq!(found.as_ref().map(|(i, _)| *i), Some(150));
+        assert!(root_cell_ok());
+        assert_eq!(current_root(), tip_root);
     }
 
     #[test]
