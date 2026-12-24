@@ -4,8 +4,9 @@ defmodule Forge.Guest do
   The host's end of one executor, which serves one work tree (docs/EXECUTOR.md).
 
   It starts the executor as a child process with an empty environment and a token made for that
-  start. That is a stand-in for a guest machine: it keeps file requests inside the tree, and keeps
-  nothing else in, so a command can do whatever the host's user can.
+  start. Run on the host itself that keeps file requests inside the tree and nothing else in, so a
+  command can do whatever the host's user can. `Forge.Guests` instead runs the executor in a guest
+  machine, and starts here the program that carries its input and output.
 
   Any process may make requests. A request whose caller dies is killed in the guest. When the
   executor dies this process stops, every waiting caller is told, and a supervisor starts another.
@@ -21,7 +22,12 @@ defmodule Forge.Guest do
 
   @type failure :: {:error, code :: String.t(), message :: String.t()}
 
-  @doc "Options: `executor` (the binary), `root` (the work tree) and optionally `name`."
+  @doc """
+  Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
+  that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
+  program is given) and `token_by: :frame`, which sends the token as a first frame instead of in the
+  environment.
+  """
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
 
@@ -131,9 +137,19 @@ defmodule Forge.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    root = Keyword.fetch!(opts, :root)
+    args = Keyword.get_lazy(opts, :args, fn -> ["--root", Keyword.fetch!(opts, :root)] end)
     token = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
     unset = for {name, _value} <- System.get_env(), do: {to_charlist(name), false}
+
+    given =
+      for {name, value} <- Keyword.get(opts, :env, []),
+          do: {to_charlist(name), to_charlist(value)}
+
+    {secret, first} =
+      case Keyword.get(opts, :token_by, :env) do
+        :env -> {[{~c"FORGE_EXECUTOR_TOKEN", to_charlist(token)}], []}
+        :frame -> {[], [token]}
+      end
 
     # Standard error is not part of the port: what the executor logs goes to the host's own.
     options = [
@@ -141,12 +157,12 @@ defmodule Forge.Guest do
       :exit_status,
       :use_stdio,
       packet: 4,
-      args: ["--root", root],
-      env: unset ++ [{~c"FORGE_EXECUTOR_TOKEN", to_charlist(token)}]
+      args: args,
+      env: unset ++ given ++ secret
     ]
 
     with {:ok, port} <- open(executor, options),
-         :ok <- greet(port, token) do
+         :ok <- greet(port, token, first) do
       # `started` holds the job of each caller of `job_start` that may still be on its way.
       {:ok, %{port: port, next: 1, pending: %{}, started: %{}}}
     else
@@ -160,8 +176,9 @@ defmodule Forge.Guest do
     error in ErlangError -> {:error, {:executor, error.original}}
   end
 
-  defp greet(port, token) do
-    true = Port.command(port, JSON.encode!(%{type: "hello", v: @version, token: token}))
+  defp greet(port, token, first) do
+    hello = JSON.encode!(%{type: "hello", v: @version, token: token})
+    Enum.each(first ++ [hello], &(true = Port.command(port, &1)))
 
     receive do
       {^port, {:data, frame}} ->

@@ -149,8 +149,8 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
   1. Two sessions cannot see each other's files or processes
   2. Switching the guest kernel is a configuration change
   3. A guest has no network unless granted
-**Plans**: TBD
-**Needs from owner**: permission to install Nomad and to use the separate IP address if it is wanted here
+**Plans**: 1 plan (10-01)
+**Needs from owner**: to run `deploy/guests/install.sh` with root (the separate IP address is not needed)
 
 #### Phase 11: Session Provider adapter
 **Goal**: Real model work through the Muse path, behind `Forge.SessionProvider`
@@ -319,7 +319,7 @@ Forge starts as a walking skeleton with its two biggest unknowns tested first: c
 | 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 10. Forge's own machine | v2.0 | 0/TBD | Not started | - |
+| 10. Forge's own machine | v2.0 | 0/1 | In progress | - |
 | 11. Session Provider adapter | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |

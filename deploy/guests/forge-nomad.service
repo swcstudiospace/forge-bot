@@ -1,0 +1,18 @@
+# Origin: forge
+[Unit]
+Description=Nomad, for Forge's guests
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/nomad agent -config /etc/nomad.d/forge.hcl
+Restart=on-failure
+RestartSec=2
+# Guests keep running while Nomad restarts.
+KillMode=process
+LimitNOFILE=65536
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

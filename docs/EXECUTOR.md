@@ -4,7 +4,17 @@ How the host and the program that runs a session's tools talk. The design is in 
 
 ## Where it runs
 
-The executor serves one work tree: `forge-executor --root DIR`, with the token in `FORGE_EXECUTOR_TOKEN`. In this phase the host starts it as a child process. **That is a stand-in, not a sandbox.** File requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself. The containment is the guest machine of Phase 10.
+The executor serves one work tree: `forge-executor --root DIR`, with the token in `FORGE_EXECUTOR_TOKEN`. The containment is the machine that it runs in. `Forge.Guests` starts it in a guest of the session's own ([GUESTS.md](GUESTS.md)). A host given a `Forge.Guest` instead starts it as a child process on the host. **That is not a sandbox:** file requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself.
+
+In a guest it takes these flags besides:
+
+| Flag | What it does |
+|---|---|
+| `--token-frame` | The token is the first frame the executor reads, not an environment variable |
+| `--sole` | First ends every other process in the guest but the one that holds it |
+| `--wipe` | With `--sole`: empties the work tree and ends |
+| `--end` | With `--sole`: ends the guest |
+| `--hold` | Alone: holds a guest up as its first process |
 
 ## Frames
 
@@ -43,7 +53,7 @@ A command runs in a session of its own, with `/dev/null` as its input and an env
 
 ## Jobs
 
-A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. It belongs to the `owner` that started it: any other is told that there is no such job. The host names the session as the owner. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in Phase 10 the guest machine ends them. The host ends a job whose `job_start` caller is killed or crashes, since such a caller has not handed the id on.
+A job is a command that outlives the request that started it, run and cleaned up as `exec` runs one. It belongs to the `owner` that started it: any other is told that there is no such job. The host names the session as the owner. 16 run at once. The last 1 MiB of each stream is kept, and a reader that asks for what was dropped is told how many bytes are gone. The 32 jobs that ended last are remembered. A job ends when its time is up, on `job_kill` or when the executor ends in an orderly way (its host closes or it is signalled), and its id, 8 random bytes, names nothing afterwards. **An executor that is killed outright cannot end what it started**, and neither a job nor its time limit is then enforced; in a guest the next start ends them (`--sole`). The host ends a job whose `job_start` caller is killed or crashes, since such a caller has not handed the id on.
 
 `job_wait` gives the output from the offsets it is asked for, as it comes, until the job has ended, `timeout_ms` has passed (with 0 it does not wait) or a stream has given `max_output_bytes`. An ended job is reported `exited` even while `more` says that output remains. Ending the wait leaves the job running.
 

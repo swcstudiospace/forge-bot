@@ -21,9 +21,9 @@ See: .planning/PROJECT.md (updated 2026-12-22)
 ## Current Position
 
 Phase: 10 of 25 (Forge's own machine)
-Plan: none yet
-Status: Waits on the owner's permission to install Kata and Nomad on the server
-Last activity: 2026-12-24 — phase 3: Asterinas boots under Kata on the target server
+Plan: 10-01, built; its check on the server is left
+Status: Waits on the owner to run deploy/guests/install.sh with root
+Last activity: 2026-12-24 — phase 10: a guest for each session, tried on Nomad with Docker's ordinary runtime
 
 Progress: [███░░░░░░░] 32%
 
@@ -38,11 +38,12 @@ See PROJECT.md Key Decisions.
 - [Phase 2] The Session Provider's source is on the Muse machine and has not been read.
 - [Phase 10] An Asterinas guest cannot create named pipes in the shared folder (03-01 summary).
 - [Phase 10] Installing Kata and Nomad on the host needs the owner's root access.
+- [Phase 10] Docker and Nomad with the Kata runtime are untried until the install has run.
 - [CI] Only the runner pool has the Rattle compiler, so the Bazel job runs only there.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
 
 ## Session Continuity
 
 Last session: 2026-12-24
-Stopped at: phase 3 complete; phase 10 not planned
+Stopped at: phase 10 built; the install and the check with Kata are left
 Resume file: None

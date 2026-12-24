@@ -1,0 +1,119 @@
+# Origin: forge
+defmodule Forge.Nomad do
+  @moduledoc """
+  The few calls of Nomad's HTTP API that make and find a session's guest (docs/GUESTS.md). A guest
+  is ended from inside it, so none here stops anything.
+
+  The API is spoken in plain HTTP with a token, so it must be this machine's own.
+  """
+
+  @enforce_keys [:address, :token]
+  defstruct [:address, :token, namespace: "forge", job: "forge-guest"]
+
+  @type t :: %__MODULE__{
+          address: String.t(),
+          token: String.t(),
+          namespace: String.t(),
+          job: String.t()
+        }
+
+  @local ["127.0.0.1", "::1", "localhost"]
+
+  @doc "Options: `token`, and optionally `address` (`http://127.0.0.1:4646`), `namespace`, `job`."
+  @spec new(keyword()) :: t()
+  def new(opts) do
+    opts = Keyword.put_new(opts, :address, "http://127.0.0.1:4646")
+    %URI{scheme: scheme, host: host} = URI.parse(Keyword.fetch!(opts, :address))
+
+    unless scheme == "http" and host in @local,
+      do: raise(ArgumentError, "Nomad's address is not this machine's")
+
+    {:ok, _apps} = Application.ensure_all_started(:inets)
+    struct!(__MODULE__, opts)
+  end
+
+  @doc "The dispatched jobs of `key` that have not ended, newest first."
+  @spec jobs(t(), String.t()) :: {:ok, [String.t()]} | {:error, String.t()}
+  def jobs(nomad, key) do
+    prefix = "#{nomad.job}/dispatch-#{key}-"
+
+    with {:ok, jobs} when is_list(jobs) <- call(nomad, :get, "/v1/jobs", [{"prefix", prefix}]) do
+      live =
+        for(%{"ID" => id, "Status" => status} = job <- jobs, status != "dead", do: {job, id})
+        |> Enum.sort_by(fn {job, _id} -> job["SubmitTime"] end, :desc)
+
+      {:ok, Enum.map(live, &elem(&1, 1))}
+    end
+    |> shaped()
+  end
+
+  @doc "The allocations of a job: whether each has ended, and whether its task runs."
+  @spec allocations(t(), String.t()) ::
+          {:ok, [%{id: String.t(), ended: boolean(), running: boolean()}]} | {:error, String.t()}
+  def allocations(nomad, job) do
+    path = "/v1/job/#{URI.encode_www_form(job)}/allocations"
+
+    with {:ok, allocations} when is_list(allocations) <- call(nomad, :get, path, []) do
+      {:ok, Enum.map(allocations, &allocation/1)}
+    end
+    |> shaped()
+  end
+
+  @doc """
+  Dispatches the guest job with `meta`. The job's id begins with `key`. Asking again with the same
+  `once` makes no second job.
+  """
+  @spec dispatch(t(), String.t(), map(), String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def dispatch(nomad, key, meta, once) do
+    path = "/v1/job/#{URI.encode_www_form(nomad.job)}/dispatch"
+    body = %{"Meta" => meta, "IdPrefixTemplate" => key}
+
+    with {:ok, %{"DispatchedJobID" => id}} <-
+           call(nomad, :post, path, [{"idempotency_token", once}], body) do
+      {:ok, id}
+    end
+    |> shaped()
+  end
+
+  defp allocation(%{"ID" => id, "ClientStatus" => client, "DesiredStatus" => desired} = it) do
+    ended = client in ["complete", "failed", "lost"] or desired != "run"
+    tasks = Map.values(it["TaskStates"] || %{})
+
+    %{
+      id: id,
+      ended: ended,
+      running:
+        not ended and client == "running" and tasks != [] and
+          Enum.all?(tasks, &(&1["State"] == "running"))
+    }
+  end
+
+  defp shaped({:ok, _value} = answer), do: answer
+  defp shaped({:error, _message} = answer), do: answer
+  defp shaped(_other), do: {:error, "Nomad's answer cannot be read"}
+
+  defp call(nomad, method, path, query, body \\ nil) do
+    query = URI.encode_query([{"namespace", nomad.namespace} | query])
+    url = String.to_charlist("#{nomad.address}#{path}?#{query}")
+    headers = [{~c"x-nomad-token", String.to_charlist(nomad.token)}]
+
+    request =
+      if method == :get,
+        do: {url, headers},
+        else: {url, headers, ~c"application/json", JSON.encode!(body)}
+
+    options = [timeout: 10_000, connect_timeout: 2_000, autoredirect: false]
+
+    case :httpc.request(method, request, options, body_format: :binary) do
+      {:ok, {{_version, 200, _reason}, _headers, answer}} ->
+        with {:error, _reason} <- JSON.decode(answer),
+             do: {:error, "Nomad's answer cannot be read"}
+
+      {:ok, {{_version, status, _reason}, _headers, answer}} ->
+        {:error, "Nomad answered #{status}: #{String.slice(answer, 0, 200)}"}
+
+      {:error, _reason} ->
+        {:error, "Nomad cannot be reached"}
+    end
+  end
+end
