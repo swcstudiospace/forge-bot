@@ -122,7 +122,10 @@ func (s *Server) search(ctx context.Context, frame []byte) (any, *opError) {
 		search.left = defaultMatches
 	}
 	if !info.IsDir() {
-		err = search.file(start)
+		// The glob picks among files, one that is named included.
+		if search.picks(start, path.Base(start)) {
+			err = search.file(start)
+		}
 	} else {
 		err = fs.WalkDir(s.root.FS(), start, search.visit)
 	}
@@ -151,20 +154,25 @@ func (s *searcher) visit(name string, entry fs.DirEntry, err error) error {
 	case !entry.Type().IsRegular():
 		return nil
 	}
-	if s.glob != "" {
-		against := entry.Name()
-		if strings.Contains(s.glob, "/") {
-			// From where the search starts.
-			against = name
-			if s.start != "." {
-				against = strings.TrimPrefix(name, s.start+"/")
-			}
-		}
-		if !globMatches(s.glob, against) {
-			return nil
-		}
+	if !s.picks(name, entry.Name()) {
+		return nil
 	}
 	return s.file(name)
+}
+
+// picks says whether the glob takes the file at name. Without a slash it is matched against the
+// file's own name, and with one against its path from where the search starts.
+func (s *searcher) picks(name, base string) bool {
+	if s.glob == "" {
+		return true
+	}
+	if !strings.Contains(s.glob, "/") {
+		return globMatches(s.glob, base)
+	}
+	if name == s.start {
+		return globMatches(s.glob, base)
+	}
+	return globMatches(s.glob, strings.TrimPrefix(name, s.start+"/"))
 }
 
 // file searches one file. It gives errEnough when a limit is reached.

@@ -166,6 +166,13 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 			t.Errorf("%s: %v", glob, paths(found))
 		}
 	}
+	// A file that is named is picked by the glob like any other.
+	if found := search(map[string]any{"pattern": "forge", "path": "sub/b.txt", "glob": "*.go"}); len(found.Files) != 0 {
+		t.Fatalf("%+v", found)
+	}
+	if found := search(map[string]any{"pattern": "forge", "path": "sub/b.txt", "glob": "*.txt"}); len(found.Files) != 1 {
+		t.Fatalf("%+v", found)
+	}
 	// With a slash, a glob is taken from where the search starts.
 	if found := search(map[string]any{"pattern": "forge", "path": "deep", "glob": "x/**"}); !slices.Equal(paths(found), []string{"deep/x/y/z.md"}) {
 		t.Fatalf("%+v", found)
@@ -309,6 +316,17 @@ func TestKillingAWaitLeavesTheJobAndAHostThatGoesTakesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.served <- nil
+}
+
+func TestAWaitEndsWhenAnAnswerIsFull(t *testing.T) {
+	h := greeted(t)
+	job := h.startJob(t, "printf abcd; exec sleep 100", nil)
+	// Exactly as much as one answer holds, with nothing after it.
+	waited, out := h.waitJob(t, job, map[string]any{"timeout_ms": 600000, "max_output_bytes": 4})
+	if waited.State != "running" || out != "abcd" || waited.More {
+		t.Fatalf("%+v %q", waited, out)
+	}
+	h.ask("k", "job_kill", map[string]any{"job": job})
 }
 
 func TestAJobIsItsOwnersAlone(t *testing.T) {

@@ -264,8 +264,8 @@ func (s *Server) answer(id string, result any, failure *opError) error {
 // inTurn waits for one of the places of the requests that run, and then does the request.
 func (s *Server) inTurn(ctx context.Context, head header, frame []byte) (any, *opError) {
 	// A wait for a job does nothing but wait, so it takes no place from the requests that work: it
-	// has places of its own.
-	if head.Op != "job_wait" {
+	// has places of its own. Ending a job takes none either, so that a full executor can do it.
+	if head.Op != "job_wait" && head.Op != "job_kill" {
 		select {
 		case s.slots <- struct{}{}:
 			defer func() { <-s.slots }()

@@ -314,9 +314,11 @@ func (s *Server) jobWait(ctx context.Context, id string, frame []byte) (any, *op
 				frames = append(frames, outputFrame{ID: id, Type: stream.name, Data: chunk, Offset: from})
 				from += int64(len(chunk))
 			}
+			// A stream that has given all that one answer holds ends the wait, whether or not there
+			// is more of it just now.
+			full = full || stream.left == 0
 			if *stream.next < stream.ring.end() {
 				more = true
-				full = full || stream.left == 0
 			}
 		}
 		waited.mu.Unlock()
