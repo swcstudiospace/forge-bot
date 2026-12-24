@@ -52,12 +52,7 @@ defmodule Wanda.Guests.Keeper do
       else: {:stop, :normal, :gone, state}
   end
 
-  def handle_call(:discard, _from, %{guest: nil, config: config} = state) do
-    # An ended guest's tree goes when Nomad collects its job.
-    if job = alive(config, state.allocation),
-      do: discard(located(state, job), state),
-      else: {:stop, :normal, :ok, state}
-  end
+  def handle_call(:discard, _from, %{guest: nil} = state), do: discard_unattached(state)
 
   def handle_call(:discard, _from, state), do: discard({:ok, state}, state)
 
@@ -96,6 +91,19 @@ defmodule Wanda.Guests.Keeper do
     do: {:stop, :normal, end_guest(state), %{state | guest: nil}}
 
   defp discard({:error, message}, state), do: {:stop, :normal, {:error, message}, state}
+
+  # An ended guest's tree goes when Nomad collects its job, so there is nothing to do for one that
+  # has ended, or ends while it is being found.
+  defp discard_unattached(%{config: config} = state) do
+    with job when job != nil <- alive(config, state.allocation),
+         {:error, _message} = error <- located(state, job),
+         false <- ended?(config.nomad, job) do
+      discard(error, state)
+    else
+      {:ok, _state} = found -> discard(found, state)
+      _ended -> {:stop, :normal, :ok, state}
+    end
+  end
 
   defp attach(%{config: config, key: key} = state) do
     deadline = now() + config.wait
@@ -170,15 +178,27 @@ defmodule Wanda.Guests.Keeper do
   # The executor ends first, so that nothing writes while the tree is emptied. The guest is then
   # ended from inside: stopping an allocation makes Nomad start a replacement, and stopping the job
   # takes a token that could also change what a guest is.
-  defp end_guest(%{config: config, guest: guest, allocation: allocation} = state) do
+  defp end_guest(%{config: config, guest: guest, job: job} = state) do
     detach(guest)
+    # A guest that has ended by itself needs nothing: Nomad removes its tree with its job.
+    if ended?(config.nomad, job), do: :ok, else: empty_and_end(state)
+  end
+
+  defp empty_and_end(%{config: config, job: job, allocation: allocation}) do
     wiped = inside(config, allocation, ["--sole", "--wipe", "--root", @work])
     # Its first process goes and takes this command with it, so its own exit says nothing.
     _ = inside(config, allocation, ["--sole", "--end"])
 
-    with :ok <- ended(config.nomad, state.job, now() + config.wait) do
+    with :ok <- ended(config.nomad, job, now() + config.wait) do
       with :error <- wiped,
            do: {:error, "the guest has ended, but its work tree could not be emptied"}
+    end
+  end
+
+  defp ended?(nomad, job) do
+    case Nomad.allocations(nomad, job) do
+      {:ok, [_ | _] = allocations} -> Enum.all?(allocations, & &1.ended)
+      _unknown -> false
     end
   end
 

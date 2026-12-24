@@ -66,17 +66,14 @@ defmodule Wanda.Guests do
     name = {:via, Registry, {registry, key}}
     child = {Keeper, {name, config, key}}
 
-    keeper =
-      case DynamicSupervisor.start_child(keepers(guests), child) do
-        {:ok, pid} -> pid
-        {:error, {:already_started, pid}} -> pid
-      end
-
     # A discard at its longest finds where the guest runs, empties it, ends it and waits for Nomad
     # to see that: two waits and two commands of a minute each.
-    case GenServer.call(keeper, what, 2 * config.wait + 150_000) do
-      :gone -> ask(guests, key, what, tries - 1)
-      answer -> answer
+    with {:ok, keeper} <- keeper(guests, child),
+         answer when answer != :gone <- GenServer.call(keeper, what, 2 * config.wait + 150_000) do
+      answer
+    else
+      # The keeper, or its supervisor, is on its way out.
+      _gone -> ask(guests, key, what, tries - 1)
     end
   catch
     :exit, {reason, _call} when reason in [:noproc, :normal] ->
@@ -84,6 +81,13 @@ defmodule Wanda.Guests do
 
     :exit, _reason ->
       unavailable()
+  end
+
+  defp keeper(guests, child) do
+    case DynamicSupervisor.start_child(keepers(guests), child) do
+      {:error, {:already_started, pid}} -> {:ok, pid}
+      started -> started
+    end
   end
 
   defp unavailable, do: {:error, "the guest is not available"}

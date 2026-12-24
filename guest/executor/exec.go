@@ -181,6 +181,17 @@ func (p *prepared) start() error {
 	return p.command.Start()
 }
 
+// kill ends every process of a started command, unless its leader has been reaped: the number of a
+// reaped leader may be another process's by now.
+func (p *prepared) kill() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reaped || p.command.Process == nil {
+		return os.ErrProcessDone
+	}
+	return killAll(p.command.Process.Pid, p.mark)
+}
+
 // prepare sets a command up to run in a session of its own, in a directory of the tree, with an
 // environment built for it. When ctx ends, every process that it started is killed.
 func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map[string]string) (*prepared, *opError) {
@@ -209,17 +220,9 @@ func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	command.WaitDelay = outputGrace
 	p := &prepared{command: command, mark: mark, release: func() { directory.Close() }}
-	command.Cancel = func() error {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		// The number of a reaped leader may be another process's by now.
-		if p.reaped || command.Process == nil {
-			return os.ErrProcessDone
-		}
-		return killAll(command.Process.Pid, mark)
-	}
+	command.Cancel = p.kill
 	return p, nil
-}
+} // p.kill and wait share p.reaped, under p.mu
 
 // wait waits for a started command, ends what it left running and says how it ended.
 func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
@@ -236,8 +239,17 @@ func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
 	}
 	err := p.command.Wait()
 	if !held {
-		// A kernel that cannot wait without reaping: cleaning up late is better than not at all.
-		_ = killAll(leader, p.mark)
+		// Wait has reaped the leader, so nothing may kill by its number from here on. A kernel that
+		// cannot wait without reaping: cleaning up late is better than not at all, by the number
+		// only while no other process has taken it.
+		p.mu.Lock()
+		p.reaped = true // a cancel from here on does nothing
+		p.mu.Unlock()
+		if errors.Is(syscall.Kill(leader, 0), syscall.ESRCH) {
+			_ = killAll(leader, p.mark)
+		} else {
+			killEach(-1, p.mark)
+		}
 	}
 
 	state := p.command.ProcessState
@@ -376,9 +388,22 @@ func requestMark() (string, error) {
 // meanwhile.
 func killAll(leader int, mark string) error {
 	group := syscall.Kill(-leader, syscall.SIGKILL)
-	found := false
+	found := killEach(leader, mark)
+	switch {
+	case !errors.Is(group, syscall.ESRCH):
+		return group
+	case found:
+		return nil
+	default:
+		return os.ErrProcessDone
+	}
+}
+
+// killEach kills the processes of the session or with the mark until none is left, or the rounds are
+// spent, and says whether there were any. A negative session matches none.
+func killEach(session int, mark string) (found bool) {
 	for range killRounds {
-		members := processesOf(leader, mark)
+		members := processesOf(session, mark)
 		if len(members) == 0 {
 			break
 		}
@@ -388,14 +413,7 @@ func killAll(leader int, mark string) error {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	switch {
-	case !errors.Is(group, syscall.ESRCH):
-		return group
-	case found:
-		return nil
-	default:
-		return os.ErrProcessDone
-	}
+	return found
 }
 
 // processesOf gives the processes that have not ended and are in the leader's session or carry the
