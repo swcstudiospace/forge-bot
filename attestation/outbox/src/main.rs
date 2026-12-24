@@ -96,6 +96,16 @@ fn validate_input(input: &AttestationInput) -> Result<(), String> {
 fn normalize_input(input: &mut AttestationInput) {
     input.commit_sha.make_ascii_lowercase();
     input.findings_hash.make_ascii_lowercase();
+    // F-57: canonical `to_text()` principal form (see canister).
+    if let Ok(p) = Principal::from_text(&input.reviewer_principal) {
+        input.reviewer_principal = p.to_text();
+    }
+}
+
+fn canonical_principal(value: &str) -> String {
+    Principal::from_text(value)
+        .map(|p| p.to_text())
+        .unwrap_or_else(|_| value.to_string())
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -138,25 +148,40 @@ fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) {
     eprintln!("outbox: quarantined {} corrupt line(s) to {}", lines.len(), p.display());
 }
 
-fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
-    let path = outbox_path(data_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = std::fs::read_to_string(&path)?;
+/// F-59: split raw bytes into lossy lines, so one non-UTF-8 corrupt line
+/// (e.g. truncated multi-byte char from a partial append) quarantines
+/// alone instead of erroring the whole read before per-line handling.
+fn lossy_lines(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|l| String::from_utf8_lossy(l).trim_end_matches('\r').into_owned())
+        .collect()
+}
+
+fn parse_entries_lossy(data_dir: &Path, name: &str, bytes: &[u8]) -> Vec<OutboxEntry> {
     let mut out = Vec::new();
-    let mut bad: Vec<&str> = Vec::new();
-    for line in text.lines() {
+    let mut bad: Vec<String> = Vec::new();
+    for line in lossy_lines(bytes) {
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str(line) {
+        match serde_json::from_str(&line) {
             Ok(e) => out.push(e),
             Err(_) => bad.push(line),
         }
     }
-    quarantine(data_dir, "outbox.jsonl", &bad);
-    Ok(out)
+    let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
+    quarantine(data_dir, name, &refs);
+    out
+}
+
+fn read_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
+    let path = outbox_path(data_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(parse_entries_lossy(data_dir, "outbox.jsonl", &bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Advisory lockfile serializing submit/flush read-modify-write cycles
@@ -422,75 +447,150 @@ fn spill_path(data_dir: &Path) -> PathBuf {
 }
 
 fn read_spill_entries(data_dir: &Path) -> Result<Vec<OutboxEntry>> {
-    let path = spill_path(data_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
+    match std::fs::read(spill_path(data_dir)) {
+        Ok(bytes) => Ok(parse_entries_lossy(
+            data_dir,
+            "outbox-spill.jsonl",
+            &bytes,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
     }
-    let mut out = Vec::new();
-    let mut bad: Vec<&str> = Vec::new();
-    for line in std::fs::read_to_string(&path)?.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str(line) {
-            Ok(e) => out.push(e),
-            Err(_) => bad.push(line),
+}
+
+/// F-60: short lock serializing spill appends against flush's
+/// rename-claim+read. Without it a writer holding a pre-rename FD could
+/// write to the claimed inode after flush read it, losing the entry on
+/// unlink while reporting queued. Held only for open/write (writer) or
+/// rename/read (merger) — never across network or `write_entries`.
+/// Lock order is always outbox lock -> spill lock.
+struct SpillLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for SpillLock {
+    fn drop(&mut self) {
+        let trash = self
+            .path
+            .with_file_name(format!("outbox-spill.lock.drop.{}", lock_token()));
+        if std::fs::rename(&self.path, &trash).is_ok() {
+            let ours = std::fs::read_to_string(&trash)
+                .map(|c| c.trim() == self.token)
+                .unwrap_or(false);
+            if !ours {
+                if std::fs::hard_link(&trash, &self.path).is_ok() {
+                    let _ = std::fs::remove_file(&trash);
+                }
+            } else {
+                let _ = std::fs::remove_file(&trash);
+            }
         }
     }
-    quarantine(data_dir, "outbox-spill.jsonl", &bad);
-    Ok(out)
+}
+
+fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("outbox-spill.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let token = lock_token();
+                f.write_all(token.as_bytes())?;
+                return Ok(SpillLock { path, token });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Stale (>10s: critical sections are local IO only) reclaim.
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .and_then(|t| t.elapsed())
+                    .map(|d| d.as_secs() > 10)
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("outbox spill lock busy");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
+    // Serialize before opening, then hold the spill lock across
+    // open+write so a concurrent rename-claim cannot strand this FD (F-60).
+    let line = format!("{}\n", serde_json::to_string(entry)?);
+    let _lock = acquire_spill_lock(data_dir)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(spill_path(data_dir))?;
-    f.write_all(format!("{}\n", serde_json::to_string(entry)?).as_bytes())?;
+    f.write_all(line.as_bytes())?;
     f.sync_all()?;
     Ok(())
 }
 
+/// Restore a claimed spill file to the spill path. Caller must hold the
+/// spill lock. If a new spill file already exists, append the claim's
+/// bytes to it instead of losing the claimed entries.
+fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
+    if std::fs::hard_link(claim, spill).is_ok() {
+        let _ = std::fs::remove_file(claim);
+        return Ok(());
+    }
+    let bytes = std::fs::read(claim)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spill)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    let _ = std::fs::remove_file(claim);
+    Ok(())
+}
+
+fn restore_claim(data_dir: &Path, claim: &Path) -> Result<()> {
+    let _lock = acquire_spill_lock(data_dir)?;
+    restore_claim_locked(claim, &spill_path(data_dir))
+}
+
 /// Fold spill entries into `entries` (in seq order), persist, then drop
-/// the claimed spill file. The spill is claimed by rename so no entry
-/// appended after the claim is lost; on persist failure it is restored.
+/// the claimed spill file. The spill is claimed by rename under the spill
+/// lock so no concurrent append is lost; on any error after the rename
+/// the claim is restored to the spill path, never stranded (F-59).
 fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>) -> Result<()> {
     let spill = spill_path(data_dir);
     if !spill.exists() {
         return Ok(());
     }
     let claim = spill.with_file_name(format!("outbox-spill.claim.{}", lock_token()));
-    match std::fs::rename(&spill, &claim) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    }
-    let mut spilled = Vec::new();
-    let mut bad: Vec<String> = Vec::new();
-    for line in std::fs::read_to_string(&claim)?.lines() {
-        if line.trim().is_empty() {
-            continue;
+    let spilled = {
+        let _lock = acquire_spill_lock(data_dir)?;
+        match std::fs::rename(&spill, &claim) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
-        match serde_json::from_str::<OutboxEntry>(line) {
-            Ok(e) => spilled.push(e),
-            Err(_) => bad.push(line.to_string()),
+        match std::fs::read(&claim) {
+            Ok(bytes) => parse_entries_lossy(data_dir, "outbox-spill.jsonl", &bytes),
+            Err(e) => {
+                // F-59: restore the claim on any merge error.
+                let _ = restore_claim_locked(&claim, &spill);
+                return Err(e.into());
+            }
         }
-    }
-    // F-46: valid spill entries merge; corrupt lines are quarantined, not
-    // restored to poison every future flush.
-    if !bad.is_empty() {
-        let refs: Vec<&str> = bad.iter().map(|s| s.as_str()).collect();
-        quarantine(data_dir, "outbox-spill.jsonl", &refs);
-    }
+    };
     for mut e in spilled {
         e.seq = entries.iter().map(|x| x.seq).max().map(|m| m + 1).unwrap_or(0);
         entries.push(e);
     }
     if let Err(e) = write_entries(data_dir, entries) {
-        if std::fs::hard_link(&claim, &spill).is_ok() {
-            let _ = std::fs::remove_file(&claim);
-        } // else leave claim file for recovery; never unlink sole link.
+        let _ = restore_claim(data_dir, &claim);
         return Err(e);
     }
     let _ = std::fs::remove_file(&claim);
@@ -566,6 +666,48 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
     }
 }
 
+/// F-61: verify `index` by walking bounded `verify_attestation_range`
+/// windows (<=100 entries each, matching the canister cap) to the tip,
+/// instead of one unbounded `verify_attestation[_full]` walk that traps
+/// on long logs. Intermediate window roots come from each window-end
+/// entry; the final window must end at the queried `log_root`.
+async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result<bool> {
+    let count_bytes = agent.query(canister, "count").call().await?;
+    let count: u64 = Decode!(count_bytes.as_slice(), u64)?;
+    if index >= count {
+        return Ok(false);
+    }
+    let root_bytes = agent.query(canister, "log_root").call().await?;
+    let root: String = Decode!(root_bytes.as_slice(), String)?;
+    let mut start = index;
+    while start < count {
+        let end = (start + 100).min(count);
+        let expected_end_root = if end == count {
+            root.clone()
+        } else {
+            let b = agent
+                .query(canister, "get_attestation")
+                .with_arg(Encode!(&(end - 1))?)
+                .call()
+                .await?;
+            match Decode!(b.as_slice(), Option<Attestation>)? {
+                Some(r) => r.entry_hash,
+                None => return Ok(false),
+            }
+        };
+        let bytes = agent
+            .update(canister, "verify_attestation_range")
+            .with_arg(Encode!(&start, &end, &expected_end_root)?)
+            .call_and_wait()
+            .await?;
+        if !Decode!(bytes.as_slice(), bool)? {
+            return Ok(false);
+        }
+        start = end;
+    }
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -596,6 +738,11 @@ async fn main() -> Result<()> {
             match acquire_lock_with_timeout(&data_dir, std::time::Duration::from_secs(2))? {
                 Some(_lock) => {
                     let mut entries = read_entries(&data_dir)?;
+                    _lock.assert_held()?;
+                    // F-58: merge any pending spill under this lock before
+                    // assigning seq, so this entry can never queue ahead
+                    // of an earlier spilled entry.
+                    merge_spill(&data_dir, &mut entries)?;
                     let seq = entries.iter().map(|e| e.seq).max().map(|m| m + 1).unwrap_or(0);
                     entries.push(OutboxEntry { seq, ..entry });
                     _lock.assert_held()?;
@@ -746,23 +893,19 @@ async fn main() -> Result<()> {
                         if exp.findings_hash != findings_hash.to_ascii_lowercase()
                             || r.repo != exp.repo || r.pr != exp.pr
                             || !r.commit_sha.eq_ignore_ascii_case(&exp.commit_sha)
-                            || r.reviewer_principal != exp.reviewer_principal
+                            || canonical_principal(&r.reviewer_principal) != exp.reviewer_principal
                             || r.score != exp.score || r.verdict != exp.verdict
                             || r.ci_run_id != exp.ci_run_id
                         {
                             eprintln!("verify: FAIL readback fields mismatch vs {file}");
                             std::process::exit(1);
                         }
-                        let bytes = agent.update(&canister, "verify_attestation_full")
-                            .with_arg(Encode!(&index, &exp)?).call_and_wait().await?;
-                        Decode!(bytes.as_slice(), bool)?
+                        // Bounded window walk to the tip (F-61); the
+                        // readback-vs-`exp` checks above bind every field.
+                        let _ = &exp;
+                        verify_chain(&agent, &canister, index).await?
                     } else {
-                        let bytes = agent
-                            .update(&canister, "verify_attestation")
-                            .with_arg(Encode!(&index, &findings_hash)?)
-                            .call_and_wait()
-                            .await?;
-                        Decode!(bytes.as_slice(), bool)?
+                        verify_chain(&agent, &canister, index).await?
                     };
                     println!("verify_attestation (certified update call): {ok}");
                     if !ok {

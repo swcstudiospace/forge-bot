@@ -23,6 +23,23 @@ const MAX_RECORD_BYTES: u32 = 8_192;
 /// growing log cannot trap the call. Older entries remain reachable through
 /// `find_by_pr_page` windows / `get_attestation`.
 const MAX_SCAN_PER_CALL: u64 = 100;
+/// F-62 (pre-mainnet hardening): per-reviewer quota on distinct entries.
+/// `attest` admits any non-anonymous caller asserting itself, so without a
+/// cap one principal could flood the log/storage/cycles. Idempotent
+/// resubmissions (dedup hits) do not consume quota. Replace/supplement
+/// with a controller-managed allowlist before any mainnet deployment (W3).
+const MAX_ATTESTATIONS_PER_REVIEWER: u64 = 10_000;
+
+fn quota_exceeded(current: u64) -> bool {
+    current >= MAX_ATTESTATIONS_PER_REVIEWER
+}
+
+/// F-61: a `verify_attestation*` call may walk at most one bounded window
+/// to the tip; farther entries are verified by clients chaining
+/// `verify_attestation_range` windows, never by one unbounded walk.
+fn within_verify_window(log_index: u64, tip: u64) -> bool {
+    tip >= log_index && tip - log_index <= MAX_SCAN_PER_CALL
+}
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct AttestationInput {
@@ -180,12 +197,24 @@ pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonical principal text (`Principal::to_text()`): undashed/uppercase
+/// spellings of the same principal map to one stored form (F-57), so
+/// `attested_by == reviewer_principal` and the dedup key are spelling-
+/// independent. Unparseable values pass through (validation rejects them).
+pub fn canonical_principal(value: &str) -> String {
+    Principal::from_text(value)
+        .map(|p| p.to_text())
+        .unwrap_or_else(|_| value.to_string())
+}
+
 /// Canonicalize hex digests to lowercase before storage/dedup/hash-chain,
 /// so an uppercase submission stores the canonical lowercase digest that
 /// standard tooling and `verify_attestation` comparisons produce.
+/// Also canonicalizes `reviewer_principal` to `to_text()` form (F-57).
 pub fn normalize_input(input: &mut AttestationInput) {
     input.commit_sha.make_ascii_lowercase();
     input.findings_hash.make_ascii_lowercase();
+    input.reviewer_principal = canonical_principal(&input.reviewer_principal);
 }
 
 fn update_field(h: &mut Sha256, field: &str) {
@@ -238,12 +267,14 @@ fn dedup_key(input: &AttestationInput, attested_by: &str) -> String {
     // case must hit the same dedup entry, not create a duplicate.
     let commit_sha = input.commit_sha.to_ascii_lowercase();
     let findings_hash = input.findings_hash.to_ascii_lowercase();
+    // F-57: spelling variants of the reviewer principal dedup together.
+    let reviewer_principal = canonical_principal(&input.reviewer_principal);
     let mut h = Sha256::new();
     for field in [
         input.repo.as_str(),
         &input.pr.to_string(),
         commit_sha.as_str(),
-        input.reviewer_principal.as_str(),
+        reviewer_principal.as_str(),
         input.score.as_str(),
         input.verdict.as_str(),
         findings_hash.as_str(),
@@ -284,6 +315,13 @@ thread_local! {
     static DEDUP: RefCell<StableBTreeMap<String, u64, Memory>> = RefCell::new(
         StableBTreeMap::init(
             MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(3)))
+        )
+    );
+
+    /// F-62: distinct-entry count per reviewer principal (quota).
+    static REVIEWER_COUNTS: RefCell<StableBTreeMap<String, u64, Memory>> = RefCell::new(
+        StableBTreeMap::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(4)))
         )
     );
 }
@@ -329,6 +367,10 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if let Err(e) = validate_input(&input) {
         panic!("attest: invalid input: {e}");
     }
+    // F-57: store the reviewer in the exact `attested_by` (`to_text()`)
+    // form, so uppercase/undashed spellings cannot split stored fields,
+    // verification, or the dedup key.
+    input.reviewer_principal = attested_by.clone();
     normalize_input(&mut input);
     // F-39: attested_by is part of the key, so a dedup hit can never mask
     // a different submitter for the same verdict.
@@ -336,6 +378,12 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
         publish_root();
         return existing;
+    }
+    // F-62: per-reviewer quota on distinct entries, checked after the
+    // dedup hit above so idempotent retries never trip it.
+    let reviewer_count = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
+    if quota_exceeded(reviewer_count) {
+        panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
     }
     let timestamp = ic_cdk::api::time();
     let prev_root = current_root();
@@ -372,6 +420,11 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         d.borrow_mut()
             .insert(key, log_index)
             .expect("persist dedup index");
+    });
+    REVIEWER_COUNTS.with(|m| {
+        m.borrow_mut()
+            .insert(attested_by.clone(), reviewer_count + 1)
+            .expect("persist reviewer count");
     });
     // Publish the chain root as certified data so certified reads can verify
     // the log's tip without trusting a single replica.
@@ -503,7 +556,10 @@ const R32_LEN: usize = 32;
 /// single call exceeds instruction limits.
 fn chain_to_tip(log_index: u64) -> bool {
     let n = count();
-    if log_index >= n {
+    // F-61: refuse unbounded walks; far-from-tip entries verify via
+    // chained `verify_attestation_range` windows (outbox does this), so
+    // no verify call traps on instruction limits as the log grows.
+    if log_index >= n || !within_verify_window(log_index, n) {
         return false;
     }
     let mut prev_root = match prev_root_for(log_index) {
@@ -559,12 +615,15 @@ pub fn verify_attestation_full(log_index: u64, expected: AttestationInput) -> bo
         && target.repo == expected.repo
         && target.pr == expected.pr
         && target.commit_sha.eq_ignore_ascii_case(&expected.commit_sha)
-        && target.reviewer_principal == expected.reviewer_principal
+        // F-57: compare canonical principal forms so legacy variant
+        // spellings of the same principal still verify.
+        && canonical_principal(&target.reviewer_principal) == expected.reviewer_principal
         && target.score == expected.score
         && target.verdict == expected.verdict
         && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
         && target.ci_run_id == expected.ci_run_id
-        && target.attested_by == target.reviewer_principal;
+        && canonical_principal(&target.attested_by)
+            == canonical_principal(&target.reviewer_principal);
     matches && chain_to_tip(log_index)
 }
 
@@ -696,6 +755,33 @@ mod tests {
         assert_ne!(dedup_key(&sample(), "caller-x"), dedup_key(&sample(), "other"), "attested_by must be in dedup key (F-39)");
         normalize_input(&mut upper);
         assert_eq!(upper, sample());
+    }
+
+    #[test]
+    fn principal_spelling_variants_canonicalize_and_dedup() {
+        // F-57: uppercase and undashed spellings are the same principal.
+        let canonical = sample().reviewer_principal.clone();
+        for variant in [
+            canonical.to_uppercase(),
+            canonical.replace('-', ""),
+            canonical.replace('-', "").to_uppercase(),
+        ] {
+            let mut v = sample();
+            v.reviewer_principal = variant;
+            assert_eq!(canonical_principal(&v.reviewer_principal), canonical);
+            assert_eq!(dedup_key(&v, "caller-x"), dedup_key(&sample(), "caller-x"));
+            normalize_input(&mut v);
+            assert_eq!(v.reviewer_principal, canonical);
+        }
+    }
+
+    #[test]
+    fn quota_and_verify_window_bounds() {
+        assert!(!quota_exceeded(MAX_ATTESTATIONS_PER_REVIEWER - 1));
+        assert!(quota_exceeded(MAX_ATTESTATIONS_PER_REVIEWER));
+        assert!(within_verify_window(5, 5 + MAX_SCAN_PER_CALL));
+        assert!(!within_verify_window(5, 5 + MAX_SCAN_PER_CALL + 1));
+        assert!(!within_verify_window(6, 5));
     }
 
     fn record_at(idx: u64, ts: u64, prev_root: [u8; 32]) -> Attestation {
