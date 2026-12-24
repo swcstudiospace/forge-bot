@@ -42,7 +42,7 @@ try:
                 pass
         nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
         st = os.fstat(nfd)
-        records.append("%s %d %d" % (p, st.st_dev, st.st_ino))
+        records.append("%s %d %d" % (os.fsencode(p).hex(), st.st_dev, st.st_ino))
         os.close(fd)
         fd = nfd
 finally:
@@ -56,8 +56,10 @@ import os, sys
 target, expected_path = sys.argv[1], sys.argv[2]
 want = []
 for line in open(expected_path):
-    p, d, i = line.split()
-    want.append((p, int(d), int(i)))
+    if not line.strip():
+        continue
+    hx, d, i = line.split()
+    want.append((os.fsdecode(bytes.fromhex(hx)), int(d), int(i)))
 parts = [p for p in os.path.abspath(target).split(os.sep) if p]
 fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
 seen = []

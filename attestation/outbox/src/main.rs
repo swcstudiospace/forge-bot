@@ -985,12 +985,18 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
 /// spill lock. If a new spill file already exists, append the claim's
 /// bytes to it instead of losing the claimed entries.
 fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
-    if std::fs::hard_link(claim, spill).is_ok() {
-        // F-41: restored spill inherits claim mode; force 0600.
+    // F-22: rename (single name, no hard-link window where claim and
+    // spill alias one inode) when no spill exists yet; caller holds
+    // the spill lock. The copy-prepend path below handles existing spill.
+    if !spill.exists() && std::fs::rename(claim, spill).is_ok() {
         if let Ok(f) = std::fs::File::open(spill) {
             make_private(&f);
         }
-        let _ = std::fs::remove_file(claim);
+        if let Some(dir) = spill.parent() {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
         return Ok(());
     }
     let bytes = std::fs::read(claim)?;
@@ -1173,6 +1179,19 @@ fn orphan_claim_entries(
     for e in entries {
         *known.entry(key_of(e)).or_insert(0) += 1;
     }
+    // F-22: also dedup against current spill contents — a crash after a
+    // restore rename/copy but before claim unlink leaves the same
+    // verdicts in both claim and spill; counting spill copies here lets
+    // the sweep absorb the claim copy while merge_spill adds spill once.
+    match std::fs::read(spill_path(data_dir)) {
+        Ok(bytes) => {
+            for e in parse_entries_inner(data_dir, "outbox-spill.jsonl", &bytes, false)? {
+                *known.entry(key_of(&e)).or_insert(0) += 1;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut out = Vec::new();
     for claim in orphan_claim_files(data_dir) {
         if is_staging_file(&claim) && !staging_complete(&claim) {
@@ -1323,10 +1342,14 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn opt_arg(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+fn opt_arg(args: &[String], name: &str) -> Result<Option<String>> {
+    // F-20/F-21: flag presence is checked separately from its value, so a
+    // trailing valueless flag errors instead of looking absent (reset-all
+    // for `--seq`, findings-hash-only verify for `--file`).
+    if !has_flag(args, name) {
+        return Ok(None);
+    }
+    arg(args, name).map(Some)
 }
 
 fn arg(args: &[String], name: &str) -> Result<String> {
@@ -1921,7 +1944,7 @@ async fn main() -> Result<()> {
                     }
                     // Optional --file <verdict.json>: binds every expected
                     // field via the certified full check (F-34).
-                    let expected_file = args.windows(2).find(|w| w[0] == "--file").map(|w| w[1].clone());
+                    let expected_file = opt_arg(&args, "--file")?;
                     let ok = if let Some(file) = expected_file {
                         let mut exp: AttestationInput = serde_json::from_str(&std::fs::read_to_string(&file)?)
                             .with_context(|| format!("parse verdict file {file}"))?;
@@ -1976,7 +1999,7 @@ async fn main() -> Result<()> {
         "reset" => {
             // F-89: un-quarantine entries (all, or --seq <n>) after fixing the cause.
             let data_dir = PathBuf::from(arg(&args, "--data-dir")?);
-            let seq: Option<u64> = opt_arg(&args, "--seq").map(|s| s.parse()).transpose()?;
+            let seq: Option<u64> = opt_arg(&args, "--seq")?.map(|s| s.parse()).transpose()?;
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
             merge_spill_persisting_on_error(&data_dir, &mut entries, &_lock)?;
@@ -2504,6 +2527,32 @@ mod tests {
             .filter(|e| e.file_name().to_str().map(|n| n.contains(".corrupt.")).unwrap_or(false)).collect();
         assert_eq!(corrupt.len(), 1, "quarantined lines must be stripped once: {corrupt:?}");
         assert_eq!(std::fs::read_to_string(dir.join("outbox.jsonl")).unwrap(), format!("{good_line}\n"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_arg_valueless_flag_errors_not_absent() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(opt_arg(&v(&["reset", "--seq"]), "--seq").is_err(), "F-20 trailing --seq must error, not reset-all");
+        assert!(opt_arg(&v(&["verify", "--file"]), "--file").is_err(), "F-21 trailing --file must error, not bounded-only");
+        assert_eq!(opt_arg(&v(&["--seq", "7"]), "--seq").unwrap(), Some("7".to_string()));
+        assert_eq!(opt_arg(&v(&["--data-dir", "x"]), "--seq").unwrap(), None);
+    }
+
+    #[test]
+    fn crash_aliased_claim_and_spill_merge_once() {
+        // F-22: crash left claim+spill naming same verdicts; merge adds them once.
+        let dir = temp_data_dir("aliasclaim");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        std::fs::write(spill_path(&dir), &line).unwrap();
+        std::fs::hard_link(spill_path(&dir), dir.join("outbox-spill.claim.999-1000-0-0000000000000000")).unwrap();
+        let lock = acquire_lock(&dir).unwrap();
+        let mut entries = Vec::new();
+        merge_spill(&dir, &mut entries, &lock).unwrap();
+        assert_eq!(entries.len(), 1, "aliased claim+spill must not duplicate");
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }

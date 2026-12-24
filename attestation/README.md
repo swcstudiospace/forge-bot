@@ -40,14 +40,21 @@ Build with `build-canister.sh` (`--locked`; it no longer sources host env files,
 
 ## Deployment & bootstrap (F-24)
 
-`init` takes **no argument**: the install caller (deployer) is seeded at
-init as the sole app-level controller (distinct from the IC platform
-controllers recorded at canister creation, though in practice usually the
-same identity). Install therefore needs no `--argument`:
+`init` takes an explicit `(vec principal)` argument seeding the
+app-level controllers. F-18: seeding from `ic_cdk::caller()` was wrong —
+at init that caller is the management canister (`aaaaa-aa`), which no
+user identity can authenticate as, so a fresh install was bricked.
+Empty, anonymous, or management-canister controller lists trap the
+install instead of bricking it silently. Install with:
 
 ```
-icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm
+icp canister install forge-attestation -e local --wasm ./forge-attestation.wasm --argument '(vec principal "<controller-principal>")'
 ```
+
+Fresh-install replica drill proving this bootstrap (install ->
+`set_reviewer_allowed` -> submit -> flush -> verify) is still required
+before W1 exit can be receipted — see the MERGE BLOCKED note below; do
+not cite host unit tests as that proof.
 
 The allowlist is fail-closed (empty admits nobody), so that controller
 must bootstrap the first reviewer before any `attest`:

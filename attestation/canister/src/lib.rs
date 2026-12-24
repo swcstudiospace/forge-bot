@@ -1539,38 +1539,42 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
     log_index
 }
 
-/// F-24: app-level controllers derived at init from the deployer (the
-/// install caller). A `(vec principal)` init argument is never supplied
-/// by a plain `icp canister install --wasm ...` (no `--argument`), so
-/// requiring it either trapped install on argument decode or left
-/// CONTROLLERS empty and bricked every later `set_reviewer_allowed`.
-/// This is the ONLY source of controller authority: a
-/// `canister_status` query answer is served by a single replica and
-/// must never be able to make an arbitrary caller a controller (F-16).
-fn derive_init_controllers(deployer: &Principal) -> Vec<String> {
-    if *deployer == Principal::anonymous() {
-        Vec::new()
-    } else {
-        vec![deployer.to_text()]
+/// F-18: app-level controllers come ONLY from the explicit init
+/// argument. During canister init `ic_cdk::caller()` is the management
+/// canister (`aaaaa-aa`), not the installing deployer, and no user
+/// identity can authenticate as `aaaaa-aa` — seeding from the caller
+/// left a fresh install with an unusable controller. The management
+/// canister and anonymous are likewise rejected as unusable seeds.
+/// A `canister_status` query answer must never confer authority (F-16).
+fn derive_init_controllers(explicit: &[Principal]) -> Result<Vec<String>, String> {
+    if explicit.is_empty() {
+        return Err("init: at least one controller principal is required".to_string());
     }
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
+    let mut out: Vec<String> = Vec::new();
+    for p in explicit {
+        if *p == Principal::anonymous() || *p == management {
+            return Err(format!(
+                "init: controller {p} is anonymous or the management canister and can never authenticate"
+            ));
+        }
+        let text = p.to_text();
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    Ok(out)
 }
 
 #[ic_cdk::init]
-fn init() {
-    let controllers = derive_init_controllers(&ic_cdk::caller());
-    // F-26/F-27 (round-3): `ic_cdk::caller()` at init is the install
-    // caller — an entity already authorized by the IC as a platform
-    // controller to install/reinstall, NOT proof of a specific
-    // deployer identity. Deployment must therefore restrict install
-    // rights to the intended deployer identity (sole platform
-    // controller / restricted creation) before installing.
-    // An anonymous deployer seeds nobody and must NOT trap the
-    // install; such an install is bricked by design (fail-closed):
-    // no caller can claim control afterwards — redeploy with an
-    // authenticated deployer instead. There is deliberately no
-    // first-caller-wins claim path (`can_claim_first_controller`
-    // removed): the first stranger could otherwise seize the
-    // allowlist on an anonymous-deployer install.
+fn init(controllers: Vec<Principal>) {
+    // F-18: trap (fail the install) rather than brick it silently when
+    // no usable controller was supplied: install with
+    // `--argument '(vec principal "<controller>")'`. There is no
+    // first-caller claim path: the first stranger must not seize the
+    // allowlist on a controller-less install.
+    let controllers = derive_init_controllers(&controllers)
+        .unwrap_or_else(|e| panic!("{e}"));
     for c in controllers {
         CONTROLLERS.with(|m| {
             let _ = m.borrow_mut().insert(c, true);
@@ -2747,7 +2751,7 @@ mod tests {
     }
 
     // ---- F-26: end-to-end attest path against the stable structures ----
-    const DEPLOYER: &str = "aaaaa-aa";
+    const DEPLOYER: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
 
     /// F-37: libtest reuses worker threads, so thread-local stable
     /// structures must not leak planted entries/counts between tests.
@@ -2809,11 +2813,16 @@ mod tests {
 
     fn bootstrap_reviewer(reviewer: &str) {
         reset_test_state();
-        // F-24: init derives the sole app controller from the deployer.
+        // F-18: init seeds controllers ONLY from the explicit argument.
         let p = Principal::from_text(DEPLOYER).unwrap();
-        assert_eq!(derive_init_controllers(&p), vec![DEPLOYER.to_string()]);
-        assert!(derive_init_controllers(&Principal::anonymous()).is_empty());
-        for c in derive_init_controllers(&p) {
+        assert_eq!(derive_init_controllers(&[p]).unwrap(), vec![DEPLOYER.to_string()]);
+        assert!(derive_init_controllers(&[]).is_err(), "empty explicit controllers must fail install");
+        assert!(derive_init_controllers(&[Principal::anonymous()]).is_err());
+        assert!(
+            derive_init_controllers(&[Principal::from_text("aaaaa-aa").unwrap()]).is_err(),
+            "management canister (init caller) can never authenticate as controller"
+        );
+        for c in derive_init_controllers(&[p]).unwrap() {
             CONTROLLERS.with(|m| { let _ = m.borrow_mut().insert(c, true); });
         }
         assert!(set_reviewer_allowed_as(DEPLOYER, reviewer, true).is_ok());
@@ -3463,7 +3472,7 @@ mod tests {
         // F-26 (round-3): anonymous-deployer install seeds nobody and
         // is bricked by design — no first-caller claim path exists.
         reset_test_state();
-        assert!(derive_init_controllers(&Principal::anonymous()).is_empty());
+        assert!(derive_init_controllers(&[Principal::anonymous()]).is_err());
         assert!(set_controller_as(DEPLOYER, DEPLOYER, true).is_err(), "empty controller list: no stranger/deployer claim without init seeding");
         assert!(set_controller_as(&reviewer, reviewer.clone(), true).is_err(), "first stranger cannot claim control");
         // Seeded (init deployer) controller can add controllers.

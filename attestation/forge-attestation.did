@@ -23,7 +23,7 @@ type AttestationInput = record {
   score : text;
   verdict : text;
 };
-service : () -> {
+service : (vec principal) -> {
   attest : (AttestationInput) -> (nat64);
   chain_snapshot : () -> (nat64, text) query;
   count : () -> (nat64) query;
