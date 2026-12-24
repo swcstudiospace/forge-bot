@@ -340,9 +340,18 @@ acquire_server_lock() {
   return 1
 }
 release_server_lock() {
+  # Pidfile fallback: the body runs in a pipeline subshell, so a
+  # caller in the parent shell sees its own SERVER_LOCK_HELD copy
+  # (still 0) while the subshell that acquired the lock set its
+  # copy to 1. The lockfile carries $$ (parent pid, unchanged in
+  # subshells), so reclaim by pid match when the flag is absent.
+  local _pid=""
   if [ "${SERVER_LOCK_HELD:-0}" = "1" ]; then
     rm -f "$D/.anda-nexus-writer.lock"
     SERVER_LOCK_HELD=0
+  elif [ -f "$D/.anda-nexus-writer.lock" ]; then
+    _pid=$(tr -d '[:space:]' < "$D/.anda-nexus-writer.lock" 2>/dev/null || true)
+    if [ "$_pid" = "$$" ]; then rm -f "$D/.anda-nexus-writer.lock"; fi
   fi
 }
 
@@ -433,6 +442,10 @@ EOF
 run_pilot_body() {
 echo "=== wipe + bootstrap ==="
 acquire_server_lock
+# Release in this (sub)shell, where SERVER_LOCK_HELD=1 is visible,
+# if the wipe below fails before the explicit release; the parent
+# EXIT trap only sees its own copy (0) and falls back to the pidfile.
+trap release_server_lock EXIT
 find "$D" -mindepth 1 -maxdepth 1 ! -name '.anda-nexus-writer.lock' -exec rm -rf -- {} +
 release_server_lock
 "$H" bootstrap --db "$D"

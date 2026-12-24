@@ -50,13 +50,17 @@ cd "$(dirname "$0")"
 principal_crc_ok() {
   local joined=${1//-/} acc=0 accbits=0 i c v byte crc=4294967295 n k c2 idx expected canon="" chunk pos
   local -a bytes=() table=()
+  # RFC4648 base32 alphabet index (a=0..z=25, 2=26..7=31) by pure-bash
+  # prefix length: locale-independent, unlike printf '%d' "'$c"
+  # ordinals. A char absent from the alphabet leaves the whole
+  # alphabet as prefix (length 32) and fails the range check.
+  local alphabet="abcdefghijklmnopqrstuvwxyz234567"
   for ((i = 0; i < ${#joined}; i++)); do
     c=${joined:i:1}
-    case $c in
-      [a-z]) v=$(( $(printf '%d' "'$c") - 97 )) ;;
-      [2-7]) v=$(( $(printf '%d' "'$c") - 50 + 26 )) ;;
-      *) return 1 ;;
-    esac
+    v=${#alphabet%%"$c"*}
+    [ "$v" -lt 32 ] || return 1
+    # Invariant: accbits < 8 here (loop below drains to <8 each
+    # iteration), so accbits+5 < 13 and the mask cannot overflow.
     acc=$(( ((acc << 5) | v) & ((1 << (accbits + 5)) - 1) ))
     accbits=$((accbits + 5))
     while [ "$accbits" -ge 8 ]; do
@@ -235,9 +239,19 @@ verify_sole_controller() {
   # header (singular, possibly indented), other builds a
   # `Controllers:` block with indented continuations: match both
   # headers, inline and block forms.
+  # Continuation lines count only while principal-shaped (optional
+  # "- " bullet, then a hyphenated/[a-z2-7]{7,} token): a blank line
+  # or any other indented line (e.g. a labelled "updated_at:" detail)
+  # ends the block instead of being captured as a would-be controller.
   controllers=$(printf '%s\n' "$status" | awk '
     /^[[:space:]]*Controllers?:/ {sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) {print; in_list=0} else {in_list=1} next}
-    in_list && /^[[:space:]]/ {print; next}
+    in_list && /^[[:space:]]*$/ {in_list=0; next}
+    in_list && /^[[:space:]]/ {
+      line=$0; sub(/^[[:space:]]*(-[[:space:]]+)?/, "", line)
+      tok=line; sub(/[[:space:]].*$/, "", tok); sub(/,$/, "", tok)
+      if ((index(tok, "-") > 0 && tok ~ /^[a-z2-7-]+$/) || (length(tok) >= 7 && tok ~ /^[a-z2-7]+$/)) {print; next}
+      in_list=0; next
+    }
     in_list && /^[^[:space:]]/ {in_list=0}
   ' | grep -oE '([a-z2-7]{5}(-[a-z2-7]{5})*(-[a-z2-7]{1,5})?|[a-z2-7]{7,53})' || true)
   # Exactly one controller token, and it must be a CRC-valid

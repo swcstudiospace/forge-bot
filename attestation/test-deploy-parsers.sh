@@ -10,7 +10,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 PARSERS="$TMP_DIR/parsers.sh"
 : > "$PARSERS"
-for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id; do
+for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id verify_sole_controller; do
   awk -v fn="$fn" '
     $0 ~ ("^" fn "\\(\\)") { in_fn = 1 }
     in_fn { print }
@@ -70,6 +70,23 @@ check_eq "canister id JSON after controller" "$LEDGER_ID" "$(extract_canister_id
 check_eq "canister id bare sole token" "$LEDGER_ID" "$(extract_canister_id "$LEDGER_ID")"
 check_fail "canister id bare two tokens" extract_canister_id "$LEDGER_ID $FORGE_P"
 check_fail "canister id empty reply" extract_canister_id ""
+
+# verify_sole_controller against a stub icp-cli replaying a status fixture.
+cat > "$TMP_DIR/fake-icp" <<'EOS'
+#!/bin/sh
+cat "$FAKE_STATUS_FILE"
+EOS
+chmod +x "$TMP_DIR/fake-icp"
+ICP_CLI="$TMP_DIR/fake-icp"; CANISTER_ID="$LEDGER_ID"; OVE_PRINCIPAL="$FORGE_P"
+printf 'Controllers:\n  %s\n  updated_at: 2026-01-01\nModule hash: abc\n' "$FORGE_P" > "$TMP_DIR/status-block"
+export FAKE_STATUS_FILE="$TMP_DIR/status-block"
+check_ok "sole controller block ends at indented non-principal line" verify_sole_controller
+printf 'Controller: %s\n  updated_at: 2026-01-01\n' "$FORGE_P" > "$TMP_DIR/status-inline"
+export FAKE_STATUS_FILE="$TMP_DIR/status-inline"
+check_ok "sole controller inline header ignores indented lines" verify_sole_controller
+printf 'Controllers:\n  %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-two"
+export FAKE_STATUS_FILE="$TMP_DIR/status-two"
+check_fail "sole controller block with two controllers refused" verify_sole_controller
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails fixture check(s) FAILED" >&2
