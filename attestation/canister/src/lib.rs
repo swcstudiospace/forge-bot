@@ -373,8 +373,45 @@ fn publish_root() {
     ic_cdk::api::certified_data_set(current_root().to_vec());
 }
 
+/// F-116/F-117: reconcile COUNT/ROOT with the LOG tip after a trap or
+/// power loss mid-`attest` (stable writes are not atomic as a group) and
+/// after upgrades. COUNT re-derives from the last stored index so an
+/// index is never reused over a surviving entry; ROOT re-derives from
+/// the tip `entry_hash` so a short/corrupt ROOT cannot permanently
+/// diverge `log_root` from the chain tip.
+fn reconcile_state() {
+    let tip: Option<(u64, Attestation)> =
+        LOG.with(|l| l.borrow().iter().next_back().map(|(k, v)| (k, v)));
+    match tip {
+        Some((idx, entry)) if entry.log_index != u64::MAX => {
+            let want_count = idx.saturating_add(1);
+            if COUNT.with(|c| *c.borrow().get()) != want_count {
+                COUNT.with(|c| {
+                    c.borrow_mut().set(want_count).expect("reconcile count");
+                });
+            }
+            if let Ok(bytes) = hex::decode(&entry.entry_hash) {
+                if bytes.len() == 32 && current_root().as_slice() != bytes.as_slice() {
+                    ROOT.with(|r| {
+                        r.borrow_mut().set(bytes).expect("reconcile root");
+                    });
+                }
+            }
+        }
+        _ => {
+            if COUNT.with(|c| *c.borrow().get()) != 0 {
+                COUNT.with(|c| c.borrow_mut().set(0).expect("reconcile count"));
+            }
+            if current_root() != genesis_root() {
+                let _ = ROOT.with(|r| r.borrow_mut().set(genesis_root().to_vec()));
+            }
+        }
+    }
+}
+
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
+    reconcile_state();
     publish_root();
 }
 
@@ -403,10 +440,9 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     // F-39: attested_by is part of the key, so a dedup hit can never mask
     // a different submitter for the same verdict.
     let key = dedup_key(&input, &attested_by);
-    if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
-        publish_root();
-        return existing;
-    }
+    // F-97: the allowlist gate precedes the dedup return, so a reviewer
+    // delisted after submitting cannot keep probing/publishing via
+    // idempotent resubmissions.
     // F-71/F-77: controller-managed allowlist gate (fail-closed: empty
     // admits nobody) and a hard global cap, so free-to-mint principals
     // cannot exhaust storage/cycles one quota at a time.
@@ -416,6 +452,10 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     });
     if !attest_gate_allows(allowlist_empty, is_listed) {
         panic!("attest: reviewer is not on the allowlist");
+    }
+    if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
+        publish_root();
+        return existing;
     }
     if global_cap_exceeded(COUNT.with(|c| *c.borrow().get())) {
         panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
@@ -427,9 +467,25 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         panic!("attest: reviewer quota exceeded ({MAX_ATTESTATIONS_PER_REVIEWER} entries)");
     }
     let timestamp = ic_cdk::api::time();
-    let prev_root = current_root();
+    // F-116: never reuse an index a surviving LOG entry already occupies
+    // (a trap after the LOG insert but before COUNT would otherwise let
+    // the next attest overwrite it). The anchor is the recomputed
+    // predecessor root when available, else the persisted ROOT.
+    let stored_count = COUNT.with(|c| *c.borrow().get());
+    let tip_index: Option<u64> =
+        LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
+    let log_index = match tip_index {
+        Some(tip) if tip_entry_valid(tip) => {
+            stored_count.max(tip.saturating_add(1))
+        }
+        _ => stored_count,
+    };
+    let prev_root = if log_index == 0 {
+        genesis_root()
+    } else {
+        prev_root_for(log_index).unwrap_or_else(current_root)
+    };
     let prev_hash = hex::encode(prev_root);
-    let log_index = COUNT.with(|c| *c.borrow().get());
     let entry_hash = chain_hash(&prev_root, &prev_hash, log_index, &input, timestamp, &attested_by);
     let record = Attestation::from_input(
         &input,
@@ -523,7 +579,19 @@ pub fn is_reviewer_allowed(reviewer_principal: String) -> bool {
 
 #[ic_cdk::query]
 pub fn get_attestation(log_index: u64) -> Option<Attestation> {
+    // F-100: never surface the corrupt-record sentinel (log_index=MAX)
+    // as if it were a real entry at the requested index.
     LOG.with(|l| l.borrow().get(&log_index))
+        .filter(|a| a.log_index != u64::MAX)
+}
+
+fn tip_entry_valid(index: u64) -> bool {
+    get_attestation(index).map(|a| a.log_index == index).unwrap_or(false)
+}
+
+/// F-90/F-96: the submitting identity must be the named reviewer.
+fn binding_ok(a: &Attestation) -> bool {
+    canonical_principal(&a.attested_by) == canonical_principal(&a.reviewer_principal)
 }
 
 /// Bounded scan of the most recent `MAX_SCAN_PER_CALL` entries.
@@ -634,20 +702,40 @@ fn suffix_reaches_root(entries: &[Attestation], mut prev_root: [u8; 32], root_he
 /// more than one window behind the tip fail closed here (F-78); use
 /// `verify_attestation[_full]_bounded` + `verify_attestation_range`
 /// window chaining for those, never a stored-entry_hash window.
+/// F-95: recompute an entry's own root from its `prev_hash` anchor;
+/// returns Some only when the recomputed hash equals the stored
+/// `entry_hash` (never trust the stored hash alone).
+fn recomputed_entry_root(entry: &Attestation) -> Option<[u8; 32]> {
+    let bytes = hex::decode(&entry.prev_hash).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut prev_root = [0u8; 32];
+    prev_root.copy_from_slice(&bytes);
+    recompute_entry(entry, &prev_root)
+}
+
 fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
     if log_index == 0 {
         return Some(genesis_root());
     }
     let prev = get_attestation(log_index - 1)?;
-    let bytes = hex::decode(&prev.entry_hash).ok()?;
-    if bytes.len() != 32 {
+    if prev.log_index != log_index - 1 {
         return None;
     }
-    let mut root = [0u8; R32_LEN];
-    root.copy_from_slice(&bytes);
-    Some(root)
+    recomputed_entry_root(&prev)
 }
-const R32_LEN: usize = 32;
+
+/// F-95/F-101: a window ending at the tip is anchored to this
+/// canister's own certified root, never to a caller/query-supplied
+/// root; intermediate windows use the caller-supplied root.
+fn effective_end_root(end: u64, expected_end_root: &str) -> String {
+    if end == count() {
+        hex::encode(current_root())
+    } else {
+        expected_end_root.to_string()
+    }
+}
 
 /// F-33: stream successors one at a time (no Vec of the whole suffix);
 /// the tip itself is the O(1) case. For early entries in a long log,
@@ -673,7 +761,7 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
             None => return false,
         };
     }
-    hex::encode(prev_root).eq_ignore_ascii_case(expected_end_root)
+    hex::encode(prev_root).eq_ignore_ascii_case(&effective_end_root(end, expected_end_root))
 }
 
 /// F-68/F-78/F-81: only near-tip entries are certified here, by
@@ -740,6 +828,7 @@ pub fn verify_attestation_bounded(
         || !target
             .findings_hash
             .eq_ignore_ascii_case(&expected_findings_hash)
+        || !binding_ok(&target)
     {
         return false;
     }
@@ -809,24 +898,7 @@ pub fn verify_attestation_full_bounded(
 /// `expected_end_root`. Chain windows per call (<=MAX_SCAN_PER_CALL, F-51).
 #[ic_cdk::update]
 pub fn verify_attestation_range(start: u64, end: u64, expected_end_root: String) -> bool {
-    if end <= start || end - start > MAX_SCAN_PER_CALL || end > count() {
-        return false;
-    }
-    let mut prev_root = match prev_root_for(start) {
-        Some(r) => r,
-        None => return false,
-    };
-    for i in start..end {
-        let entry = match get_attestation(i) {
-            Some(a) if a.log_index == i => a,
-            _ => return false,
-        };
-        prev_root = match recompute_entry(&entry, &prev_root) {
-            Some(r) => r,
-            None => return false,
-        };
-    }
-    hex::encode(prev_root).eq_ignore_ascii_case(&expected_end_root)
+    chain_window(start, end, &expected_end_root)
 }
 
 ic_cdk::export_candid!();

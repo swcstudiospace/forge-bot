@@ -153,10 +153,22 @@ enum FailureKind {
     Permanent,
 }
 
-fn classify_delivery_error(_msg: &str) -> FailureKind {
-    // Every delivery-path error (incl. the on-chain allowlist trap) is
-    // transient: the cause can be fixed and the entry retried.
-    FailureKind::Transient
+fn classify_delivery_error(msg: &str) -> FailureKind {
+    // F-112: classify by cause. Quota/global-cap/invalid-input traps can
+    // never succeed on retry for this verdict/pre-call state chain some
+    // can be fixed (allowlist) so they stay transient but still burn
+    // attempts below, quarantining after MAX_DELIVERY_ATTEMPTS.
+    let m = msg.to_ascii_lowercase();
+    if m.contains("quota exceeded")
+        || m.contains("global attestation cap")
+        || m.contains("invalid input")
+        || m.contains("caller is not the reviewer")
+        || m.contains("encoded record exceeds")
+    {
+        FailureKind::Permanent
+    } else {
+        FailureKind::Transient
+    }
 }
 
 /// F-76/F-89: record one failed delivery attempt; returns true iff the
@@ -789,16 +801,30 @@ fn read_claim_entries(data_dir: &Path, claim: &Path) -> Vec<OutboxEntry> {
 /// F-87: entries stranded in orphan claims, excluding any already
 /// merged into `entries` (crash after persist, before claim unlink).
 fn orphan_claim_entries(data_dir: &Path, entries: &[OutboxEntry]) -> Vec<OutboxEntry> {
-    let known: Vec<String> = entries
-        .iter()
-        .map(|e| serde_json::to_string(&e.verdict).unwrap_or_default())
-        .collect();
+    // F-105/F-106: multiset dedup on verdict+status+log_index+attempts
+    // (seq differs after merge: claims carry spill seq=0). Each known
+    // entry absorbs at most one claim copy, so legitimate duplicate
+    // submissions of an identical verdict are not dropped.
+    fn key_of(e: &OutboxEntry) -> String {
+        format!(
+            "{}|{}|{:?}|{}",
+            serde_json::to_string(&e.verdict).unwrap_or_default(),
+            e.status,
+            e.log_index,
+            e.attempts
+        )
+    }
+    let mut known: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries {
+        *known.entry(key_of(e)).or_insert(0) += 1;
+    }
     let mut out = Vec::new();
     for claim in orphan_claim_files(data_dir) {
         for e in read_claim_entries(data_dir, &claim) {
-            let key = serde_json::to_string(&e.verdict).unwrap_or_default();
-            if !known.contains(&key) {
-                out.push(e);
+            let k = key_of(&e);
+            match known.get_mut(&k) {
+                Some(c) if *c > 0 => *c -= 1,
+                _ => out.push(e),
             }
         }
     }
