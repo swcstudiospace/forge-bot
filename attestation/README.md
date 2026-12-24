@@ -24,8 +24,8 @@ failure to preserve seq order (F-41); corrupt outbox lines are quarantined
 to `*.corrupt.*`, never bricking the queue (F-46). After a trap between
 the LOG insert and the COUNT write (F-45/F-32), an orphan tip remains
 visible via `get_attestation`/`find_by_pr*`; scans and verify bound by
-the effective LOG tip, and `chain_snapshot().0 > count()` is the visible
-not-yet-reconciled signal (an orphan whose ROOT write also trapped
+the effective LOG tip, and `chain_snapshot().0` reports that effective tip
+(may exceed `count()` for a not-yet-reconciled orphan; an orphan whose ROOT write also trapped
 still fails verify closed until the next `attest`/`post_upgrade`
 reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded` windows
 prove canonical membership only when tied to consensus state (tip ROOT

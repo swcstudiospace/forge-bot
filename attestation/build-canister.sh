@@ -54,19 +54,29 @@ finally:
 try:
     if not stat.S_ISREG(os.fstat(src_fd).st_mode):
         sys.exit("build-canister.sh: wasm artifact is not a regular file; refusing")
-    tmp = dest + ".tmp.%d" % os.getpid()
-    h = hashlib.sha256()
-    with os.fdopen(src_fd, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as out:
-        src_fd = None
-        while True:
-            b = src.read(65536)
-            if not b:
-                break
-            h.update(b)
-            out.write(b)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(tmp, dest)
+    # F-19: pin the destination directory with a per-component
+    # O_NOFOLLOW walk (like the source side) so a swapped/symlinked
+    # dest directory cannot redirect the tmp file or the rename.
+    dest_abs = os.path.abspath(dest)
+    dest_dir_parts = dest_abs.split(os.sep)[:-1]
+    dest_base = dest_abs.split(os.sep)[-1]
+    ddir_fd = open_no_follow(dest_dir_parts, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    try:
+        tmp = dest_base + ".tmp.%d" % os.getpid()
+        h = hashlib.sha256()
+        with os.fdopen(src_fd, "rb") as src, os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=ddir_fd), "wb") as out:
+            src_fd = None
+            while True:
+                b = src.read(65536)
+                if not b:
+                    break
+                h.update(b)
+                out.write(b)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, dest_base, src_dir_fd=ddir_fd, dst_dir_fd=ddir_fd)
+    finally:
+        os.close(ddir_fd)
     print(h.hexdigest() + "  " + dest)
 finally:
     if src_fd is not None:

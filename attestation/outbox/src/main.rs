@@ -901,15 +901,9 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     if !existing.is_empty() && !existing.ends_with(b"\n") {
         f.write_all(b"\n")?;
     }
-    // F-4 newline-boundary handling is preserved above: restored and
-    // existing tails are terminated before any later append splices.
-    let _ = &f;
-    if false {
-        terminate_partial_final_line(&mut f)?;
-    }
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        f.write_all(b"\n")?;
-    }
+    // F-20: the stream written above is already terminated at both
+    // segment boundaries (claim tail, then existing tail); no second
+    // newline check on `bytes` — it would splice a blank line here.
     f.sync_all()?;
     let _ = std::fs::remove_file(claim);
     Ok(())
@@ -1230,6 +1224,18 @@ fn chain_walk_outcome(walk_ok: bool, snapshot_stable: bool) -> ChainWalkOutcome 
     }
 }
 
+/// F-15: only a tip-window failure under a stable snapshot is a
+/// rejection. An intermediate-window failure (uncertified end root, or
+/// a window the canister cannot tie to tip/anchor yet) is inconclusive
+/// (retry/Err), never a false rejection.
+fn window_outcome(walk_ok: bool, is_tip_window: bool, snapshot_stable: bool) -> ChainWalkOutcome {
+    match (walk_ok, snapshot_stable) {
+        (true, true) => ChainWalkOutcome::Verified,
+        (false, true) if is_tip_window => ChainWalkOutcome::Rejected,
+        _ => ChainWalkOutcome::Retry,
+    }
+}
+
 /// F-8: first-window certified check under snapshot stability, like
 /// `verify_chain`. A snapshot fetched before `fetch_entry_hash` may be
 /// stale by the bounded call (log grew), making the end root mismatch
@@ -1260,7 +1266,7 @@ where
         let b = agent.update(canister, method).with_arg(arg).call_and_wait().await?;
         let ok = Decode!(b.as_slice(), bool)?;
         let stable = fetch_chain_snapshot(agent, canister).await? == (cnt, root);
-        match chain_walk_outcome(ok, stable) {
+        match window_outcome(ok, end == cnt, stable) {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
@@ -1287,6 +1293,7 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
         }
         let mut start = index;
         let mut ok = true;
+        let mut inconclusive = false;
         while start < count {
             let end = (start + 100).min(count);
             let expected_end_root = if end == count {
@@ -1300,13 +1307,25 @@ async fn verify_chain(agent: &Agent, canister: &Principal, index: u64) -> Result
                 .call_and_wait()
                 .await?;
             if !Decode!(bytes.as_slice(), bool)? {
-                ok = false;
+                // F-15: intermediate failures are inconclusive (fork
+                // replica or untied/lagging-checkpoint window), only a
+                // tip-window failure rejects.
+                if end < count {
+                    inconclusive = true;
+                } else {
+                    ok = false;
+                }
                 break;
             }
             start = end;
         }
         let stable = fetch_chain_snapshot(agent, canister).await? == (count, root);
-        match chain_walk_outcome(ok, stable) {
+        let outcome = if inconclusive {
+            ChainWalkOutcome::Retry
+        } else {
+            chain_walk_outcome(ok, stable)
+        };
+        match outcome {
             ChainWalkOutcome::Verified => return Ok(true),
             ChainWalkOutcome::Rejected => return Ok(false),
             ChainWalkOutcome::Retry => continue,
@@ -1933,6 +1952,26 @@ mod tests {
         assert_eq!(chain_walk_outcome(false, true), ChainWalkOutcome::Rejected);
         assert_eq!(chain_walk_outcome(true, false), ChainWalkOutcome::Retry);
         assert_eq!(chain_walk_outcome(false, false), ChainWalkOutcome::Retry);
+        // F-15: intermediate-window failures are inconclusive, not rejected.
+        assert_eq!(window_outcome(true, false, true), ChainWalkOutcome::Verified);
+        assert_eq!(window_outcome(false, false, true), ChainWalkOutcome::Retry);
+        assert_eq!(window_outcome(false, true, true), ChainWalkOutcome::Rejected);
+        assert_eq!(window_outcome(false, true, false), ChainWalkOutcome::Retry);
+    }
+
+    #[test]
+    fn restore_claim_terminates_both_segments_without_blank_line() {
+        // F-20: claim tail and existing tail each get exactly one newline.
+        let dir = temp_data_dir("restoreclaim");
+        std::fs::create_dir_all(&dir).unwrap();
+        let claim = dir.join("outbox-spill.claim.1");
+        let spill = spill_path(&dir);
+        std::fs::write(&claim, b"claimline").unwrap();
+        std::fs::write(&spill, b"existingline").unwrap();
+        restore_claim_locked(&claim, &spill).unwrap();
+        assert_eq!(std::fs::read(&spill).unwrap(), b"claimline\nexistingline\n");
+        assert!(!claim.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

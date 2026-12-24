@@ -307,6 +307,9 @@ fn dedup_key(input: &AttestationInput, attested_by: &str) -> String {
     let findings_hash = input.findings_hash.to_ascii_lowercase();
     // F-57: spelling variants of the reviewer principal dedup together.
     let reviewer_principal = canonical_principal(&input.reviewer_principal);
+    // F-18: canonicalize the submitter too, so every dedup/allowlist/quota
+    // key agrees on one spelling regardless of the injected caller text.
+    let attested_by = canonical_principal(attested_by);
     let mut h = Sha256::new();
     for field in [
         input.repo.as_str(),
@@ -317,7 +320,7 @@ fn dedup_key(input: &AttestationInput, attested_by: &str) -> String {
         input.verdict.as_str(),
         findings_hash.as_str(),
         input.ci_run_id.as_str(),
-        attested_by,
+        attested_by.as_str(),
     ] {
         update_field(&mut h, field);
     }
@@ -604,13 +607,71 @@ fn store_checkpoint(next: u64, root: [u8; 32]) {
     let _ = CHECKPOINT.with(|c| c.borrow_mut().set(v));
 }
 
+/// True iff the ROOT cell holds a full 32-byte root. A short/corrupt cell
+/// pads with zeros in `current_root`, so it must never be trusted as-is.
+fn root_cell_ok() -> bool {
+    ROOT.with(|r| r.borrow().get().len() == 32)
+}
+
+/// F-17: a persisted anchor is trusted only when tied to consensus ROOT:
+/// within one window the stored successor links from the anchor must land
+/// exactly on the ROOT cell (zero steps: anchor root == ROOT). A planted
+/// fork anchor whose predecessor merely recomputes to its root fails this
+/// and falls back to the genesis anchor in `trusted_checkpoint_anchor`.
+fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
+    if anchor_next == 0 {
+        return anchor_root == genesis_root();
+    }
+    if !root_cell_ok() {
+        return false;
+    }
+    let n = effective_count();
+    if anchor_next > n || n - anchor_next > MAX_SCAN_PER_CALL {
+        return false;
+    }
+    let mut prev_hex = hex::encode(anchor_root);
+    for i in anchor_next..n {
+        let Some(e) = LOG.with(|l| l.borrow().get(&i)) else {
+            return false;
+        };
+        if e.log_index != i || !e.prev_hash.eq_ignore_ascii_case(&prev_hex) {
+            return false;
+        }
+        prev_hex = e.entry_hash.clone();
+    }
+    prev_hex.eq_ignore_ascii_case(&hex::encode(current_root()))
+}
+
+fn trusted_checkpoint_anchor() -> (u64, [u8; 32]) {
+    let anchor = checkpoint_anchor();
+    if anchor_tied_to_root(anchor.0, anchor.1) {
+        anchor
+    } else {
+        (0, genesis_root())
+    }
+}
+
 /// Advance the checkpoint over stored entries up to `up_to` (inclusive),
 /// recomputing each link from the anchor root. Bounded to one
 /// `MAX_SCAN_PER_CALL` window per call; repeated update calls walk the
 /// checkpoint forward until it catches up with the tip. Stops (fails
 /// closed) at the first missing/broken entry.
 fn advance_checkpoint(up_to: u64) {
-    let (mut next, mut root) = checkpoint_anchor();
+    // F-17: start from the ROOT-tied anchor when one exists. An untied
+    // anchor within one window of the tip is discarded (walk from
+    // genesis repairs it); only a lagging anchor farther than one
+    // window from the tip — whose tie cannot be evaluated boundedly —
+    // is inched from its predecessor-verified root, and consumers still
+    // gate trust via `trusted_checkpoint_anchor` until it ties to ROOT.
+    let (raw_next, raw_root) = checkpoint_anchor();
+    let (mut next, mut root) = trusted_checkpoint_anchor();
+    if next == 0
+        && raw_next > 0
+        && effective_count().saturating_sub(raw_next) > MAX_SCAN_PER_CALL
+    {
+        next = raw_next;
+        root = raw_root;
+    }
     // F-14: never trust a persisted anchor blindly — its predecessor
     // entry must recompute to the anchor root (genesis: zero root).
     if next == 0 {
@@ -792,7 +853,8 @@ fn chain_valid_to_genesis(
 /// walk to genesis, so attest/orphan/reconcile cost stays within one
 /// scan window however long the log grows.
 fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
-    let (anchor_next, anchor_root) = checkpoint_anchor();
+    // F-17: only a ROOT-tied anchor may trust entries.
+    let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
     valid_from_anchor(idx, entry, anchor_next, anchor_root, |i| {
         LOG.with(|l| l.borrow().get(&i))
     })
@@ -930,6 +992,10 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
     if is_valid_stored_entry(idx, entry) {
         return true;
     }
+    // F-16: never fall back to a padded short/corrupt ROOT cell.
+    if !root_cell_ok() {
+        return false;
+    }
     let n = effective_count();
     if idx >= n || n - idx > MAX_SCAN_PER_CALL {
         return false;
@@ -974,7 +1040,8 @@ pub fn attest(input: AttestationInput) -> u64 {
 /// injected so host tests drive it end-to-end against the stable
 /// structures (F-26) instead of only testing pure helpers.
 fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, timestamp: u64) -> u64 {
-    let attested_by = attested_by_text.to_string();
+    // F-18: canonicalize once so allowlist/dedup/quota keys all agree.
+    let attested_by = canonical_principal(attested_by_text);
     // F-35: no controller bypass. A controller compromise must not be able
     // to forge `reviewer_principal=victim`; only the reviewer itself attests.
     if !is_authorized_caller(&attested_by, &input.reviewer_principal) {
@@ -1088,8 +1155,20 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
         publish_root();
         return orphan_idx;
     }
-    if global_cap_exceeded(COUNT.with(|c| *c.borrow().get())) {
+    // F-13: cap against the effective LOG tip, not the lagging COUNT
+    // cell, and fail closed before quota when reconcile was
+    // inconclusive (tip/reconciled mismatch, or a non-empty log with
+    // no valid tip — corrupt-only) instead of reusing `stored_count`.
+    if global_cap_exceeded(effective_count()) {
         panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
+    }
+    let log_nonempty = LOG.with(|l| !l.borrow().is_empty());
+    let inconclusive = match log_tip() {
+        Some(tip) => !matches!(reconciled.as_ref(), Some((i, _)) if *i == tip),
+        None => log_nonempty,
+    };
+    if inconclusive {
+        panic!("attest: log reconcile inconclusive; refusing to append");
     }
     // F-62: per-reviewer quota on distinct entries, checked after the
     // dedup hit above so idempotent retries never trip it.
@@ -1359,7 +1438,10 @@ pub fn log_root() -> String {
 /// trusting the tip — verify paths fail closed on an unreconciled orphan.
 #[ic_cdk::query]
 pub fn chain_snapshot() -> (u64, String) {
-    (count(), log_root())
+    // F-14: report the effective LOG tip (same bound verify/scan paths
+    // use) paired with ROOT in one execution, so an unreconciled orphan
+    // is visible to client verification instead of spuriously failing.
+    (effective_count(), log_root())
 }
 
 /// F-39: a broken predecessor link must trap instead of falling back to
@@ -1582,7 +1664,8 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
     // `end == anchor_next` would let one verify call permanently
     // promote its own window to canonical. Windows ahead of a lagging
     // anchor fail closed until a write advances the anchor past them.
-    let (anchor_next, anchor_root) = checkpoint_anchor();
+    // F-17: only a ROOT-tied anchor may tie a window.
+    let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
     let mut prev_root = match prev_root_for(log_index, false) {
         Some(r) => r,
         None => return false,
@@ -2478,7 +2561,8 @@ mod tests {
         assert_eq!(effective_count(), 2);
         // F-2: snapshot pairs COUNT cell with ROOT cell (both read in
         // one execution), never the effective count with a lagging root.
-        assert_eq!(chain_snapshot(), (1, e1.entry_hash.clone()));
+        // F-14: snapshot reports the effective tip (2), not lagging COUNT (1).
+        assert_eq!(chain_snapshot(), (2, e1.entry_hash.clone()));
         assert_eq!(chain_snapshot(), (count(), log_root()));
         assert!(find_by_pr_page(e1.repo.clone(), e1.pr, 0, 100)
             .iter()
@@ -2494,5 +2578,56 @@ mod tests {
         assert!(!orphan_adoption_packable(1u64 << 32, 0));
         assert!(!orphan_adoption_packable(0, (1u64 << 31) - 1));
         assert!(!orphan_adoption_packable(0, u64::MAX));
+    }
+
+    #[test]
+    fn planted_fork_anchor_not_tied_to_root_is_not_trusted() {
+        // F-17: fork predecessor recomputes to the planted anchor root,
+        // but the anchor does not tie to the canonical ROOT cell.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "canon-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "canon-b");
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
+        plant(&[(0, e0), (1, e1.clone())], root_of(&e1), 2);
+        store_checkpoint(2, root_of(&f1));
+        assert_eq!(recomputed_entry_root(&f1), Some(root_of(&f1)));
+        assert!(!is_valid_stored_entry(1, &f1), "planted fork anchor must not trust f1");
+        assert!(is_valid_stored_entry(1, &e1), "canonical entry still validates from genesis");
+    }
+
+    #[test]
+    fn attest_fails_closed_on_corrupt_only_log() {
+        // F-13: all-corrupt log must not reuse stored_count as a fresh index.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        let mut sentinel = record_ci(0, 100, genesis_root(), "corr-only");
+        sentinel.log_index = u64::MAX;
+        plant(&[(0, sentinel)], genesis_root(), 0);
+        assert_attest_panics(sample(), &reviewer, "reconcile inconclusive");
+    }
+
+    #[test]
+    fn attest_canonicalizes_caller_spelling_for_allowlist() {
+        // F-18: uppercase caller spelling hits the canonical allowlist key.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer.to_uppercase(), 100), 0);
+        assert_eq!(get_attestation(0).unwrap().attested_by, reviewer);
+    }
+
+    #[test]
+    fn dedup_fallback_rejects_short_root_cell() {
+        // F-16: fallback to successors->ROOT requires a full ROOT cell.
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
+        let mut bad = get_attestation(0).unwrap();
+        bad.timestamp = 999;
+        let h = chain_hash(&genesis_root(), &bad.prev_hash, 0, &entry_input(&bad), 999, &bad.attested_by);
+        bad.entry_hash = hex::encode(h);
+        ROOT.with(|r| { let _ = r.borrow_mut().set(vec![0u8; 3]); });
+        assert!(!root_cell_ok());
+        assert!(!dedup_entry_trusted(0, &bad));
     }
 }
