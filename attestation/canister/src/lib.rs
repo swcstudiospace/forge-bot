@@ -13,7 +13,7 @@
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_stable_structures::memory_manager::{MemoryId, MemoryManager, VirtualMemory};
 use ic_stable_structures::storable::Bound;
-use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, StableCell};
+use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap, StableCell, Storable};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -350,10 +350,11 @@ pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonical principal text (`Principal::to_text()`): undashed/uppercase
-/// spellings of the same principal map to one stored form (F-57), so
-/// `attested_by == reviewer_principal` and the dedup key are spelling-
-/// independent. Unparseable values pass through (validation rejects them).
+/// Canonical principal text (`Principal::to_text()`): an uppercase
+/// spelling of the same principal maps to one stored form (F-57), so
+/// `attested_by == reviewer_principal` and the dedup key are case-
+/// independent. Unparseable values, such as an undashed spelling, pass
+/// through (validation rejects them).
 pub fn canonical_principal(value: &str) -> String {
     Principal::from_text(value)
         .map(|p| p.to_text())
@@ -572,7 +573,7 @@ fn orphan_index(key: &str) -> Option<u64> {
     }
     LOG.with(|l| {
         let log = l.borrow();
-        find_orphan_index(log.iter().rev(), key, |k, v| {
+        find_orphan_index(log.iter().rev().map(|e| e.into_pair()), key, |k, v| {
             dedup_entry_trusted(k, v)
         })
     })
@@ -830,6 +831,12 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
     }
     let n = clean_tip_count();
     if anchor_next > n {
+        return false;
+    }
+    // The stored entry the anchor summarises must still hash to it. Otherwise a rewritten log
+    // prefix hides behind an anchor that still equals ROOT.
+    let predecessor = LOG.with(|l| l.borrow().get(&(anchor_next - 1)));
+    if predecessor.and_then(|e| recomputed_entry_root(&e)) != Some(anchor_root) {
         return false;
     }
     if n - anchor_next > MAX_CHAIN_WALK_PER_CALL {
@@ -1110,15 +1117,15 @@ fn log_tip() -> Option<u64> {
         l.borrow()
             .iter()
             .rev()
-            .find(|(k, v)| !is_corrupt_record(*k, v))
-            .map(|(k, _)| k)
+            .find(|e| !is_corrupt_record(*e.key(), &e.value()))
+            .map(|e| *e.key())
     })
 }
 
 /// F-30 (canister): highest stored key, corrupt or not — unlike
 /// `log_tip`, which skips corrupt records.
 fn raw_log_tip() -> Option<u64> {
-    LOG.with(|l| l.borrow().iter().rev().next().map(|(k, _)| k))
+    LOG.with(|l| l.borrow().last_key_value().map(|(k, _)| k))
 }
 
 /// F-40: tip count after logically dropping a corrupt trailing suffix.
@@ -1201,10 +1208,8 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
     LOG.with(|l| {
         let keys: Vec<u64> = l
             .borrow()
-            .iter()
+            .keys_range(keep..)
             .rev()
-            .take_while(|(k, _)| *k >= keep)
-            .map(|(k, _)| *k)
             .collect();
         for k in keys {
             let entry = l.borrow().get(&k);
@@ -1218,10 +1223,8 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
     CERTIFIED.with(|c| {
         let keys: Vec<u64> = c
             .borrow()
-            .iter()
+            .keys_range(keep..)
             .rev()
-            .take_while(|(k, _)| *k >= keep)
-            .map(|(k, _)| *k)
             .collect();
         for k in keys {
             let _ = c.borrow_mut().remove(&k);
@@ -1234,7 +1237,7 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
         // >=keep when any corrupt record was removed, and for any
         // kept entry whose predecessor link does not recompute.
         if !removed.is_empty() {
-            let kept: Vec<u64> = c.borrow().iter().map(|(k, _)| *k).filter(|k| *k >= keep).collect();
+            let kept: Vec<u64> = c.borrow().keys_range(keep..).collect();
             for k in kept {
                 let _ = c.borrow_mut().remove(&k);
             }
@@ -1253,8 +1256,8 @@ fn prune_corrupt_tail_beyond(valid_tip: Option<u64>, valid_root: [u8; 32]) {
             let keys: Vec<String> = d
                 .borrow()
                 .iter()
-                .filter(|(_, v)| removed_indices.contains(&dedup_log_index(*v)))
-                .map(|(k, _)| k.clone())
+                .filter(|e| removed_indices.contains(&dedup_log_index(e.value())))
+                .map(|e| e.key().clone())
                 .collect();
             for k in keys {
                 let _ = d.borrow_mut().remove(&k);
@@ -1417,7 +1420,7 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
         COUNT.with(|c| {
-            c.borrow_mut().set(want_count).expect("reconcile count");
+            c.borrow_mut().set(want_count);
         });
     }
     if current_root() != want_root {
@@ -1675,16 +1678,13 @@ fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str
         }
         if healed != current {
             REVIEWER_COUNTS.with(|m| {
-                m.borrow_mut()
-                    .insert(attested_by.clone(), healed)
-                    .expect("persist reviewer count");
+                m.borrow_mut().insert(attested_by.clone(), healed);
             });
         }
         if !dedup_is_counted(packed) && dedup_counted_total(packed) > 0 {
             DEDUP.with(|d| {
                 d.borrow_mut()
-                    .insert(key.clone(), dedup_packed_value(dedup_idx, healed))
-                    .expect("persist dedup index");
+                    .insert(key.clone(), dedup_packed_value(dedup_idx, healed));
             });
         }
         publish_root();
@@ -1715,18 +1715,15 @@ fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str
         }
         DEDUP.with(|d| {
             d.borrow_mut()
-                .insert(key.clone(), dedup_promise_value(orphan_idx, orphan_reviewer_count + 1))
-                .expect("persist dedup index");
+                .insert(key.clone(), dedup_promise_value(orphan_idx, orphan_reviewer_count + 1));
         });
         REVIEWER_COUNTS.with(|m| {
             m.borrow_mut()
-                .insert(attested_by.clone(), orphan_reviewer_count + 1)
-                .expect("persist reviewer count");
+                .insert(attested_by.clone(), orphan_reviewer_count + 1);
         });
         DEDUP.with(|d| {
             d.borrow_mut()
-                .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1))
-                .expect("persist dedup index");
+                .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1));
         });
         if let Some(e) = get_attestation(orphan_idx) {
             if let Some(r) = recomputed_entry_root(&e) {
@@ -1827,19 +1824,13 @@ fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str
         )));
     }
     LOG.with(|l| {
-        l.borrow_mut()
-            .insert(log_index, record)
-            .expect("persist attestation");
+        l.borrow_mut().insert(log_index, record);
     });
     ROOT.with(|r| {
-        r.borrow_mut()
-            .set(entry_hash.to_vec())
-            .expect("persist chain root");
+        r.borrow_mut().set(entry_hash.to_vec());
     });
     COUNT.with(|c| {
-        c.borrow_mut()
-            .set(log_index + 1)
-            .expect("persist log count");
+        c.borrow_mut().set(log_index + 1);
     });
     // DEDUP promise (uncounted, with the post-increment reviewer total)
     // precedes the REVIEWER_COUNTS increment so a trap between them is
@@ -1847,18 +1838,15 @@ fn attest_with_caller_result(mut input: AttestationInput, attested_by_text: &str
     // makes later retries no-ops.
     DEDUP.with(|d| {
         d.borrow_mut()
-            .insert(key.clone(), dedup_promise_value(log_index, reviewer_count + 1))
-            .expect("persist dedup index");
+            .insert(key.clone(), dedup_promise_value(log_index, reviewer_count + 1));
     });
     REVIEWER_COUNTS.with(|m| {
         m.borrow_mut()
-            .insert(attested_by.clone(), reviewer_count + 1)
-            .expect("persist reviewer count");
+            .insert(attested_by.clone(), reviewer_count + 1);
     });
     DEDUP.with(|d| {
         d.borrow_mut()
-            .insert(key, dedup_packed_value(log_index, reviewer_count + 1))
-            .expect("persist dedup index");
+            .insert(key, dedup_packed_value(log_index, reviewer_count + 1));
     });
     // F-16: persist per-entry certification at write time (the
     // predecessor was validated above via trusted anchor/ROOT tie).
@@ -1966,7 +1954,7 @@ fn set_reviewer_allowed_as(caller: &str, reviewer_principal: &str, allowed: bool
     ALLOWLIST.with(|a| {
         let mut a = a.borrow_mut();
         if allowed {
-            a.insert(principal, true).expect("persist allowlist");
+            a.insert(principal, true);
         } else {
             a.remove(&principal);
         }
@@ -1992,10 +1980,6 @@ pub fn set_controller(
     set_controller_as(&ic_cdk::caller().to_text(), &controller_principal, allowed)
 }
 
-fn controller_listed_count() -> u64 {
-    CONTROLLERS.with(|m| m.borrow().iter().filter(|(_, v)| *v).count() as u64)
-}
-
 fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) -> Result<bool, String> {
     // F-5: authorize the caller before validating the target principal,
     // mirroring `set_reviewer_allowed_as`, so non-controllers get no
@@ -2018,9 +2002,9 @@ fn set_controller_as(caller: &str, controller_principal: &str, allowed: bool) ->
     CONTROLLERS.with(|m| {
         let mut m = m.borrow_mut();
         if allowed {
-            m.insert(principal, true).expect("persist controller");
+            m.insert(principal, true);
         } else if m.get(&principal).unwrap_or(false) {
-            let listed = m.iter().filter(|(_, v)| *v).count() as u64;
+            let listed = m.iter().filter(|e| e.value()).count() as u64;
             if !can_remove_controller(listed) {
                 return Err("set_controller: cannot remove the last controller".to_string());
             }
@@ -2514,9 +2498,17 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
     // anchor fail closed until a write advances the anchor past them.
     // F-17: only a ROOT-tied anchor may tie a window.
     let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
-    let mut prev_root = match prev_root_for(log_index, false) {
-        Some(r) => r,
-        None => return false,
+    // Every acceptance below ties the recomputed window to consensus state, and the hash chain
+    // binds the start root to that tie, so the predecessor needs no tie of its own. Requiring one
+    // would fail a window that is tied through its end.
+    let start = match log_index.checked_sub(1) {
+        None => prev_root_for(0, false),
+        Some(p) => get_attestation(p)
+            .filter(|e| e.log_index == p)
+            .and_then(|e| recomputed_entry_root(&e)),
+    };
+    let Some(mut prev_root) = start else {
+        return false;
     };
     let start_root = prev_root;
     let mut passes_anchor_root = false;
@@ -2966,18 +2958,15 @@ mod tests {
     fn principal_spelling_variants_canonicalize_and_dedup() {
         // F-57: uppercase and undashed spellings are the same principal.
         let canonical = sample().reviewer_principal.clone();
-        for variant in [
-            canonical.to_uppercase(),
-            canonical.replace('-', ""),
-            canonical.replace('-', "").to_uppercase(),
-        ] {
-            let mut v = sample();
-            v.reviewer_principal = variant;
-            assert_eq!(canonical_principal(&v.reviewer_principal), canonical);
-            assert_eq!(dedup_key(&v, "caller-x"), dedup_key(&sample(), "caller-x"));
-            normalize_input(&mut v);
-            assert_eq!(v.reviewer_principal, canonical);
-        }
+        let mut v = sample();
+        v.reviewer_principal = canonical.to_uppercase();
+        assert_eq!(canonical_principal(&v.reviewer_principal), canonical);
+        assert_eq!(dedup_key(&v, "caller-x"), dedup_key(&sample(), "caller-x"));
+        normalize_input(&mut v);
+        assert_eq!(v.reviewer_principal, canonical);
+        // An undashed spelling is not a principal, so it never reaches the log.
+        v.reviewer_principal = canonical.replace('-', "");
+        assert!(validate_input(&v).is_err());
     }
 
     #[test]
@@ -3240,9 +3229,10 @@ mod tests {
         // entries (recomputed keys), not filter the whole DEDUP map;
         // kept entries' promises survive.
         reset_test_state();
-        let e0 = record_at(0, 100, genesis_root());
-        let mut e1 = record_at(1, 101, root_of(&e0));
-        let e2 = record_at(2, 102, root_of(&e0));
+        // Distinct inputs: entries that share a dedup key share one promise.
+        let e0 = record_ci(0, 100, genesis_root(), "prune-0");
+        let mut e1 = record_ci(1, 101, root_of(&e0), "prune-1");
+        let e2 = record_ci(2, 102, root_of(&e0), "prune-2");
         let key0 = dedup_key(&entry_input(&e0), &e0.attested_by);
         let key1 = dedup_key(&entry_input(&e1), &e1.attested_by);
         let key2 = dedup_key(&entry_input(&e2), &e2.attested_by);
@@ -3372,31 +3362,31 @@ mod tests {
             }
         }
         LOG.with(|l| {
-            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            let keys: Vec<u64> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
         });
         DEDUP.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
         });
         REVIEWER_COUNTS.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
         });
         ALLOWLIST.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
         });
         CONTROLLERS.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
@@ -3411,7 +3401,7 @@ mod tests {
             let _ = c.borrow_mut().set(genesis_checkpoint_bytes());
         });
         CERTIFIED.with(|l| {
-            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            let keys: Vec<u64> = l.borrow().keys().collect();
             clear_keys(keys, |k| {
                 l.borrow_mut().remove(&k);
             });
@@ -3441,7 +3431,7 @@ mod tests {
     }
 
     fn reviewer_count_of(p: &str) -> u64 {
-        REVIEWER_COUNTS.with(|m| m.borrow().get(p).unwrap_or(0))
+        REVIEWER_COUNTS.with(|m| m.borrow().get(&p.to_string()).unwrap_or(0))
     }
 
     fn assert_attest_panics(input: AttestationInput, caller: &str, needle: &str) {
@@ -3473,35 +3463,35 @@ mod tests {
         // slate (allowlist/controllers preserved: some tests seed them
         // before planting).
         LOG.with(|l| {
-            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            let keys: Vec<u64> = l.borrow().keys().collect();
             for k in keys {
                 l.borrow_mut().remove(&k);
             }
         });
         DEDUP.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             for k in keys {
                 l.borrow_mut().remove(&k);
             }
         });
         REVIEWER_COUNTS.with(|l| {
-            let keys: Vec<String> = l.borrow().iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<String> = l.borrow().keys().collect();
             for k in keys {
                 l.borrow_mut().remove(&k);
             }
         });
         let _ = CHECKPOINT.with(|c| c.borrow_mut().set(genesis_checkpoint_bytes()));
         CERTIFIED.with(|l| {
-            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            let keys: Vec<u64> = l.borrow().keys().collect();
             for k in keys {
                 l.borrow_mut().remove(&k);
             }
         });
         for (k, v) in entries {
-            LOG.with(|l| l.borrow_mut().insert(*k, v.clone()).expect("plant"));
+            LOG.with(|l| l.borrow_mut().insert(*k, v.clone()));
         }
-        ROOT.with(|r| r.borrow_mut().set(root.to_vec()).expect("plant root"));
-        COUNT.with(|c| c.borrow_mut().set(count).expect("plant count"));
+        ROOT.with(|r| r.borrow_mut().set(root.to_vec()));
+        COUNT.with(|c| c.borrow_mut().set(count));
     }
 
     #[test]
@@ -3568,10 +3558,10 @@ mod tests {
     #[test]
     fn attest_e2e_orphan_adoption_respects_quota() {
         let reviewer = sample().reviewer_principal.clone();
-        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true));
         let e0 = record_ci(0, 100, genesis_root(), "orphan-q");
         plant(&[(0, e0.clone())], root_of(&e0), 1);
-        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER).expect("quota"));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER));
         assert_attest_panics(with_ci("orphan-q"), &reviewer, "reviewer quota exceeded");
     }
 
@@ -3582,8 +3572,8 @@ mod tests {
         assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
         let key = dedup_key(&sample(), &reviewer);
         // Simulate trap between DEDUP promise and REVIEWER_COUNTS increment.
-        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_promise_value(0, 1)).expect("promise"));
-        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 0).expect("zero"));
+        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_promise_value(0, 1)));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 0));
         assert_eq!(attest_with_caller(sample(), &reviewer, 200), 0);
         assert_eq!(reviewer_count_of(&reviewer), 1, "healed exactly once");
         let packed = DEDUP.with(|d| d.borrow().get(&key)).unwrap();
@@ -3599,7 +3589,7 @@ mod tests {
         assert_eq!(attest_with_caller(sample(), &reviewer, 100), 0);
         let mut bad = get_attestation(0).unwrap();
         bad.score = "5/5".to_string();
-        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        LOG.with(|l| l.borrow_mut().insert(0, bad));
         assert_attest_panics(sample(), &reviewer, "failed revalidation");
     }
 
@@ -3616,7 +3606,7 @@ mod tests {
         let h = chain_hash(&genesis_root(), &bad.prev_hash, 0, &entry_input(&bad), 999, &bad.attested_by);
         bad.entry_hash = hex::encode(h);
         assert!(stored_entry_self_valid(0, &bad), "tamper is self-consistent by construction");
-        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        LOG.with(|l| l.borrow_mut().insert(0, bad));
         assert_attest_panics(sample(), &reviewer, "failed revalidation");
     }
 
@@ -3629,7 +3619,7 @@ mod tests {
         plant(&[(0, e0.clone())], root_of(&e0), 2);
         let mut sentinel = e0.clone();
         sentinel.log_index = u64::MAX;
-        LOG.with(|l| l.borrow_mut().insert(1, sentinel).expect("plant sentinel"));
+        LOG.with(|l| l.borrow_mut().insert(1, sentinel));
         assert!(get_attestation(1).is_none());
         assert!(is_corrupt_attestation(1));
         assert!(!is_corrupt_attestation(0));
@@ -3640,8 +3630,8 @@ mod tests {
     fn attest_e2e_quota_and_global_cap_trap() {
         reset_test_state();
         let reviewer = sample().reviewer_principal.clone();
-        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
-        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER).expect("quota"));
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), MAX_ATTESTATIONS_PER_REVIEWER));
         assert_attest_panics(sample(), &reviewer, "reviewer quota exceeded");
         assert_eq!(count(), 0);
     }
@@ -3649,7 +3639,7 @@ mod tests {
     #[test]
     fn attest_e2e_global_cap_trap() {
         let reviewer = sample().reviewer_principal.clone();
-        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true).expect("allow"));
+        ALLOWLIST.with(|a| a.borrow_mut().insert(reviewer.clone(), true));
         // F-45: reconciled tip at the cap — predecessor at MAX-2 chained
         // to the far entry at MAX-1, checkpoint at (MAX-1, pred_root),
         // ROOT = far root — so reconcile succeeds and the cap check fires.
@@ -3719,8 +3709,8 @@ mod tests {
         let f0 = record_ci(0, 999, genesis_root(), "fork-a");
         let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
         LOG.with(|l| {
-            l.borrow_mut().insert(0, f0.clone()).expect("forge0");
-            l.borrow_mut().insert(1, f1.clone()).expect("forge1");
+            l.borrow_mut().insert(0, f0.clone());
+            l.borrow_mut().insert(1, f1.clone());
         });
         assert!(stored_entry_self_valid(0, &f0), "forged genesis is self-consistent");
         assert_eq!(prev_root_for(0, false), None, "forged genesis mismatches certification");
@@ -3776,7 +3766,7 @@ mod tests {
         plant(&[(0, a0), (1, a1.clone()), (2, corrupt2)], root_of(&lost2), 3);
         assert!(!chain_certified(1), "ROOT naming lost corrupt entry fails closed pre-reconcile");
         assert!(reconcile_state().is_none(), "F-32: no ROOT tie, no corrupt-tail rewind");
-        assert_eq!(log_root(), root_of(&lost2), "ROOT must not be rewritten to the walked tip");
+        assert_eq!(log_root(), hex::encode(root_of(&lost2)), "ROOT must not be rewritten to the walked tip");
         assert_attest_panics(with_ci("ct-c"), &reviewer, "reconcile inconclusive");
     }
 
@@ -3863,9 +3853,9 @@ mod tests {
         let f1 = record_ci(1, 1000, root_of(&f0), "fork-b");
         let f2 = record_ci(2, 1001, root_of(&f1), "fork-c");
         LOG.with(|l| {
-            l.borrow_mut().insert(0, f0).expect("forge0");
-            l.borrow_mut().insert(1, f1.clone()).expect("forge1");
-            l.borrow_mut().insert(2, f2.clone()).expect("forge2");
+            l.borrow_mut().insert(0, f0);
+            l.borrow_mut().insert(1, f1.clone());
+            l.borrow_mut().insert(2, f2.clone());
         });
         assert!(stored_entry_self_valid(1, &f1), "fork predecessor is locally self-consistent");
         assert_eq!(prev_root_for(2, false), None, "F-55: fork predecessor has no trusted-anchor tie");
@@ -4116,8 +4106,8 @@ mod tests {
         // revalidated within one bounded walk — fails closed instead
         // of an O(n) recompute (outbox retries near the tip still ack).
         let key = dedup_key(&with_ci("deep"), &reviewer);
-        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
-        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
+        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251));
         // F-16: certified deep dedup re-acks O(1) (no permanent trap).
         assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 1_700_000_000), 0, "deep certified dedup must re-ack");
         assert_eq!(count(), 251);
@@ -4127,7 +4117,7 @@ mod tests {
         bad.score = "5/5".to_string();
         let h = chain_hash(&genesis_root(), &bad.prev_hash, 0, &entry_input(&bad), bad.timestamp, &bad.attested_by);
         bad.entry_hash = hex::encode(h);
-        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        LOG.with(|l| l.borrow_mut().insert(0, bad));
         assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
     }
 
@@ -4159,8 +4149,8 @@ mod tests {
         let bad1 = record_ci(1, 1001, root_of(&bad0), "long-1");
         assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));
         LOG.with(|l| {
-            l.borrow_mut().insert(0, bad0.clone()).expect("tamper0");
-            l.borrow_mut().insert(1, bad1).expect("tamper1");
+            l.borrow_mut().insert(0, bad0.clone());
+            l.borrow_mut().insert(1, bad1);
         });
         assert!(!dedup_entry_trusted(0, &bad0), "pair tamper must not ack on dedup");
         assert!(!verify_attestation(0, bad0.findings_hash.clone()));
@@ -4199,7 +4189,7 @@ mod tests {
         reset_test_state();
         assert!(derive_init_controllers(&[Principal::anonymous()]).is_err());
         assert!(set_controller_as(DEPLOYER, DEPLOYER, true).is_err(), "empty controller list: no stranger/deployer claim without init seeding");
-        assert!(set_controller_as(&reviewer, reviewer.clone(), true).is_err(), "first stranger cannot claim control");
+        assert!(set_controller_as(&reviewer, &reviewer, true).is_err(), "first stranger cannot claim control");
         // Seeded (init deployer) controller can add controllers.
         CONTROLLERS.with(|m| { let _ = m.borrow_mut().insert(DEPLOYER.to_string(), true); });
         assert!(set_controller_as(DEPLOYER, &reviewer, true).is_ok(), "seeded controller can add controllers");

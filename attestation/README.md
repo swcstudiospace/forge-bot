@@ -30,12 +30,11 @@ still fails verify closed until the next `attest`/`post_upgrade`
 reconciles COUNT/ROOT). Bounded `verify_attestation*_bounded`/`verify_attestation_range`
 windows prove canonical membership only when tied to consensus state
 (tip ROOT or checkpoint anchor, F-31/F-39) — an explicit caller-supplied
-end root alone never certifies a standalone window. F-51: non-tip
-windows are exact-root self-consistency only and must be composed by
-the caller as contiguous windows to a tip-tied final window (outbox
-`verify_chain`/`verify_first_window` under a stable snapshot), which
-verifies valid entries >200 behind the tip on a checkpoint-at-tip log;
-standalone `chain_window` still fails untied windows closed.
+end root alone never certifies a window. F-51: the caller composes
+contiguous windows up to the tip (outbox `verify_chain`/
+`verify_first_window` under a stable snapshot), which verifies valid
+entries >200 behind the tip on a checkpoint-at-tip log; an untied window
+fails closed.
 Build with `build-canister.sh` (`--locked`; it no longer sources host env files, F-48;
 it also refuses compiler/toolchain-redirection env such as `RUSTFLAGS`/`RUSTC_WRAPPER`/
 `RUSTUP_TOOLCHAIN`/`CARGO_BUILD_TARGET`/per-target linker vars and `.cargo/config`

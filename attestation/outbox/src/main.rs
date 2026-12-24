@@ -315,7 +315,7 @@ fn quarantine(data_dir: &Path, name: &str, lines: &[&str]) -> Result<()> {
 fn lossy_lines(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|b| *b == b'\n')
-        .map(|l| String::from_utf8_lossy(l).trim_end_matches('\r').into_owned())
+        .map(|l| String::from_utf8_lossy(l).trim_end_matches('\r').to_owned())
         .collect()
 }
 
@@ -741,7 +741,8 @@ fn acquire_lock_deadline(
                                     .map(|m| {
                                         (m.dev(), m.ino()) == (meta.dev(), meta.ino())
                                             && m.modified()
-                                                .and_then(|t| t.elapsed())
+                                                .ok()
+                                                .and_then(|t| t.elapsed().ok())
                                                 .map(|d| d.as_secs() > 60)
                                                 .unwrap_or(false)
                                     })
@@ -1015,7 +1016,8 @@ fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
                                     .map(|m| {
                                         (m.dev(), m.ino()) == (meta.dev(), meta.ino())
                                             && m.modified()
-                                                .and_then(|t| t.elapsed())
+                                                .ok()
+                                                .and_then(|t| t.elapsed().ok())
                                                 .map(|d| d.as_secs() > 60)
                                                 .unwrap_or(false)
                                     })
@@ -1623,7 +1625,10 @@ fn is_local_url(url: &str) -> bool {
     match url_host(url) {
         Some(h) => {
             h == "localhost"
-                || h.parse::<std::net::IpAddr>()
+                // `host_str` keeps the brackets around an IPv6 literal.
+                || h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
                     .map(|ip| ip.is_loopback())
                     .unwrap_or(false)
         }
@@ -1656,8 +1661,9 @@ fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
 /// make the snapshot (and the post-failure "still current" comparison in
 /// `verify_chain`) certify against a pair that never coexisted.
 async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u64, String)> {
+    // The canister's `(u64, String)` return is two candid values, not one record.
     let bytes = agent.query(canister, "chain_snapshot").call().await?;
-    let snap: (u64, String) = Decode!(bytes.as_slice(), (u64, String))?;
+    let snap = decode_chain_snapshot(&bytes)?;
     // F-3/F-8: do not bail Err on a corrupt tip — the canister snapshot
     // now reports the clean tip, and when the count still includes a
     // corrupt tip the windows below fail closed as Ok(false) (matching
@@ -1675,6 +1681,10 @@ async fn fetch_chain_snapshot(agent: &Agent, canister: &Principal) -> Result<(u6
 // intermediate windows failed forever when the checkpoint anchor
 // lagged beyond one bounded walk and no write was advancing it —
 // verify is read-only, so a quiescent long log was unverifiable.
+fn decode_chain_snapshot(reply: &[u8]) -> Result<(u64, String)> {
+    Ok(Decode!(reply, u64, String)?)
+}
+
 /// F-48: an intermediate window end root must come from a present,
 /// well-indexed record. Missing/corrupt (the canister hides corrupt
 /// records as `None`) fails closed as Err (inconclusive verify) —
@@ -1996,7 +2006,7 @@ async fn main() -> Result<()> {
             };
             // F-76/F-89: delivery identity for the reviewer pre-check.
             // A fetch failure is transient: bail without burning attempts.
-            let identity_principal = match agent.get_principal().await {
+            let identity_principal = match agent.get_principal() {
                 Ok(p) => p.to_text(),
                 Err(e) => {
                     eprintln!("flush: delivery identity unavailable ({e:#}); entries stay pending (no attempt burned)");
@@ -2660,6 +2670,13 @@ mod tests {
         assert!(lock.assert_held().is_err(), "stale holder must be fenced out");
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_snapshot_decodes_the_two_value_reply() {
+        // `chain_snapshot : () -> (nat64, text)` in forge-attestation.did.
+        let reply = Encode!(&3u64, &"ab").unwrap();
+        assert_eq!(decode_chain_snapshot(&reply).unwrap(), (3, "ab".to_string()));
     }
 
     #[test]
