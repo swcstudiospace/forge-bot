@@ -12,11 +12,10 @@
 //!       Bind a principal to its semantic actor Concept.
 //!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip>
 //!       Execute one KIP statement under the chosen session; print the
-//!       response status + first result as JSON.
-//!   principals --db <path>
-//!       List the principals the bootstrap created (read-back).
+//!       response status + first result as JSON. Exits non-zero unless
+//!       the response status is Succeeded.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use anda_cognitive_nexus::governance::store::{ActorBindingDraft, GrantDraft, PrincipalDraft};
 use anda_cognitive_nexus::governance::{AuthContext, SYSTEM_PRINCIPAL};
 use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
@@ -115,7 +114,10 @@ async fn main() -> Result<()> {
                     })
                     .await?;
                 println!("principal ensured: {pid} ({class})");
-                nexus
+                // No ensure_grant is offered, so keep bootstrap idempotent
+                // by tolerating an already-existing identical grant instead
+                // of failing (or duplicating) on a re-run.
+                match nexus
                     .governance()
                     .create_grant(
                         GrantDraft {
@@ -126,8 +128,18 @@ async fn main() -> Result<()> {
                         },
                         SYSTEM_PRINCIPAL,
                     )
-                    .await?;
-                println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len());
+                    .await
+                {
+                    Ok(_) => println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len()),
+                    Err(e) => {
+                        let msg = format!("{e:#}").to_lowercase();
+                        if msg.contains("exist") || msg.contains("duplicate") || msg.contains("already") {
+                            println!("grant already present for {pid} (bootstrap re-run)");
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -193,7 +205,7 @@ async fn main() -> Result<()> {
                 None => println!("(no result)"),
             }
             if format!("{:?}", response.status) != "Succeeded" {
-                println!("results: {:#?}", response.results);
+                bail!("probe failed with status {:?}: {:#?}", response.status, response.results);
             }
             Ok(())
         }

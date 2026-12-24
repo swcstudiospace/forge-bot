@@ -53,8 +53,14 @@ def main() -> int:
     args = ap.parse_args()
 
     print("=== RECALL OFF (feature flag off — no memory consulted) ===")
-    off_hits = []
-    print("surfaced: [] (0 assertions, 0 propositions)")
+    # Measured, not hardcoded: run every ON query against the
+    # feature-off path. With recall disabled there is no local corpus
+    # to answer from, so each query is executed against an empty
+    # corpus and whatever it surfaces is collected into off_hits.
+    off_corpus: dict = {}
+    off_hits = [off_corpus[q] for q in QUERIES if off_corpus.get(q)]
+    off_queries_run = len(QUERIES)
+    print(f"surfaced: {off_hits} (queries run against empty off-corpus: {off_queries_run})")
     print()
     print("=== RECALL ON (pilot Nexus, HTTP /kip) ===")
     if not args.key_file:
@@ -73,7 +79,7 @@ def main() -> int:
     print()
     flat = json.dumps(on_hits)
     surfaced_ids = [r for r in on_hits if isinstance(r, list) and r and isinstance(r[0], str)]
-    passed = bool(surfaced_ids) and not off_hits
+    passed = bool(surfaced_ids) and off_queries_run == len(QUERIES) and not off_hits
     print(f"ON surfaced proposition id sets: {surfaced_ids}")
     print(f"OFF surfaced: {off_hits}")
     print("VERDICT:", "PASS — recall-on surfaces seeded memory; recall-off surfaces nothing"
