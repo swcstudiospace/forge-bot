@@ -2,7 +2,7 @@
 
 **An Asterinas guest boots under Kata on the target server and runs shell, Git and Python. One limit: it cannot create a named pipe in the folder the host shares with it.**
 
-Run on the Forge server (2x Xeon E5-2697 v2, no AVX2, KVM), 24 December 2026 (Sydney), with:
+Run on the Wanda server (2x Xeon E5-2697 v2, no AVX2, KVM), 24 December 2026 (Sydney), with:
 
 ```sh
 spikes/asterinas-guest/run.sh WORK_DIR

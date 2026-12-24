@@ -44,7 +44,7 @@
 #       that tree's bunfig.toml (`preload` is code execution) and .env.
 #     (4)'s guard and (5) are the deliberate deviations from agent-swarm's
 #     literal caller shape.
-# Forge hardening over the organisation template (do not revert on sync):
+# Wanda hardening over the organisation template (do not revert on sync):
 # downloads are HTTPS-only with time and size limits, the omp binary is
 # verified here against a pinned sha256 instead of running a remote install
 # script, and inline Python runs isolated (-I) so the PR tree cannot shadow
