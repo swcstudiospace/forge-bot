@@ -10,13 +10,20 @@
 #      Recommended funding: 3 ICP (creation converts ~2 ICP via CMC at
 #      deploy time; the rest stays as the identity's operating float).
 #   2. OVE_PRINCIPAL is set to Ove's ICP principal (D3: sole controller).
+#   2b. Install path: canister install_code requires a CONTROLLER, and
+#      Forge is deliberately not one (D3) — so the wasm is installed
+#      either as an icp-cli identity holding Ove's key
+#      (OVE_IDENTITY=<name>; verified pre-spend to match OVE_PRINCIPAL)
+#      or, when OVE_IDENTITY is unset, by Ove himself afterwards from
+#      the handoff commands this script prints. Forge never installs.
 #
 # What it does:
 #   - Verifies the ledger balance of Forge's account ON THE LEDGER
 #     CANISTER (ground truth, not a local derivation).
 #   - Creates the canister on mainnet with --with-icp conversion,
 #     controller = OVE_PRINCIPAL ONLY (Forge is never a controller, D3).
-#   - Installs the W1-built wasm, smoke-tests count() + log_root().
+#   - Installs the W1-built wasm as Ove (see 2b), smoke-tests
+#     count() + log_root().
 #   - Prints the canister id. Shadow/witness mode per D4: nothing in
 #     Forge gates on this canister during the pilot.
 #
@@ -89,7 +96,9 @@ fi
 # after `create --with-icp 2` this runs too late to prevent the ~2 ICP
 # conversion spend — it prevents installing into a wrongly-controlled
 # canister (callers delete it best-effort and abort). The pre-spend
-# guard is the --help check at the create site below.
+# guard at the create site below is stronger than a --help check: it
+# pins the icp-cli build and requires an explicit attestation that
+# that build's --controller is sole-controller, before any spend.
 verify_sole_controller() {
   local status controllers
   status=$("$ICP_CLI" canister status --network ic "$CANISTER_ID")
@@ -124,6 +133,25 @@ if [ "$ACTUAL" != "$FORGE_PRINCIPAL" ]; then
 fi
 echo "identity ok: $ACTUAL"
 
+# If install will run via a local Ove identity, prove NOW (pre-spend)
+# that it exists and matches OVE_PRINCIPAL — discovering a mismatch
+# after create would strand a canister nobody here can install into.
+# Restore forge-mainnet immediately: create/CMC conversion spends
+# Forge's ICP, so the paying caller must be Forge again.
+if [ -n "${OVE_IDENTITY:-}" ]; then
+  if ! "$ICP_CLI" identity default "$OVE_IDENTITY" >/dev/null 2>&1; then
+    echo "REFUSED: OVE_IDENTITY '$OVE_IDENTITY' is not an available icp-cli identity; install_code needs the sole controller (or unset OVE_IDENTITY for the Ove handoff path)." >&2
+    exit 2
+  fi
+  OVE_ACTUAL=$("$ICP_CLI" identity principal)
+  "$ICP_CLI" identity default forge-mainnet >/dev/null
+  if [ "$OVE_ACTUAL" != "$OVE_PRINCIPAL" ]; then
+    echo "REFUSED: OVE_IDENTITY principal $OVE_ACTUAL != OVE_PRINCIPAL; install_code would be rejected by the sole controller." >&2
+    exit 2
+  fi
+  echo "installer identity ok: $OVE_IDENTITY ($OVE_ACTUAL)"
+fi
+
 # Ledger balance of the legacy account, queried on-canister.
 VEC=$(echo "$FORGE_ACCOUNT" | sed 's/../0x&;/g' | sed 's/;$//' | tr ';' ' ')
 if ! BALANCE_RAW="$("$ICP_CLI" canister call --network ic "$LEDGER" account_balance \
@@ -137,7 +165,7 @@ if [ "$N_MATCHES" != "1" ]; then
   echo "REFUSED: expected exactly one 'e8s = N' amount in ledger reply, got $N_MATCHES." >&2
   exit 3
 fi
-E8S=$(printf '%s\n' "$BALANCE_RAW" | grep -oE 'e8s = [0-9_]+' | grep -oE '[0-9_]+' | tr -d '_')
+E8S=$(printf '%s\n' "$BALANCE_RAW" | grep -oE 'e8s = [0-9_]+' | sed -E 's/^e8s = //' | tr -d '_')
 case $E8S in
   ''|*[!0-9]*) echo "REFUSED: could not parse a numeric e8s balance from ledger reply." >&2; exit 3 ;;
 esac
@@ -149,10 +177,17 @@ fi
 
 # Build the wasm fresh from this tree, then create + install.
 ./build-canister.sh
-# Pre-spend guard: refuse BEFORE `create --with-icp 2` spends ~2 ICP if
-# this icp-cli build does not honour --controller (e.g. would silently
-# add the Forge caller as a controller). Post-create verification can
-# only prevent install, not the spend.
+# Pre-spend guard: refuse BEFORE `create --with-icp 2` spends ~2 ICP
+# unless this icp-cli build's --controller semantics are established.
+# Presence of --controller in --help alone does NOT establish that:
+# a build could list the flag yet add Ove ALONGSIDE the Forge caller
+# instead of making him sole controller, and post-create verification
+# can only prevent install, not recover the spend. So require, before
+# any spend: (a) both flags present in help, (b) the pinned build
+# (1.11.0, the version this deployment was prepared against), and
+# (c) an explicit operator attestation, for that exact version,
+# that its --controller replaces (not supplements) the caller —
+# verified against that version's docs/source, not its --help.
 CREATE_HELP=$("$ICP_CLI" canister create --help 2>&1 || true)
 for need_flag in --controller --with-icp; do
   case $CREATE_HELP in
@@ -160,6 +195,15 @@ for need_flag in --controller --with-icp; do
     *) echo "REFUSED: icp-cli canister create lacks $need_flag support; refusing to spend ~2 ICP on an unverifiable create." >&2; exit 4 ;;
   esac
 done
+ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
+case $ICP_VERSION in
+  *1.11.0*) ;;
+  *) echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4 ;;
+esac
+if [ "${ICP_CONTROLLER_SOLE_VERIFIED:-}" != "1" ]; then
+  echo "REFUSED: set ICP_CONTROLLER_SOLE_VERIFIED=1 to attest you verified icp-cli 1.11.0 treats --controller as the SOLE controller (replacing, not supplementing, the Forge caller) in its docs/source for 1.11.0. --help presence does not prove this and post-create verification is too late to prevent the ~2 ICP spend." >&2
+  exit 4
+fi
 # Create detached so install targets the verified new canister id, never a
 # name-resolved (possibly pre-existing, differently-controlled) canister.
 # No `|| true`: under set -e a failed create aborts here.
@@ -174,8 +218,26 @@ if [ -z "${CANISTER_ID:-}" ]; then
 fi
 echo "created canister: $CANISTER_ID"
 if ! verify_sole_controller; then abort_unverified_controller; fi
+# install_code requires a controller; forge-mainnet deliberately is
+# not one (D3), so installing as Forge would always be rejected.
+# Install as Ove (local OVE_IDENTITY, pre-verified above), or hand off.
+if [ -z "${OVE_IDENTITY:-}" ]; then
+  echo "CREATED + sole-controller-verified canister $CANISTER_ID (not yet installed)."
+  echo "Ove (sole controller) installs the wasm from his own custody:"
+  echo "  icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install"
+  echo "Then smoke-test: icp canister call --network ic $CANISTER_ID count '()' and log_root '()', and record $CANISTER_ID in the W3 receipt."
+  exit 0
+fi
+"$ICP_CLI" identity default "$OVE_IDENTITY" >/dev/null
+INSTALLER=$("$ICP_CLI" identity principal)
+if [ "$INSTALLER" != "$OVE_PRINCIPAL" ]; then
+  "$ICP_CLI" identity default forge-mainnet >/dev/null
+  echo "REFUSED: installer identity principal $INSTALLER != OVE_PRINCIPAL. Canister $CANISTER_ID is verified sole-Ove and left intact; Ove installs from his own custody with: icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install" >&2
+  exit 4
+fi
 "$ICP_CLI" canister install --network ic "$CANISTER_ID" \
   --wasm forge-attestation.wasm --mode install
+"$ICP_CLI" identity default forge-mainnet >/dev/null
 if ! verify_sole_controller; then abort_unverified_controller; fi
 
 echo "--- smoke test ---"

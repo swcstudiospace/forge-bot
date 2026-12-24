@@ -16,6 +16,35 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # instead of destroying the existing pilot DB at $D and then failing.
 [ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host or set FORGE_NEXUS_HOST)" >&2; exit 1; }
 [ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
+# $D sanity guard BEFORE any destructive step (the rm -rf at the wipe
+# below): D is env-overridable via FORGE_NEXUS_DB, and a mistyped
+# override (/, $HOME, the repo/script directory, a system directory, a
+# relative path) would otherwise be recursively deleted. Canonicalise
+# (resolving //, trailing /, and ..) when realpath is available, then
+# refuse empty/non-absolute paths, system/home/repo directories,
+# paths inside or an ancestor of the script/repo or $HOME, and an
+# existing non-directory. The default $HOME/forge-icp-nexus/db, and a
+# not-yet-existing override path, pass (bootstrap creates it).
+if [ -n "$D" ] && command -v realpath >/dev/null 2>&1; then D=$(realpath -m "$D"); fi
+case $D in
+  /*) ;;
+  *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
+esac
+case $D in
+  /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|"$HOME"|"$SCRIPT_DIR"|"$(dirname "$SCRIPT_DIR")")
+    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is a system, home, or repo/script directory, not a pilot DB path" >&2; exit 1 ;;
+  "$SCRIPT_DIR"/*)
+    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside the script/repo directory $SCRIPT_DIR" >&2; exit 1 ;;
+esac
+case $SCRIPT_DIR in
+  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the script/repo directory $SCRIPT_DIR (rm -rf would delete it)" >&2; exit 1 ;;
+esac
+case $HOME in
+  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of \$HOME (rm -rf would delete it)" >&2; exit 1 ;;
+esac
+if [ -e "$D" ] && [ ! -d "$D" ]; then
+  echo "ERROR: FORGE_NEXUS_DB=$D exists and is not a directory" >&2; exit 1
+fi
 mkdir -p "$(dirname "$D")" "$(dirname "$LOG")"
 exec > >(tee "$LOG") 2>&1
 
