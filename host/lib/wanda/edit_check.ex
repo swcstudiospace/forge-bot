@@ -15,6 +15,9 @@ defmodule Wanda.EditCheck do
   # Each check starts a core of its own, under QEMU on some machines, and one reply may hold over
   # a hundred edits.
   @max_running 8
+  # Time kept back from the slot wait so a reply already on its way is not
+  # lost to a zero timeout when the slot was taken at the deadline.
+  @grace_ms 1_000
 
   @type span :: {non_neg_integer(), non_neg_integer()}
   @type refusal :: {reason :: String.t(), edit :: non_neg_integer(), line :: non_neg_integer()}
@@ -33,7 +36,7 @@ defmodule Wanda.EditCheck do
     else
       deadline = System.monotonic_time(:millisecond) + @timeout
 
-      case take_slot(deadline, 1) do
+      case take_slot(deadline - @grace_ms, 1) do
         nil ->
           {:error, :timeout}
 

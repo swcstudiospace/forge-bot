@@ -65,33 +65,48 @@ defmodule Wanda.Policy do
     lock = {__MODULE__, :report}
 
     # Serialize the read-modify-write: without it concurrent turns both log the same problem.
-    if :global.set_lock(lock, [node()], 5_000) do
+    # The lock is only for the bookkeeping: it is let go before any logging,
+    # so IO under it cannot stall other reporters, and if it is not got the
+    # dedup is still recorded (best effort) so the next turn is not a storm.
+    locked =
       try do
-        key = {__MODULE__, :reported}
-        reported = :persistent_term.get(key, %{})
+        :global.set_lock(lock, [node()], 5_000)
+      catch
+        :exit, _reason -> false
+      end
 
-        for {level, message} <- problems -- Map.get(reported, source, []),
-            do: Logger.log(level, message)
+    try do
+      key = {__MODULE__, :reported}
+      reported = :persistent_term.get(key, %{})
+      fresh = problems -- Map.get(reported, source, [])
 
-        # A healthy source keeps no entry: storing `[]` for every distinct source would
-        # fill the bound with silence and reset it, re-logging staying problems.
-        reported =
-          cond do
-            problems == [] ->
-              Map.delete(reported, source)
+      # A healthy source keeps no entry: storing `[]` for every distinct source would
+      # fill the bound with silence and reset it, re-logging staying problems.
+      reported =
+        cond do
+          problems == [] ->
+            Map.delete(reported, source)
 
-            map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
-              %{source => problems}
+          map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
+            %{source => problems}
 
-            true ->
-              Map.put(reported, source, problems)
-          end
+          true ->
+            Map.put(reported, source, problems)
+        end
 
-        :persistent_term.put(key, reported)
-      after
-        :global.del_lock(lock, [node()])
+      :persistent_term.put(key, reported)
+      if locked, do: Enum.each(fresh, fn {level, message} -> Logger.log(level, message) end)
+    after
+      if locked do
+        try do
+          :global.del_lock(lock, [node()])
+        catch
+          :exit, _reason -> :ok
+        end
       end
     end
+
+    :ok
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)

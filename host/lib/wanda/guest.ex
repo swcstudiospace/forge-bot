@@ -484,13 +484,17 @@ defmodule Wanda.Guest do
     # A timer that already fired leaves its message queued behind this frame; drop it
     # here so a stale `{:silent, id}` is never handled as a live probe (the `handle_info`
     # clause for a live probe also pins the id, and a catch-all takes any that remain).
+    drain_silent(id)
+
+    %{state | probe: nil}
+  end
+
+  defp drain_silent(id) do
     receive do
-      {:silent, ^id} -> :ok
+      {:silent, ^id} -> drain_silent(id)
     after
       0 -> :ok
     end
-
-    %{state | probe: nil}
   end
 
   defp heard(state, _id), do: state

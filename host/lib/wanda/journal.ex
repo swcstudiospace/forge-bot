@@ -169,10 +169,15 @@ defmodule Wanda.Journal do
           # The length is sound: the payload is not all there, or it is damaged and
           # only the last frame can be one a crash left that way.
           {true, :error, :error} ->
-            if byte_size(rest) < size do
+            # Torn only if the payload never fully arrived, or what is there is
+            # zero fill a crash left: a complete-size payload whose CRC fails
+            # is corruption, not a cut write, and must not be silently dropped.
+            if byte_size(rest) < size or
+                 (zeros?(binary_part(rest, 0, size)) and
+                    zeros?(binary_part(rest, size, byte_size(rest) - size))) do
               {:ok, Enum.reverse(commits), at}
             else
-              torn(binary_part(rest, size, byte_size(rest) - size), at, commits)
+              {:error, :corrupt}
             end
 
           _neither ->
@@ -235,11 +240,6 @@ defmodule Wanda.Journal do
     crc = <<:erlang.crc32(<<size::32>>)::32>>
     seen = min(byte_size(rest), 4)
     binary_part(crc, 0, seen) == binary_part(rest, 0, seen)
-  end
-
-  # Only the last frame can be one that a crash left half written.
-  defp torn(behind, at, commits) do
-    if zeros?(behind), do: {:ok, Enum.reverse(commits), at}, else: {:error, :corrupt}
   end
 
   # Commits are numbered without a gap, so that none can be lost or repeated unnoticed.

@@ -20,9 +20,10 @@ defmodule Wanda.Executor.Guest.Shown do
   """
   @spec normalize(String.t()) :: String.t()
   def normalize(path) do
+    # A backslash is a name character on the guest, not a separator: folding
+    # it to `/` would conflate two distinct files.
     names =
       path
-      |> String.replace("\\", "/")
       |> String.split("/")
       |> Enum.reduce([], fn
         name, names when name in ["", "."] -> names

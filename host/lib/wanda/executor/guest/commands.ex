@@ -284,7 +284,8 @@ defmodule Wanda.Executor.Guest.Commands do
   defp answers?("job_wait", %{"state" => state} = result) when is_binary(state) do
     (not is_map_key(result, "more") or is_boolean(result["more"])) and
       Enum.all?(["stdout_next", "stderr_next", "stdout_lost", "stderr_lost"], fn key ->
-        not is_map_key(result, key) or is_integer(result[key])
+        not is_map_key(result, key) or
+          (is_integer(result[key]) and result[key] >= 0)
       end)
   end
 

@@ -26,7 +26,7 @@ defmodule Wanda.Recovery do
 
     for session <- sessions(config.root), interrupted?(config, session, now) do
       start(config, session)
-      Process.sleep(config.recover_every_ms)
+      Process.sleep(config.recover_every_ms || 0)
     end
 
     :ok

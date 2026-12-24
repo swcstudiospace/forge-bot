@@ -85,7 +85,7 @@ defmodule Wanda.JournalTest do
              binary_part(whole, 0, 5) <> binary_part(whole, 0, 9)
   end
 
-  test "a damaged last frame is cut and kept aside", context do
+  test "a complete last frame with a damaged payload is corrupt, not cut", context do
     context |> written(2) |> Journal.close()
     file = Journal.path(context.dir)
     whole = File.read!(file)
@@ -97,10 +97,10 @@ defmodule Wanda.JournalTest do
     damaged = head <> <<Bitwise.bxor(byte, 1)>>
     File.write!(file, kept <> damaged)
 
-    assert {:ok, _journal, commits} = Journal.open(context.dir, context.lease)
-    assert numbers(commits) == [1]
-    assert File.read!(file) == kept
-    assert File.read!(torn(context.dir)) == damaged
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    assert Journal.read(context.dir) == {:error, :corrupt}
+    assert File.read!(file) == kept <> damaged
+    refute File.exists?(torn(context.dir))
   end
 
   test "zeros after the last frame are removed", context do

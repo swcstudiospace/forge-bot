@@ -122,7 +122,8 @@ defmodule Wanda.Executor.Guest.Files do
   @doc "Writes a whole file: a new one, or one whose every line the model has been shown."
   def write(%{"path" => path, "content" => new}, versions, opts)
       when is_binary(path) and is_binary(new) do
-    with :ok <- fits(new) do
+    with :ok <- outside_git(path),
+         :ok <- fits(new) do
       case request(opts, "stat", %{"path" => path}) do
         {:error, "not_found: " <> _} -> put(opts, path, new, "absent")
         {:ok, _there} -> write_over(opts, path, new, versions)
@@ -168,6 +169,7 @@ defmodule Wanda.Executor.Guest.Files do
     fields = %{"path" => path, "data_b64" => Base.encode64(data), "expect_hash" => expected}
 
     with :ok <- outside_git(path),
+         :ok <- no_link(opts, path),
          {:ok, %{"hash" => hash}} <- request(opts, "write", fields) do
       total = length(Text.lines(data))
 
@@ -446,7 +448,10 @@ defmodule Wanda.Executor.Guest.Files do
   defp unchecked(_failure), do: {:error, "the edit could not be checked, so nothing was changed"}
 
   defp whole(opts, path) do
-    with {:ok, data, result} <- fetch(opts, path, %{"limit" => @edit_bytes}),
+    # Checked before the file is read, not only at the write in `put/4`: an
+    # edit of `.git/...` is refused however it is spelled, before any read.
+    with :ok <- outside_git(path),
+         {:ok, data, result} <- fetch(opts, path, %{"limit" => @edit_bytes}),
          true <- result["eof"] || {:error, "the file is too large to edit"},
          :ok <- readable(data, false) do
       {:ok, data, result}
@@ -464,6 +469,28 @@ defmodule Wanda.Executor.Guest.Files do
       error ->
         error
     end
+  end
+
+  # A component that is a link is not written through: `link -> .git` would
+  # otherwise reach `.git` under a name the spelling check above passes.
+  # Only a stat that says `link` blocks; anything else (absent, unreadable)
+  # is left for the write itself to refuse.
+  defp no_link(opts, path) do
+    prefixes =
+      path
+      |> Shown.normalize()
+      |> String.split("/")
+      |> Enum.scan("", fn name, _seen -> name end)
+      |> Enum.with_index(1)
+      |> Enum.map(fn {_name, count} ->
+        path |> Shown.normalize() |> String.split("/") |> Enum.take(count) |> Enum.join("/")
+      end)
+
+    if Enum.any?(prefixes, fn prefix ->
+         match?({:ok, %{"kind" => "link"}}, request(opts, "stat", %{"path" => prefix}))
+       end),
+       do: {:error, "the path is a link: write what it names"},
+       else: :ok
   end
 
   # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary

@@ -37,19 +37,33 @@ defmodule Wanda.Policy.JsonFile do
     # opens and `{:error, reason}` when it does not, so the reader's result is
     # unwrapped one level.
     reader = fn fd ->
+      # Stat the open fd, not the path: a path re-stat after the read proves
+      # nothing about the file that was read if it was swapped meanwhile.
+      info = fd_info(fd)
+
       case IO.binread(fd, @max_bytes + 1) do
-        text when is_binary(text) -> {:read, text, File.stat(path)}
+        text when is_binary(text) -> {:read, text, info}
+        :eof -> {:read, "", info}
         other -> other
       end
     end
 
     case File.open(path, [:read, :binary], reader) do
       {:ok, {:read, text, _stat}} when byte_size(text) > @max_bytes -> {:error, :too_large}
-      {:ok, {:read, text, {:ok, %File.Stat{type: :regular}}}} -> {:ok, text}
+      {:ok, {:read, text, :regular}} -> {:ok, text}
       {:ok, {:read, _text, _stat}} -> {:error, :malformed}
       {:ok, :eof} -> {:ok, ""}
       {:ok, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # The type of the file behind `fd`: element 3 of the `:file_info` record
+  # (`size, type, ...`), `:other` when it cannot be told.
+  defp fd_info(fd) do
+    case :file.read_file_info(fd) do
+      {:ok, info} -> elem(info, 2)
+      _other -> :other
     end
   end
 
