@@ -143,14 +143,16 @@ struct OutboxEntry {
 const MAX_DELIVERY_ATTEMPTS: u64 = 3;
 
 /// F-89: only permanent failures (a verdict that can never encode) may
-/// quarantine an entry immediately. Transient failures — replica/network
-/// delivery errors, allowlist traps — are fixable by retrying with the
-/// cause fixed, so they burn no attempts and never quarantine; flush
-/// stops to preserve seq order. F-30: per-entry poison failures (an
+/// quarantine an entry immediately. F-30: per-entry poison failures (an
 /// undecodable `attest` response, a reviewer/identity mismatch) are
-/// `Counted` instead: each burns one attempt, flush continues to later
+/// `Counted`: each burns one attempt, flush continues to later
 /// seqs, and after `MAX_DELIVERY_ATTEMPTS` the entry is quarantined
 /// (recoverable via `reset`) rather than wedging the queue forever.
+/// F-52: delivery errors are also `Counted` (see
+/// `classify_delivery_error`): each burns one attempt and flush stops
+/// to preserve seq order until the cap, then the quarantined entry is
+/// skipped so a persistent canister rejection (e.g. never allowlisted)
+/// cannot block every later verdict forever.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FailureKind {
     Transient,
@@ -166,10 +168,16 @@ fn classify_delivery_error(_msg: &str) -> FailureKind {
     // and substring matching it would permanently quarantine a
     // deliverable verdict. Permanent classification requires a locally
     // verified cause — the only such path is the local encode failure
-    // in `flush`, which records Permanent directly. All delivery
-    // errors are therefore Transient here: no attempt burned, entry
-    // stays pending for a later flush.
-    FailureKind::Transient
+    // in `flush`, which records Permanent directly.
+    // F-52: classifying every delivery error Transient never burns an
+    // attempt, so a persistent canister rejection (e.g. "reviewer is
+    // not on the allowlist") stalls flush at the head of the queue
+    // indefinitely and blocks every later verdict. Counted bounds the
+    // harm of untrusted text: each flush burns one attempt (flush stops
+    // to preserve seq order meanwhile), and at `MAX_DELIVERY_ATTEMPTS`
+    // the entry is quarantined — visible and recoverable via `reset`
+    // once the cause is fixed — and skipped so later seqs proceed.
+    FailureKind::Counted
 }
 
 /// F-76/F-89: record one failed delivery attempt; returns true iff the
@@ -400,7 +408,7 @@ impl Drop for OutboxLock {
             if !ours {
                 // F-44/F-45: only unlink trash when the restore hard-link
                 // succeeded (path absent). If hard_link failed because a
-                // successor now owns &lt;path&gt;, trash is that successor's sole
+                // successor now owns <path>, trash is that successor's sole
                 // link — leave it (its assert_held will fence it out) rather
                 // than deleting the successor's lock file.
                 if std::fs::hard_link(&trash, &self.path).is_ok() {
@@ -1606,10 +1614,12 @@ async fn main() -> Result<()> {
                         }
                     },
                     Err(e) => {
-                        // F-89: transient (incl. allowlist trap) — no attempt burned.
+                        // F-52: Counted — burns one attempt per flush; flush
+                        // stops to preserve order until quarantined at the
+                        // cap, then continues to later seqs (reset recovers it).
                         failed += 1;
                         let quarantined = record_delivery_failure(&mut entries[idx], classify_delivery_error(&e.to_string()));
-                        eprintln!("flush: seq={seq} delivery failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
+                        eprintln!("flush: seq={seq} delivery failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order unless quarantined (F-41/F-52)", entries[idx].attempts);
                         if quarantined {
                             continue;
                         }
@@ -1936,17 +1946,29 @@ mod tests {
     }
 
     #[test]
-    fn transient_failures_never_quarantine() {
-        // F-89: only permanent failures quarantine; delivery errors are transient.
-        assert_eq!(classify_delivery_error("attest: reviewer is not on the allowlist"), FailureKind::Transient);
-        // F-11: identity mismatch is transient/fixable, never quarantining.
-        assert_eq!(classify_delivery_error("attest: caller is not the reviewer principal"), FailureKind::Transient);
-        // F-7: quota/cap/invalid-input substrings in an untrusted error
-        // string never classify Permanent (would quarantine forever).
-        assert_eq!(classify_delivery_error("attest: reviewer quota exceeded (10000 entries)"), FailureKind::Transient);
-        assert_eq!(classify_delivery_error("attest: global attestation cap reached"), FailureKind::Transient);
-        assert_eq!(classify_delivery_error("attest: invalid input: x"), FailureKind::Transient);
-        assert_eq!(classify_delivery_error("replica error page: attest: reviewer quota exceeded"), FailureKind::Transient);
+    fn delivery_errors_burn_attempts_and_quarantine() {
+        // F-52: delivery errors are Counted (never Permanent from untrusted
+        // text, F-7) — a persistent rejection (e.g. never allowlisted)
+        // burns one attempt per flush and quarantines at the cap instead
+        // of stalling the head of the queue forever; `reset` recovers it.
+        for msg in [
+            "attest: reviewer is not on the allowlist",
+            "attest: caller is not the reviewer principal",
+            "attest: reviewer quota exceeded (10000 entries)",
+            "attest: global attestation cap reached",
+            "attest: invalid input: x",
+            "replica error page: attest: reviewer quota exceeded",
+        ] {
+            assert_eq!(classify_delivery_error(msg), FailureKind::Counted, "{msg}");
+        }
+        let mut blocked = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        let kind = classify_delivery_error("attest: reviewer is not on the allowlist");
+        assert!(!record_delivery_failure(&mut blocked, kind));
+        assert!(!record_delivery_failure(&mut blocked, kind));
+        assert!(record_delivery_failure(&mut blocked, kind), "quarantined at cap, later seqs unblocked");
+        assert_eq!((blocked.attempts, blocked.status.as_str()), (MAX_DELIVERY_ATTEMPTS, "quarantined"));
+        assert!(reset_entry(&mut blocked));
+        assert_eq!((blocked.attempts, blocked.status.as_str()), (0, "pending"));
         // F-34: recovered spill/claim entries are forced pending.
         let mut recovered = OutboxEntry { seq: 9, status: "acked".to_string(), verdict: sample(), log_index: Some(3), attempts: 2 };
         force_pending(&mut recovered);

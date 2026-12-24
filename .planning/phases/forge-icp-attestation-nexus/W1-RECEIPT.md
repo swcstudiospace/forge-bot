@@ -80,9 +80,14 @@ be540fa556401f70d274904bb1c4cb1fdae1b44b), #3 synthetic drill fixture (4/5).
 
 ## W1 exit proof
 
-Canister answers on the local replica ✓ · drill on three verdicts receipted ✓ ·
-cargo tests green ✓. Full drill transcript: drill.log in the programme stage
-dir on the Muse VM (~/workspace/programmes/forge-icp-attestation-nexus/stage/).
+**NOT receipted at this HEAD (F-51).** The drill above ran against pre-fix
+code (before the allowlist gate and the `init` change) and is stale for
+the code in this PR; a fresh-install re-drill at this HEAD was not
+executed, so "drill on three verdicts receipted" must not be read as a
+W1 exit proof here. Re-run the corrected flow in the errata above on a
+fresh local replica and re-receipt before claiming W1 exit. Historical
+pre-fix drill transcript only: drill.log in the programme stage dir on
+the Muse VM (~/workspace/programmes/forge-icp-attestation-nexus/stage/).
 
 Replica lifecycle note: the PocketIC network runs detached on Texas; stop with
 `icp network stop local` from attestation/. State (canister + entries) lives in

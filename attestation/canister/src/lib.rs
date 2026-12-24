@@ -733,7 +733,8 @@ fn advance_checkpoint(up_to: u64) {
 /// Inch the checkpoint toward `up_to` by at most one bounded
 /// `MAX_SCAN_PER_CALL` window per call (F-42). Looping here recomputed
 /// the whole log in a single `attest`/`reconcile_state`/`post_upgrade`
-/// update when the anchor lagged or fell back to genesis,\n/// trapping on long logs. Repeated update calls each advance one
+/// update when the anchor lagged or fell back to genesis,
+/// trapping on long logs. Repeated update calls each advance one
 /// further window until the anchor passes `up_to` or stops making
 /// progress (broken/missing entry); callers fail closed meanwhile.
 fn advance_checkpoint_toward(up_to: u64) {
