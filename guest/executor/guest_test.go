@@ -110,28 +110,37 @@ func TestOnlyAHeldGuestIsCleared(t *testing.T) {
 	}
 }
 
-func TestAGuestIsClearedUntilNothingElseIsLeft(t *testing.T) {
+func TestEveryProcessIsStoppedBeforeAnyIsKilled(t *testing.T) {
 	running := []process{{1, holding, "S"}, {7, "sh\x00", "S"}, {8, "wanda-executor\x00", "R"}}
 	proc, procs := fakeGuest(t, "0::/\n", running)
-	var killed []int
-	// What is killed leaves the list, and the first to go has started one more.
+	type sending struct {
+		pid    int
+		signal syscall.Signal
+	}
+	var sent []sending
+	listed := []int{1, 7, 8}
+	// The first to be stopped has started one more, which is stopped in turn before either is killed.
 	err := clearGuest(proc, procs, 8, func(pid int, signal syscall.Signal) error {
-		killed = append(killed, pid)
-		left := "1\n8\n"
-		if pid == 7 {
-			left = "1\n8\n9\n"
+		sent = append(sent, sending{pid, signal})
+		switch {
+		case signal == syscall.SIGSTOP && pid == 7:
+			listed = append(listed, 9)
 			started := filepath.Join(proc, "9")
 			if err := errors.Join(os.Mkdir(started, 0o700), os.WriteFile(filepath.Join(started, "stat"), []byte("9 (sh) R 1"), 0o600)); err != nil {
 				t.Fatal(err)
 			}
+		case signal == syscall.SIGKILL:
+			listed = slices.DeleteFunc(listed, func(p int) bool { return p == pid })
 		}
-		if signal != syscall.SIGKILL {
-			t.Errorf("sent %v", signal)
+		var words strings.Builder
+		for _, p := range listed {
+			fmt.Fprintln(&words, p)
 		}
-		return os.WriteFile(procs, []byte(left), 0o600)
+		return os.WriteFile(procs, []byte(words.String()), 0o600)
 	}, time.Second)
-	if err != nil || !slices.Equal(killed, []int{7, 9}) {
-		t.Fatalf("killed %v, %v", killed, err)
+	want := []sending{{7, syscall.SIGSTOP}, {9, syscall.SIGSTOP}, {7, syscall.SIGKILL}, {9, syscall.SIGKILL}}
+	if err != nil || !slices.Equal(sent, want) {
+		t.Fatalf("sent %v, %v", sent, err)
 	}
 }
 

@@ -54,7 +54,7 @@ exec > >(tee -a "$log") 2>&1
 # The two runtimes, added to or taken out of Docker's configuration, which is checked before it is
 # used.
 docker_runtimes() { # docker_runtimes add|remove
-  local next
+  local next # the new configuration, written beside the old one
   install -d -m 0755 "$(dirname "$daemon")"
   # Beside the file it replaces, so that the change is one rename: Docker never reads half of it.
   next=$(mktemp "$daemon.XXXXXX")
@@ -69,7 +69,7 @@ for kernel in ("asterinas", "linux"):
         if runtimes.get(name, wanted) != wanted:
             sys.exit(f"{path} already has another runtime named {name}")
         runtimes[name] = wanted
-    elif runtimes.get(name) == wanted:
+    elif runtimes.get(name) == wanted:  # only a runtime that is ours is removed
         del runtimes[name]
 if runtimes:
     config["runtimes"] = runtimes
@@ -144,7 +144,7 @@ done
 [[ -x /usr/bin/qemu-system-x86_64 ]] || die "install qemu-system-x86 first"
 systemctl is-active --quiet docker || die "Docker is not running"
 ! command -v nomad >/dev/null || [[ $(command -v nomad) == /usr/local/bin/nomad ]] ||
-  die "a Nomad is already installed at $(command -v nomad)"
+  die "a Nomad that this script did not install is at $(command -v nomad)"
 [[ -z $(systemctl list-unit-files --no-legend 'nomad*') ]] || die "a Nomad service exists"
 systemctl is-active --quiet wanda-nomad ||
   [[ -z $(ss -Hltn 'sport >= :4646 and sport <= :4648') ]] || die "something listens on ports 4646 to 4648"
@@ -170,7 +170,7 @@ fetch "nomad_$nomad_version.zip" "$nomad_sha256" \
   "https://releases.hashicorp.com/nomad/$nomad_version/nomad_${nomad_version}_linux_amd64.zip"
 unzip -o -q "$cache/nomad_$nomad_version.zip" nomad -d "$cache"
 install -m 0755 "$cache/nomad" /usr/local/bin/nomad
-
+# What a failed download leaves is still listed as ours, for --uninstall or the next run.
 step "Kata $kata_release"
 if [[ $(cat /opt/kata/.wanda-release 2>/dev/null || true) != "$kata_release" ]]; then
   fetch "$kata_tarball" "$kata_sha256" \
@@ -182,7 +182,7 @@ fi
 install -d -m 0755 /etc/kata-containers
 for kernel in "${kernels[@]}"; do
   source=$kernel
-  [[ $kernel != linux ]] || source=qemu
+  [[ $kernel != linux ]] || source=qemu # Kata names its Linux configuration after the hypervisor
   # A machine is its base size and the guest's memory limit. The Asterinas guest is told of no limit
   # (below), so its machine is that size from the start.
   machine=512
@@ -207,7 +207,7 @@ import json, os
 with open("config.json") as file:
     spec = json.load(file)
     mode = os.fstat(file.fileno()).st_mode & 0o777
-spec.get("linux", {}).get("resources", {}).pop("memory", None)
+spec.get("linux", {}).get("resources", {}).pop("memory", None)  # no limit, as said above
 with open("config.json.wanda", "w") as file:
     json.dump(spec, file)
 os.chmod("config.json.wanda", mode)
@@ -264,7 +264,7 @@ systemctl enable --quiet --now "$work_unit"
 
 # Nomad's own authority and the two certificates it signs. They are made before Nomad starts, it
 # answers nobody who shows none, and until the first token is taken only root can show one.
-step "certificates"
+step "certificates: the client's key is the host account's to read, the others root's"
 # `nomad tls` writes each key readable by root alone (0600) from the start.
 command -v openssl >/dev/null || die "openssl is missing"
 install -d -m 0755 "$tls"
@@ -343,10 +343,10 @@ chmod 0400 "$token_file.new"
 mv "$token_file.new" "$token_file"
 
 step "a guest of each kernel, through Nomad"
-NOMAD_TOKEN=$token
+NOMAD_TOKEN=$token # the host token, as the Wanda host will hold it
 # The token reaches curl through a pipe: every account can read a process's arguments.
 asked() { api -H @<(printf 'X-Nomad-Token: %s\n' "$NOMAD_TOKEN") "$@"; }
-for kernel in "${kernels[@]}"; do
+for kernel in "${kernels[@]}"; do # each kernel's guest must start, answer and end
   key=install-$kernel-$RANDOM$RANDOM
   job=$(asked -X POST \
     "$NOMAD_ADDR/v1/job/wanda-guest/dispatch?namespace=wanda" \

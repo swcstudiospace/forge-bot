@@ -38,7 +38,7 @@ func main() {
 		defer stop()
 		executor.Hold(ctx)
 		return
-	}
+	} // --hold serves no one and takes no other flag
 	if (*root == "" && !*end) || flag.NArg() != 0 || ((*wipe || *end) && !*alone) || (*wipe && *end) {
 		log.Fatalf("usage: %s=... wanda-executor [--sole] [--token-frame] --root DIR", tokenName)
 	}
