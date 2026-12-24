@@ -1,51 +1,48 @@
+// Origin: wanda
 type Attestation = record {
-  attested_by : text;
-  ci_run_id : text;
-  commit_sha : text;
-  entry_hash : text;
-  findings_hash : text;
   log_index : nat64;
-  prev_hash : text;
-  pr : nat64;
   repo : text;
+  pr : nat64;
+  commit_sha : text;
   reviewer_principal : text;
   score : text;
-  timestamp : nat64;
   verdict : text;
+  findings_hash : text;
+  ci_run_id : text;
+  timestamp : nat64;
+  attested_by : text;
+  prev_hash : text;
+  entry_hash : text;
 };
 type AttestationInput = record {
-  ci_run_id : text;
-  commit_sha : text;
-  findings_hash : text;
-  pr : nat64;
   repo : text;
+  pr : nat64;
+  commit_sha : text;
   reviewer_principal : text;
   score : text;
   verdict : text;
+  findings_hash : text;
+  ci_run_id : text;
 };
 type AttestError = variant {
   CallerMismatch;
-  GlobalCapExceeded;
-  InvalidInput : text;
   NotAllowlisted;
-  QuotaExceeded;
-  Transient : text;
+  InvalidInput : text;
+  LogFull;
 };
+type AttestResult = variant { Ok : nat64; Err : AttestError };
+type AdminResult = variant { Ok; Err : text };
+// init: the app-level controllers.
 service : (vec principal) -> {
-  attest : (AttestationInput) -> (result nat64 : AttestError);
-  chain_snapshot : () -> (nat64, text) query;
-  count : () -> (nat64) query;
-  find_by_pr : (text, nat64) -> (vec Attestation) query;
-  find_by_pr_page : (text, nat64, nat64, nat64) -> (vec Attestation) query;
-  get_attestation : (nat64) -> (opt Attestation) query;
-  is_corrupt_attestation : (nat64) -> (bool) query;
-  log_root : () -> (text) query;
+  attest : (AttestationInput) -> (AttestResult);
+  set_reviewer_allowed : (text, bool) -> (AdminResult);
+  set_controller : (text, bool) -> (AdminResult);
   is_reviewer_allowed : (text) -> (bool) query;
-  set_controller : (text, bool) -> (result bool : text);
-  set_reviewer_allowed : (text, bool) -> (result bool : text);
+  count : () -> (nat64) query;
+  log_root : () -> (text) query;
+  get_attestation : (nat64) -> (opt Attestation) query;
+  // Third argument: log_index to continue after. At most 100 entries, in log order.
+  find_by_pr : (text, nat64, opt nat64) -> (vec Attestation) query;
+  // An update call, so the answer is consensus-certified.
   verify_attestation : (nat64, text) -> (bool);
-  verify_attestation_bounded : (nat64, text, nat64, text) -> (bool);
-  verify_attestation_full : (nat64, AttestationInput) -> (bool);
-  verify_attestation_full_bounded : (nat64, AttestationInput, nat64, text) -> (bool);
-  verify_attestation_range : (nat64, nat64, text) -> (bool);
 }

@@ -66,7 +66,8 @@ jobs:
   attestation:
     # The attestation crates are Cargo projects outside the Bazel build.
     name: Attestation test
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # GitHub-hosted: the job runs the pull request's build scripts and tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read

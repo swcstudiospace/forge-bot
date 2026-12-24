@@ -1,25 +1,26 @@
-# F-30 — Fresh-install re-drill: NOT EXECUTED at reviewed HEAD
+Origin: wanda
 
-Status at reviewed HEAD 9907695062540f0cbc4579de87f580abd82d1522 (F-57):
-**not run on a real replica; no receipt exists**. This note receipts the
-gap only — it is not proof. Do not merge as W1/Phase-0 proof until the
-drill below is executed and its verdict JSON is committed alongside this
-file. Host unit tests and the historical pre-fix transcript do not prove
-this bootstrap path.
+# Fresh-install drill of the rebuilt canister
 
-Required drill (explicit init argument, fail-closed bootstrap):
+Run on 2026-12-24 (UTC) on a fresh local replica (`icp network start -d local`, gateway
+`http://127.0.0.1:8000`), with `icp 1.11.0`, `rustc 1.100.1` and throwaway identities in a
+separate `HOME`. Canister wasm sha256:
+`46bf102f621f76e061f06981d7639dcb863a337e2731fd595e94d579d86a6144`.
 
-1. Install the canister with an explicit `(vec principal)` init argument
-   (empty vec must fail install; anonymous/management principal must
-   fail). Also record init candid-decode failures on the real replica:
-   a no-argument install and a wrong-type argument must trap on decode.
-2. Before any `set_reviewer_allowed`, confirm fail-closed empty
-   allowlist: `attest` is rejected for every caller, including the
-   installer/controller (empty allowlist admits nobody).
-3. Call `set_reviewer_allowed` from a listed controller for the reviewer.
-4. `submit`/`attest` one verdict via the outbox identity; capture log index.
-5. `flush` (no-op redelivery / dedup ack), then `verify` against the
-   consensus-certified `verify_attestation` result.
+| Step | Result |
+| --- | --- |
+| Install without an argument | refused (candid decode trap) |
+| Install with `(vec {})` | refused: `init needs at least one controller` |
+| Install with the anonymous principal | refused: anonymous and management principals not allowed |
+| Install with `aaaaa-aa` | refused: same |
+| Install with the controller | installed |
+| `attest` by the reviewer before allowlisting | `Err: NotAllowlisted` |
+| `attest` by the controller for the reviewer | `Err: CallerMismatch` |
+| `set_reviewer_allowed` by the reviewer | `Err: caller is not a controller` |
+| `set_reviewer_allowed` by the controller | `Ok`; `is_reviewer_allowed` is true |
+| Outbox `submit`, `flush` | 1 delivered, 0 rejected, 0 pending |
+| Outbox `verify` index 0 | OK, entry hash `719bf3ede57d8abb1734e322e4ba27285e4c3a55a731349512d8d110616052a7` |
+| Outbox `verify` with another findings hash | refused: `findings_hash differs` |
+| Same verdict submitted and flushed again | `count` stays 1; `log_root` is the entry hash |
 
-Record: replica URL/canister id, init argument, each call's result, and the
-verify verdict. Host unit tests do not substitute for this drill.
+The reviewer identity was exported with `icp identity export` (PKCS#8), which the outbox reads.

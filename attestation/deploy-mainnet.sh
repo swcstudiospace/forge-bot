@@ -129,7 +129,7 @@ fi
 # separated by '-', then a final 1..5-char group (e.g. aaaaa-aa for
 # the 0-byte blob, up to 53 chars / 29-byte blob, capped in
 # principal_crc_ok); the old {4,} requirement refused short blobs.
-if ! printf '%s' "$OVE_PRINCIPAL" | grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' \
+if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$OVE_PRINCIPAL" \
    || ! principal_crc_ok "$OVE_PRINCIPAL"; then
   echo "REFUSED: OVE_PRINCIPAL is not a valid ICP principal (lowercase base32 groups separated by '-', CRC32 checksum over the blob)." >&2
   exit 2
@@ -274,7 +274,7 @@ verify_sole_controller() {
   local _n=0 _tok
   for _tok in $controllers; do
     _n=$((_n + 1))
-    if ! printf '%s' "$_tok" | grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' \
+    if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$_tok" \
        || ! principal_crc_ok "$_tok"; then
       echo "REFUSED: extracted controller token '${_tok}' is not a whole valid principal." >&2
       return 1
@@ -480,7 +480,7 @@ require_sole_controller
 if [ -z "${OVE_IDENTITY:-}" ]; then
   echo "CREATED + sole-controller-verified canister $CANISTER_ID (not yet installed)."
   echo "Ove (sole controller) installs the wasm from his own custody:"
-  echo "  icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install"
+  echo "  icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install --args '(vec { principal \"$OVE_PRINCIPAL\" })'"
   echo "Then smoke-test: icp canister call --network ic $CANISTER_ID count '()' and log_root '()', and record $CANISTER_ID in the W3 receipt."
   exit 0
 fi
@@ -488,11 +488,12 @@ fi
 INSTALLER=$("$ICP_CLI" identity principal)
 if [ "$INSTALLER" != "$OVE_PRINCIPAL" ]; then
   "$ICP_CLI" identity default forge-mainnet >/dev/null
-  echo "REFUSED: installer identity principal $INSTALLER != OVE_PRINCIPAL. Canister $CANISTER_ID is verified sole-Ove and left intact; Ove installs from his own custody with: icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install" >&2
+  echo "REFUSED: installer identity principal $INSTALLER != OVE_PRINCIPAL. Canister $CANISTER_ID is verified sole-Ove and left intact; Ove installs from his own custody with: icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install --args '(vec { principal \"$OVE_PRINCIPAL\" })'" >&2
   exit 4
 fi
+# The canister takes its controllers at install; without them it traps.
 "$ICP_CLI" canister install --network ic "$CANISTER_ID" \
-  --wasm forge-attestation.wasm --mode install
+  --wasm forge-attestation.wasm --mode install --args "(vec { principal \"$OVE_PRINCIPAL\" })"
 "$ICP_CLI" identity default forge-mainnet >/dev/null
 require_sole_controller
 

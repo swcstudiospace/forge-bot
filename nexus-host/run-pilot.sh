@@ -7,7 +7,7 @@
 set -eu -o pipefail
 # Paths resolve relative to this script/repo (fresh-clone reproducible);
 # runtime state dirs keep $HOME defaults but are env-overridable.
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # HOME must be a non-empty path: the $D/$LOG defaults below and the
 # "$HOME"/* guards later use it, so unset crashes under set -u and
 # empty would expand "$HOME"/* to /* (whitelisting system paths).

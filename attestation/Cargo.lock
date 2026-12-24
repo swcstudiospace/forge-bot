@@ -593,9 +593,11 @@ dependencies = [
  "anyhow",
  "candid",
  "ic-agent",
+ "k256",
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "url",
 ]

@@ -6,7 +6,7 @@
 # deploy-mainnet.sh; needs no icp-cli and no network.
 # Run: bash attestation/test-deploy-parsers.sh
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 PARSERS="$TMP_DIR/parsers.sh"
@@ -102,7 +102,8 @@ cat > "$TMP_DIR/fake-icp" <<'EOS'
 cat "$FAKE_STATUS_FILE"
 EOS
 chmod +x "$TMP_DIR/fake-icp"
-ICP_CLI="$TMP_DIR/fake-icp"; CANISTER_ID="$LEDGER_ID"; OVE_PRINCIPAL="$FORGE_P"
+# The sourced functions read these.
+export ICP_CLI="$TMP_DIR/fake-icp" CANISTER_ID="$LEDGER_ID" OVE_PRINCIPAL="$FORGE_P"
 printf 'Controllers:\n  %s\n  updated_at: 2026-01-01\nModule hash: abc\n' "$FORGE_P" > "$TMP_DIR/status-block"
 export FAKE_STATUS_FILE="$TMP_DIR/status-block"
 check_ok "sole controller block ends at indented non-principal line" verify_sole_controller
@@ -120,6 +121,7 @@ check_fail "sole controller with glued text refused" verify_sole_controller
 printf 'genuine' > "$TMP_DIR/icp-genuine"
 printf 'trojan' > "$TMP_DIR/icp-trojan"
 ICP_CLI_SHA256=$(sha256sum "$TMP_DIR/icp-genuine" | cut -d' ' -f1)
+export ICP_CLI_SHA256
 check_ok "pinned icp binary accepted" icp_binary_ok "$TMP_DIR/icp-genuine"
 check_fail "other icp binary refused" icp_binary_ok "$TMP_DIR/icp-trojan"
 check_fail "missing icp binary refused" icp_binary_ok "$TMP_DIR/icp-absent"
