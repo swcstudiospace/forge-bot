@@ -78,5 +78,66 @@ class KipErrorTests(unittest.TestCase):
                     rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
 
 
+class UrlAndKeyGuardTests(unittest.TestCase):
+    def test_validate_url_refuses_cleartext_nonlocal_and_bad_schemes(self):
+        for bad in ["http://203.0.113.9:8094", "http://forge.example:8094",
+                    "ftp://127.0.0.1:8094", "127.0.0.1:8094"]:
+            with self.assertRaises(ValueError, msg=bad):
+                rh.validate_url(bad)
+        for ok in ["http://127.0.0.1:8094", "http://localhost:8094",
+                   "https://forge.example:8094"]:
+            rh.validate_url(ok)
+        with self.assertRaises(ValueError):
+            rh.kip("http://203.0.113.9:8094", "k", "FIND(?p.id) WHERE {}")
+
+    def test_key_file_permissions_require_owner_only(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "key")
+            with open(p, "w") as fh:
+                fh.write("k")
+            os.chmod(p, 0o644)
+            with self.assertRaises(PermissionError):
+                rh.check_key_file_permissions(p)
+            os.chmod(p, 0o600)
+            rh.check_key_file_permissions(p)
+
+
+class OffCorpusLoadTests(unittest.TestCase):
+    def test_missing_store_is_empty_present_store_loads(self):
+        import json, os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(rh.load_off_corpus(os.path.join(d, "absent.json")), [])
+            present = os.path.join(d, "corpus.json")
+            with open(present, "w") as fh:
+                json.dump(SEEDED, fh)
+            self.assertEqual(rh.load_off_corpus(present), SEEDED)
+
+    def _main_with_off_corpus(self, entries):
+        import io, json, os, tempfile
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            key_path = os.path.join(d, "key")
+            with open(key_path, "w") as fh:
+                fh.write("k")
+            os.chmod(key_path, 0o600)
+            off_path = os.path.join(d, "off.json")
+            with open(off_path, "w") as fh:
+                json.dump(entries, fh)
+            argv = ["recall_harness.py", "--key-file", key_path,
+                    "--off-corpus-file", off_path]
+            ok = {"status": "succeeded", "results": [{"result": ["P-1"]}]}
+            with mock.patch.object(rh, "kip", return_value=ok), \
+                 mock.patch("sys.argv", argv), \
+                 redirect_stdout(io.StringIO()):
+                return rh.main()
+
+    def test_seeded_off_store_fails_verdict__empty_store_passes(self):
+        # F-35: main() consults the on-disk off store; memory planted
+        # there surfaces in OFF and must fail the verdict.
+        self.assertEqual(self._main_with_off_corpus(SEEDED), 1)
+        self.assertEqual(self._main_with_off_corpus([]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

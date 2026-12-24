@@ -107,16 +107,40 @@ fn ensure_single_operation(count: usize) -> Result<()> {
     }
 }
 
+/// The pilot server holds a single-writer lock file
+/// (.anda-nexus-writer.lock) in the db dir. Direct host invocations
+/// must enforce the same server-stopped precondition run-pilot.sh
+/// checks, not just comment it: opening the DB with lock: None while
+/// the server holds that lock can corrupt/diverge the DB.
+fn ensure_server_stopped(db_path: &str) -> Result<()> {
+    let lock = std::path::Path::new(db_path).join(".anda-nexus-writer.lock");
+    if lock.exists() {
+        bail!(
+            "refusing to open DB at {db_path}: {} present — pilot server appears running; stop it before running forge-nexus-host (single-writer lock)",
+            lock.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
+    if allowed.contains(&short) {
+        Ok(())
+    } else {
+        bail!("{flag} must be one of {} (got {short:?})", allowed.join("|"))
+    }
+}
+
 async fn connect(db_path: &str) -> Result<CognitiveNexus> {
+    ensure_server_stopped(db_path)?;
     // Mirror anda_cognitive_nexus_server's storage stack exactly (its
     // main.rs build_object_store + DBConfig): a plain LocalFileSystem
     // rejects PutMode::Update writes; the server wraps it in a MetaStore
     // (capacity 100_000) with fsync, and configures the DB storage as
     // below. The host must open the DB the same way or bootstrap fails
     // and, worse, could diverge from the server's view of the data.
-    // NOTE: the server also holds a single-writer lock file
-    // (.anda-nexus-writer.lock) in the db dir — run this host only while
-    // the pilot server is stopped.
+    // The single-writer lock check above (not lock: None below) is what
+    // enforces server-stopped for direct invocations.
     let local = LocalFileSystem::new_with_prefix(db_path)?.with_fsync(true);
     let store = MetaStoreBuilder::new(local, 100_000).build();
     let db = AndaDB::connect(
@@ -140,10 +164,26 @@ async fn connect(db_path: &str) -> Result<CognitiveNexus> {
 }
 
 fn arg(args: &[String], name: &str) -> Result<String> {
-    args.windows(2)
+    let w = args
+        .windows(2)
         .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
-        .with_context(|| format!("missing required argument {name}"))
+        .with_context(|| format!("missing required argument {name}"))?;
+    // Reject `--db --as forge`: the token after a flag must be its
+    // value, never another flag silently taken as the value.
+    if w[1].starts_with("--") {
+        bail!("missing value for {name} (next token {:?} looks like a flag)", w[1]);
+    }
+    Ok(w[1].clone())
+}
+
+fn optional_arg(args: &[String], name: &str) -> Result<Option<String>> {
+    match args.windows(2).find(|w| w[0] == name) {
+        None => Ok(None),
+        Some(w) if w[1].starts_with("--") => {
+            bail!("missing value for {name} (next token {:?} looks like a flag)", w[1])
+        }
+        Some(w) => Ok(Some(w[1].clone())),
+    }
 }
 
 #[tokio::main]
@@ -217,6 +257,7 @@ async fn main() -> Result<()> {
         "bind" => {
             let db = arg(&args, "--db")?;
             let short = arg(&args, "--principal")?;
+            validate_principal(&short, &["forge", "cosmo", "ove"], "--principal")?;
             let actor = arg(&args, "--actor")?;
             let nexus = connect(&db).await?;
             let binding = nexus
@@ -247,6 +288,7 @@ async fn main() -> Result<()> {
         "probe" => {
             let db = arg(&args, "--db")?;
             let as_who = arg(&args, "--as")?;
+            validate_principal(&as_who, &["system", "forge", "cosmo", "ove"], "--as")?;
             let file = arg(&args, "--file")?;
             let statement = std::fs::read_to_string(&file)?;
             let nexus = connect(&db).await?;
@@ -259,9 +301,9 @@ async fn main() -> Result<()> {
             // Optional :name parameter bindings (element ids etc.) from a
             // JSON object file: --params <file.json>. KIP `:name` tokens in
             // the statement resolve against these.
-            if let Some(w) = args.windows(2).find(|w| w[0] == "--params") {
-                let raw = std::fs::read_to_string(&w[1])?;
-                request.parameters = Some(parse_params(&raw, &w[1])?);
+            if let Some(params_file) = optional_arg(&args, "--params")? {
+                let raw = std::fs::read_to_string(&params_file)?;
+                request.parameters = Some(parse_params(&raw, &params_file)?);
             }
             let parsed = anda_kip::parse_kip(&statement)?;
             // `request.operations` is the field execute() indexes ([0]);
@@ -277,7 +319,10 @@ async fn main() -> Result<()> {
                 Some(v) => println!("{}", serde_json::to_string_pretty(v)?),
                 None => println!("(no result)"),
             }
-            if format!("{:?}", response.status) != "Succeeded" {
+            // Typed variant check, not Debug-string comparison: a
+            // rename/removal of Succeeded is a compile error here, and
+            // any new status variant falls through to failure.
+            if !matches!(response.status, anda_kip::ResponseStatus::Succeeded) {
                 bail!("probe failed with status {:?}: {:#?}", response.status, response.results);
             }
             Ok(())
@@ -291,7 +336,10 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_single_operation, is_already_present_grant_error, parse_params};
+    use super::{
+        arg, ensure_server_stopped, ensure_single_operation, is_already_present_grant_error,
+        optional_arg, parse_params, validate_principal,
+    };
 
     #[test]
     fn grant_error_classification_is_fail_closed() {
@@ -308,6 +356,49 @@ mod tests {
         assert!(ensure_single_operation(1).is_ok());
         assert!(ensure_single_operation(0).is_err());
         assert!(ensure_single_operation(2).is_err());
+    }
+
+    #[test]
+    fn arg_rejects_flag_as_value_and_missing() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(arg(&v(&["--db", "d"]), "--db").unwrap(), "d");
+        assert!(arg(&v(&["--db", "--as", "forge"]), "--db").is_err());
+        assert!(arg(&v(&["--as", "forge"]), "--db").is_err());
+        assert!(arg(&v(&["--db"]), "--db").is_err());
+        assert!(optional_arg(&v(&["--params", "--db", "d"]), "--params").is_err());
+        assert_eq!(optional_arg(&v(&["--db", "d"]), "--params").unwrap(), None);
+    }
+
+    #[test]
+    fn principal_allowlist_is_enforced() {
+        let bind_allowed = ["forge", "cosmo", "ove"];
+        for ok in bind_allowed {
+            assert!(validate_principal(ok, &bind_allowed, "--principal").is_ok());
+        }
+        for bad in ["system", "Forge", "eve", "kip:principal:forge", ""] {
+            assert!(validate_principal(bad, &bind_allowed, "--principal").is_err(), "{bad}");
+        }
+        let probe_allowed = ["system", "forge", "cosmo", "ove"];
+        assert!(validate_principal("system", &probe_allowed, "--as").is_ok());
+        assert!(validate_principal("eve", &probe_allowed, "--as").is_err());
+    }
+
+    #[test]
+    fn server_lock_file_blocks_connect() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-nexus-host-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_str().unwrap().to_string();
+        assert!(ensure_server_stopped(&path).is_ok());
+        std::fs::write(dir.join(".anda-nexus-writer.lock"), "1234").unwrap();
+        assert!(ensure_server_stopped(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

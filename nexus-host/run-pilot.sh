@@ -4,25 +4,66 @@
 # set -e/pipefail: any failed step (bootstrap, probe, bind, seed) aborts
 # the run instead of being discarded by a pipe to head.
 set -eu -o pipefail
-H=$HOME/src/repos/anda-db/target/release/forge-nexus-host
-D=$HOME/forge-icp-nexus/db
-K=$HOME/src/repos/Forge/nexus-host/kip
-LOG=$HOME/forge-icp-stage/pilot-run.log
+# Paths resolve relative to this script/repo (fresh-clone reproducible);
+# runtime state dirs keep $HOME defaults but are env-overridable.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+H=${FORGE_NEXUS_HOST:-$SCRIPT_DIR/target/release/forge-nexus-host}
+D=${FORGE_NEXUS_DB:-$HOME/forge-icp-nexus/db}
+K=$SCRIPT_DIR/kip
+LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # Pre-flight BEFORE any destructive step: verify the host binary and
 # the KIP directory exist, so a wrong-layout checkout fails here
 # instead of destroying the existing pilot DB at $D and then failing.
-[ -x "$H" ] || { echo "ERROR: host binary not executable: $H" >&2; exit 1; }
+[ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host or set FORGE_NEXUS_HOST)" >&2; exit 1; }
 [ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
-mkdir -p "$(dirname "$LOG")"
+mkdir -p "$(dirname "$D")" "$(dirname "$LOG")"
 exec > >(tee "$LOG") 2>&1
+
+# Atomic writer lock (mkdir is atomic) held for the whole wipe+bootstrap
+# sequence in a lockdir beside $D (not inside $D, so the wipe cannot
+# delete it and each host invocation still sees only the server lock).
+# A lock whose recorded pid is dead is stale (crashed holder) and is
+# reclaimed; a live holder refuses. Released on exit via trap.
+WRITER_LOCKDIR="$(dirname "$D")/.forge-nexus-host-writer.lockdir"
+acquire_writer_lock() {
+  local attempt pid
+  for attempt in 1 2; do
+    if mkdir "$WRITER_LOCKDIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$WRITER_LOCKDIR/pid"; return 0
+    fi
+    pid=$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)
+    case $pid in
+      ''|*[!0-9]*) ;;
+      *) if ! kill -0 "$pid" 2>/dev/null; then
+           echo "WARN: stale writer lock $WRITER_LOCKDIR (pid $pid dead) — reclaiming" >&2
+           rm -rf "$WRITER_LOCKDIR"; continue
+         fi ;;
+    esac
+    echo "ERROR: writer lock $WRITER_LOCKDIR held by pid ${pid:-<unknown>} — another run-pilot/host run is active; stop it first" >&2
+    return 1
+  done
+  echo "ERROR: could not acquire writer lock $WRITER_LOCKDIR" >&2; return 1
+}
+release_writer_lock() {
+  if [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
+    rm -rf "$WRITER_LOCKDIR"
+  fi
+}
+acquire_writer_lock
+trap release_writer_lock EXIT
 
 # The host must run only while the pilot server is stopped: the server
 # holds the single-writer lock (.anda-nexus-writer.lock) in $D, and
 # wiping/writing under a live server risks corruption or divergence.
-if [ -e "$D/.anda-nexus-writer.lock" ]; then
-  echo "ERROR: $D/.anda-nexus-writer.lock present — pilot server appears running; stop it before re-running run-pilot.sh" >&2
-  exit 1
-fi
+# Re-checked under the writer lock immediately before the wipe; each
+# host invocation also re-checks it in connect().
+check_server_stopped() {
+  if [ -e "$D/.anda-nexus-writer.lock" ]; then
+    echo "ERROR: $D/.anda-nexus-writer.lock present — pilot server appears running; stop it before re-running run-pilot.sh" >&2
+    return 1
+  fi
+  return 0
+}
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so verify
 # each CREATE CONCEPT probe actually yielded its expected id before
@@ -53,6 +94,7 @@ check_classes_ordered() {
 }
 
 echo "=== wipe + bootstrap ==="
+check_server_stopped
 rm -rf "$D"; mkdir -p "$D"
 $H bootstrap --db "$D"
 

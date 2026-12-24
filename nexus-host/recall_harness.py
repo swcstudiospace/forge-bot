@@ -19,10 +19,13 @@ Exit 0 on PASS, 1 on FAIL.
 """
 import argparse
 import json
+import os
 import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
 
 QUERIES = [
     # Keyword recall over propositions, as a reviewer tool would phrase it.
@@ -47,7 +50,52 @@ def structural_hit(status: object, result: object) -> bool:
             and SEEDED_PROPOSITION_ID in result)
 
 
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_OFF_CORPUS_PATH = Path.home() / ".forge" / "local-memory.json"
+
+
+def validate_url(url: str) -> None:
+    """Refuse to send the bearer key over cleartext to a non-local host."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid --url {url!r}: expected an http(s) URL with a host")
+    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"refusing to send bearer API key over cleartext http to non-local host "
+            f"{parsed.hostname!r}; use https or a loopback --url")
+
+
+def check_key_file_permissions(path: str) -> None:
+    """Receipt custody requires 0600: refuse group/other-accessible keys."""
+    mode = Path(path).stat().st_mode
+    if mode & 0o077:
+        raise PermissionError(
+            f"key file {path} is group/other accessible (mode {mode & 0o777:04o}); "
+            "chmod 600 it (0600 custody required)")
+
+
+def load_off_corpus(path=None) -> list:
+    """Load the real feature-off local memory store, if one exists.
+
+    The OFF path consults this on-disk store (``--off-corpus-file`` or
+    $FORGE_LOCAL_MEMORY_FILE or ~/.forge/local-memory.json), never the
+    Nexus. Absence of the store is observed on the filesystem and
+    yields an empty corpus (today's behaviour); seeded memory planted
+    in the store surfaces in OFF hits and fails the verdict.
+    """
+    corpus_path = (Path(path) if path else
+                   Path(os.environ.get("FORGE_LOCAL_MEMORY_FILE",
+                                       DEFAULT_OFF_CORPUS_PATH)))
+    if not corpus_path.is_file():
+        return []
+    data = json.loads(corpus_path.read_text())
+    if not isinstance(data, list):
+        raise RuntimeError(f"off corpus {corpus_path} must contain a JSON list")
+    return data
+
+
 def kip(url: str, key: str, command: str) -> dict:
+    validate_url(url)
     body = json.dumps({
         "method": "execute_kip",
         "params": {"kip": "2.0", "operations": [{"command": command}]},
@@ -108,15 +156,30 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8094")
     ap.add_argument("--key-file", default=None)
+    ap.add_argument("--off-corpus-file", default=None,
+                    help="feature-off local memory store (JSON list); "
+                         "default $FORGE_LOCAL_MEMORY_FILE or ~/.forge/local-memory.json")
     args = ap.parse_args()
 
-    print("=== RECALL OFF (feature flag off — no memory consulted) ===")
+    try:
+        validate_url(args.url)
+    except ValueError as e:
+        print(f"FAIL: {e}")
+        print("VERDICT: FAIL")
+        return 1
+
+    print("=== RECALL OFF (feature flag off — no Nexus consulted) ===")
     # Measured, not hardcoded: actually execute every ON query against
-    # the feature-off path (no Nexus, empty local corpus) via
-    # run_off_query and collect whatever surfaces. A query that fails
-    # to execute counts as not run, so the verdict cannot PASS on an
-    # unexecuted or leaking off path.
-    off_corpus: list = []
+    # the feature-off path (no Nexus; the on-disk local store loaded by
+    # load_off_corpus) via run_off_query and collect whatever surfaces.
+    # A query that fails to execute counts as not run, so the verdict
+    # cannot PASS on an unexecuted or leaking off path.
+    try:
+        off_corpus = load_off_corpus(args.off_corpus_file)
+    except (OSError, json.JSONDecodeError, RuntimeError) as e:
+        print(f"FAIL: cannot load local off-corpus store: {e}")
+        print("VERDICT: FAIL")
+        return 1
     off_hits = []
     off_errors = []
     off_queries_run = 0
@@ -131,11 +194,19 @@ def main() -> int:
             off_hits.append(hits)
     if off_errors:
         print(f"off queries failed to execute: {off_errors}")
-    print(f"surfaced: {off_hits} (queries run against empty off-corpus: {off_queries_run})")
+    print(f"surfaced: {off_hits} (queries run against off-corpus "
+          f"{args.off_corpus_file or os.environ.get('FORGE_LOCAL_MEMORY_FILE', DEFAULT_OFF_CORPUS_PATH)}: "
+          f"{len(off_corpus)} entries, {off_queries_run} queries run)")
     print()
     print("=== RECALL ON (pilot Nexus, HTTP /kip) ===")
     if not args.key_file:
         print("FAIL: --key-file required for ON mode")
+        return 1
+    try:
+        check_key_file_permissions(args.key_file)
+    except (OSError, PermissionError) as e:
+        print(f"FAIL: {e}")
+        print("VERDICT: FAIL")
         return 1
     try:
         with open(args.key_file) as fh:
