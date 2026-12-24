@@ -4,12 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      build_rattle:
-        description: Build the Rattle compiler from source if the release has none
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -58,8 +52,7 @@ jobs:
     # that is deleted afterwards, the job token can only read, and an outside contributor's run waits
     # for a maintainer's approval. 24.04 has the glibc that the build needs.
     runs-on: ubuntu-24.04
-    # The longest a hosted job may run. A cold run proves Rattle's own libraries too, and a run by hand
-    # may build the compiler first.
+    # The longest a hosted job may run: a cold run proves Rattle's own libraries too.
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,56 +73,34 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
       # Rattle publishes no compiler binary. This repository keeps one for the pinned commit as a release
-      # asset, checked against the digest below. Without it the job fails, so it never passes with core/
-      # left out. A run by hand may build it from source instead, which may not fit the job.
-      - name: Restore the Rattle compiler
-        id: compiler
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/rattle-compiler
-          key: rattle-compiler-${{ runner.os }}-${{ hashFiles('toolchain/RATTLE_COMMIT') }}
-      - name: Get the Rattle compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
+      # asset, downloaded on every run and checked against the digest below. Without it the job fails, so
+      # it never passes with core/ left out.
+      - name: Use the Rattle compiler
         env:
-          # Change this with toolchain/RATTLE_COMMIT.
+          # Change this with toolchain/RATTLE_COMMIT, after publishing that compiler.
           RATTLE_SHA256: "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
-          BUILD_RATTLE: ${{ inputs.build_rattle }}
         run: |
           set -euo pipefail
           commit="$(git -C .rattle rev-parse --verify HEAD)"
           asset="https://github.com/${GITHUB_REPOSITORY}/releases/download/rattle-${commit}/rattle-x86_64-linux"
-          compiler="$RUNNER_TEMP/rattle-compiler/rattle"
-          mkdir -p "${compiler%/*}"
-          if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$compiler" "$asset"; then
-            echo "${RATTLE_SHA256}  $compiler" | sha256sum -c -
-            chmod +x "$compiler"
-          elif [[ "$BUILD_RATTLE" != true ]]; then
-            echo "::error::No Rattle compiler at $asset"
-            exit 1
-          else
-            echo "::warning::No compiler at $asset; building it from source"
-            (cd .rattle/antt && rustup target add x86_64-unknown-linux-musl)
-            # Built in a copy, because fetch-rattle.sh refuses a .rattle with files of its own.
-            cp -a .rattle "$RUNNER_TEMP/rattle-src"
-            "$RUNNER_TEMP/rattle-src/rattle/bootstrap.sh"
-            install -m0755 "$RUNNER_TEMP/rattle-src/rattle/build/rattle" "$compiler"
-            rm -rf -- "$RUNNER_TEMP/rattle-src"
-          fi
-      # Saved at once, so that a failing test does not lose it.
-      - name: Save the Rattle compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/rattle-compiler
-          key: ${{ steps.compiler.outputs.cache-primary-key }}
-      - name: Cache Bazel's outputs
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          compiler="$RUNNER_TEMP/rattle"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$compiler" "$asset"
+          echo "${RATTLE_SHA256}  $compiler" | sha256sum -c -
+          chmod +x "$compiler"
+          toolchain/use-rattle.sh "$compiler"
+          echo "build --disk_cache=$RUNNER_TEMP/bazel-disk" >>user.bazelrc
+      # Bazel trusts what is in its disk cache, so only a push to main, which runs merged code, saves it.
+      # A pull request restores that one and saves nothing.
+      - name: Restore Bazel's outputs
+        id: disk
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-disk
           key: bazel-disk-${{ runner.os }}-${{ hashFiles('toolchain/RATTLE_COMMIT', 'MODULE.bazel.lock') }}
-      - name: Use the Rattle compiler
-        run: |
-          set -euo pipefail
-          toolchain/use-rattle.sh "$RUNNER_TEMP/rattle-compiler/rattle"
-          echo "build --disk_cache=$RUNNER_TEMP/bazel-disk" >>user.bazelrc
       - run: toolchain/test.sh
+      - name: Save Bazel's outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.disk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bazel-disk
+          key: ${{ steps.disk.outputs.cache-primary-key }}
