@@ -288,6 +288,15 @@ defmodule Wanda.Session do
         # retry the hook answer, so no effect in the batch is dropped.
         if type == "hook.result" and
              Enum.any?(effects, &match?(%{type: "error", body: %{"reason" => "unknown_call"}}, &1)) do
+          unknowns =
+            Enum.count(effects, &match?(%{type: "error", body: %{"reason" => "unknown_call"}}, &1))
+
+          if unknowns > 1 do
+            Logger.warning(
+              "session #{state.id}: #{unknowns - 1} further unknown_call errors in one batch were dropped"
+            )
+          end
+
           {state, more} =
             Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
               if match?(%{type: "error", body: %{"reason" => "unknown_call"}}, effect) do
@@ -298,7 +307,14 @@ defmodule Wanda.Session do
               end
             end)
 
-          unknown_call_retry(state, body, events ++ more)
+          # A turn.end among those effects closed the core: a hook retry into it would
+          # only be refused again, so the answer is dropped here instead.
+          if is_nil(state.core) do
+            Logger.warning("session #{state.id}: a hook answer came after the turn ended and was dropped")
+            drive(state, events ++ more)
+          else
+            unknown_call_retry(state, body, events ++ more)
+          end
         else
           {state, more} =
             Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
@@ -634,11 +650,21 @@ defmodule Wanda.Session do
   defp finished(:hook, point, answer, state) when is_atom(point),
     do: finished(:hook, {point, nil}, answer, state)
 
-  # An unrecognised meta invents no point: answer for the actual pending hook, or fail
-  # visibly in the log and send nothing rather than a before_tool answer with no id.
-  defp finished(:hook, _meta, answer, state) do
+  # An unrecognised meta invents no point, and its answer may belong to an earlier hook
+  # that finished late: applying its cont or args rewrite to the pending hook could run
+  # one call with another call's rewrite. So the answer is never applied; the pending
+  # hook is answered as stopped (in its own shape) to unblock the turn, or, with no hook
+  # pending, the failure is logged and nothing is sent.
+  defp finished(:hook, _meta, _answer, state) do
     case state.pending_hook do
-      {_point, _id, _token} = meta -> finished(:hook, meta, answer, state)
+      {_point, _id, _token} = sent ->
+        Logger.error(
+          "session #{state.id}: a hook finished with unrecognised metadata; its answer was not applied and the pending hook was answered as stopped"
+        )
+
+        state = drive(%{state | pending_hook: sent}, [{"hook.result", refused_stop(state, %{})}])
+        if state.pending_hook == sent, do: %{state | pending_hook: nil}, else: state
+
       _other ->
         Logger.error("session #{state.id}: a hook finished with unrecognised metadata and no pending hook")
         state

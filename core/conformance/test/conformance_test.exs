@@ -226,8 +226,11 @@ defmodule Wanda.ConformanceTest do
           call <- body["calls"],
           do: call["id"]
 
+    # Only rows from this reply on: an id settled by an earlier turn that reused it is no proof.
     settled =
-      for row <- rows(steps), row["id"] in ids and row["status"] in ["ok", "failed"], do: row["id"]
+      for row <- rows(if(at, do: Enum.drop(steps, at), else: [])),
+          row["id"] in ids and row["status"] in ["ok", "failed"],
+          do: row["id"]
 
     ids != [] and Enum.any?(ids, &(&1 in ran)) and Enum.any?(ids, &(&1 in settled))
   end
@@ -270,13 +273,22 @@ defmodule Wanda.ConformanceTest do
           for %{"row" => "assistant", "calls" => calls} <- rows, call <- calls, do: call["id"]
 
         acked_between? =
-          Enum.any?(Enum.slice(steps, (append_at + 1)..(at - 1)//1), fn {event, _out} ->
+          Enum.any?(between(steps, append_at + 1, at - 1), fn {event, _out} ->
             event["type"] == "journal.ack" and event["body"]["n"] == n
           end)
 
+        # No other append may intervene: the nearest append before the wrong ack must still
+        # be the pending one, not one superseded by a later append that was never acked.
+        other_append_between? =
+          Enum.any?(between(steps, append_at + 1, at), fn {_event, out} ->
+            effects([{nil, out}], "journal.append") != []
+          end)
+
+        # Everything after the pending append and before the correct ack's own step.
+        ack_at = if(ack_rel, do: at + 1 + ack_rel, else: at + 1)
+
         ran_between? =
-          effects(Enum.slice(steps, (append_at + 1)..(at + 1 + (ack_rel || 0) - 1)//1), "tool.execute") !=
-            []
+          effects(between(steps, append_at + 1, ack_at - 1), "tool.execute") != []
 
         exec_ids =
           if ack_rel,
@@ -287,8 +299,8 @@ defmodule Wanda.ConformanceTest do
               ),
             else: []
 
-        wrong_n != n and not acked_between? and ack_rel != nil and ids != [] and
-          exec_ids != [] and Enum.all?(exec_ids, &(&1 in ids)) and not ran_between?
+        wrong_n != n and not acked_between? and not other_append_between? and ack_rel != nil and
+          ids != [] and exec_ids != [] and Enum.all?(exec_ids, &(&1 in ids)) and not ran_between?
 
       _ ->
         false
@@ -353,24 +365,28 @@ defmodule Wanda.ConformanceTest do
       with true <- event["type"] == "hook.result" and is_map(body["args"]) and is_binary(id),
            {{_ie, invoke_out}, invoke_at} <- invoke,
            invoke_body <- Enum.find(effects([{nil, invoke_out}], "hook.invoke"), &(&1["id"] == id)),
-           true <- invoke_body["args"] != body["args"],
+           invoke_args <- if(is_map(invoke_body), do: invoke_body["args"]),
+           true <- is_map(invoke_args) and invoke_args != body["args"],
            false <-
-             Enum.any?(Enum.slice(steps, (invoke_at + 1)..(hook_at - 1)//1), fn {e, _o} ->
+             Enum.any?(between(steps, invoke_at + 1, hook_at - 1), fn {e, _o} ->
                e["type"] == "hook.result" and e["body"]["id"] == id
              end),
            false <- Enum.any?(effects([{nil, out}], "error"), &(&1["reason"] == "unknown_call")),
-           asked <-
+           # The call as asked for: absent (no such call in that reply) is not the same as
+           # asked with no args, so a missing call fails here rather than comparing nil == nil.
+           asked_call <-
              indexed
              |> Enum.filter(fn {{e, _o}, at} -> at < invoke_at and e["type"] == "model.done" end)
              |> List.last()
              |> then(fn
                {{e, _o}, _at} ->
-                 e["body"]["calls"] |> List.wrap() |> Enum.find(&(&1["id"] == id)) |> Map.get("args")
+                 e["body"]["calls"] |> List.wrap() |> Enum.find(&(&1["id"] == id))
 
                _ ->
                  nil
              end),
-           true <- asked == invoke_body["args"],
+           asked_args <- if(is_map(asked_call), do: asked_call["args"]),
+           true <- is_map(asked_args) and asked_args == invoke_args,
            first_exec <-
              indexed
              |> Enum.drop_while(fn {_s, at} -> at <= hook_at end)
@@ -406,6 +422,19 @@ defmodule Wanda.ConformanceTest do
       Enum.any?(rows(steps), &(&1["status"] == "unknown")) and
         effects(steps, "tool.execute") == []
 
+  # The steps from `lo` to `hi`, both counted from 0 and both included, or none when the
+  # range is empty or inverted (an answer right after its invoke, say).
+  defp between(steps, lo, hi) when lo <= hi, do: Enum.slice(steps, lo..hi//1)
+  defp between(_steps, _lo, _hi), do: []
+
+  # The rows journalled before the turn ended, in the order they were written.
+  defp rows_before_turn_end(steps) do
+    steps
+    |> Enum.flat_map(fn {_event, out} -> out end)
+    |> Enum.take_while(&(&1["type"] != "turn.end"))
+    |> then(&rows([{nil, &1}]))
+  end
+
   defp events(steps), do: Enum.map(steps, &elem(&1, 0))
   defp has?(out, type), do: Enum.any?(out, &(&1["type"] == type))
 
@@ -436,17 +465,23 @@ defmodule Wanda.ConformanceTest do
 
   defp paired?([_row | rest]), do: paired?(rest)
 
+  # The rows with an open's unfinished results taken out, wherever in the stream that open
+  # sits: rows journalled before it stay, and the results it settles are the first rows of
+  # its own stream, matched as a set (their order is the unfinished list's, not the
+  # journal's business here).
   defp after_unfinished(steps, journalled) do
-    Enum.find_value(steps, journalled, fn {event, _out} ->
+    Enum.find_value(Enum.with_index(steps), journalled, fn {{event, _out}, at} ->
       unfinished = event["body"]["unfinished"]
 
       if event["type"] == "open" and is_list(unfinished) and unfinished != [] do
         ids = Enum.map(unfinished, & &1["id"])
-        prefix = Enum.take(journalled, length(ids))
+        before_rows = rows(Enum.take(steps, at))
+        after_rows = rows(Enum.drop(steps, at))
+        prefix = Enum.take(after_rows, length(ids))
 
-        if Enum.map(prefix, & &1["id"]) == ids and
+        if Enum.sort(Enum.map(prefix, & &1["id"])) == Enum.sort(ids) and
              Enum.all?(prefix, &(&1["row"] == "result")),
-           do: Enum.drop(journalled, length(ids))
+           do: before_rows ++ Enum.drop(after_rows, length(ids))
       end
     end)
   end
@@ -557,8 +592,9 @@ defmodule Wanda.ConformanceTest do
       journalled = rows(steps(name))
       assert paired?(after_unfinished(steps(name), journalled)), "a call without its one result"
 
-      # SPEC 5.2 (7): a turn that ended does not end on a result.
-      assert List.last(journalled)["row"] != "result"
+      # SPEC 5.2 (7): a turn that ended does not end on a result. The row that counts is
+      # the last one written before turn.end, not whatever a later step may have written.
+      assert List.last(rows_before_turn_end(steps(name)))["row"] != "result"
 
       replayed = Enum.flat_map(play(name), fn {_event, _expected, frames} -> frames end)
       assert replayed == written

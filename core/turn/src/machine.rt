@@ -13,6 +13,9 @@ use crate::types::{
 pub const MAX_QUEUE: usize = 256;
 /// The most bytes of arguments in one batch, so that the frames that repeat them stay in bounds.
 pub const MAX_ARGS: usize = 524_288;
+/// The most calls in one reply, as the protocol reads them. The duplicate check in `reply`
+/// is quadratic, so this bound is what keeps a direct caller from making it unbounded.
+pub const MAX_CALLS: usize = 128;
 /// Replies cut for length, in a row, after which the turn ends.
 const MAX_CUTS: u32 = 3;
 /// How often a reply with neither text nor calls is asked for again.
@@ -315,6 +318,24 @@ impl Machine {
         resume: bool,
         on_result: bool,
     ) -> Phase {
+        // One call, one result row, as the protocol refuses it: a direct caller that lists
+        // an unfinished call twice is refused whole and stays unopened, rather than
+        // journalling two result rows for one call.
+        let mut seen_at: usize = 0;
+        for call in &unfinished {
+            let mut prev: usize = 0;
+            while prev < seen_at {
+                match (unfinished.get(prev), unfinished.get(seen_at)) {
+                    (Some(other), Some(one)) if other.id == one.id => {
+                        return self.refuse(Refusal::InvalidEvent, Phase::New);
+                    }
+                    _ => {}
+                }
+                prev = prev.saturating_add(1);
+            }
+            seen_at = seen_at.saturating_add(1);
+            let _ = call;
+        }
         self.config = config;
         // An earlier process may have journalled the results and no more. If this turn ends before
         // the model answers them, it still has to write the closing note.
@@ -457,6 +478,9 @@ impl Machine {
     }
 
     fn reply(&mut self, cut: bool, empty_text: bool, calls: Vec<Call>) -> Phase {
+        if calls.len() > MAX_CALLS {
+            return self.refuse(Refusal::InvalidEvent, Phase::Model);
+        }
         // One id, one call: a reply that names a call twice is refused whole, as the
         // protocol refuses it, so a caller that builds the event itself is promised the same.
         let mut at: usize = 0;
