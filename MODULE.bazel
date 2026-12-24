@@ -10,6 +10,7 @@ local_path_override(
 )
 
 bazel_dep(name = "rules_go", version = "0.66.0")
+bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
@@ -31,6 +32,67 @@ go_sdk.download(
 
 # Runs go vet's analyzers as Go targets of this repository build, so a finding fails the build.
 go_sdk.nogo(nogo = "//guest:vet")
+
+# Runs the Python tests on a pinned interpreter; rules_python holds its digests.
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(
+    is_default = True,
+    python_version = "3.12",
+)
+
+# The lint tools that //tools runs, each a release binary. Change a URL together with its sha256.
+pinned_tool = use_repo_rule("//tools:pinned_tool.bzl", "pinned_tool")
+
+pinned_tool(
+    name = "actionlint",
+    binary = "actionlint",
+    sha256 = "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+    url = "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz",
+)
+
+pinned_tool(
+    name = "buildifier",
+    binary = "buildifier",
+    sha256 = "5593d3228f4b1d81a43d6f9672dccd9c09bb760352e5c990250475f03f541e0a",
+    url = "https://github.com/bazelbuild/buildtools/releases/download/v10.3.0/buildifier-linux-amd64",
+)
+
+pinned_tool(
+    name = "gitleaks",
+    binary = "gitleaks",
+    sha256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+    url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz",
+)
+
+pinned_tool(
+    name = "ruff",
+    binary = "ruff",
+    sha256 = "eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5",
+    strip_prefix = "ruff-x86_64-unknown-linux-gnu",
+    url = "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-gnu.tar.gz",
+)
+
+pinned_tool(
+    name = "shellcheck",
+    binary = "shellcheck",
+    sha256 = "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754",
+    strip_prefix = "shellcheck-v0.12.0",
+    url = "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz",
+)
+
+pinned_tool(
+    name = "shfmt",
+    binary = "shfmt",
+    sha256 = "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41",
+    url = "https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64",
+)
+
+pinned_tool(
+    name = "zizmor",
+    binary = "zizmor",
+    sha256 = "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43",
+    url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz",
+)
 
 beam_toolchain = use_repo_rule("//toolchain:beam.bzl", "beam_toolchain")
 

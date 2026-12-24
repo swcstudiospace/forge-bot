@@ -1,5 +1,22 @@
 # Origin: wanda
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 exports_files([
     "elixir_test.sh",
     "format_check.exs",
 ])
+
+# MODULE.bazel repeats Rattle's Rust toolchain settings, so a new RATTLE_COMMIT can leave them stale.
+sh_test(
+    name = "rust_drift_test",
+    size = "small",
+    srcs = ["rust_drift_test.sh"],
+    args = [
+        "$(rootpath @beam//:drift/wanda.MODULE.bazel)",
+        "$(rootpath @beam//:drift/rattle.MODULE.bazel)",
+    ],
+    data = [
+        "@beam//:drift/rattle.MODULE.bazel",
+        "@beam//:drift/wanda.MODULE.bazel",
+    ],
+)

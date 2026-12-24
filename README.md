@@ -6,7 +6,7 @@ One bot that rebuilds Omega Prime from the ground up and merges the agent logic 
 
 ## Build and test
 
-Needs x86-64 Linux with glibc 2.39 or newer, [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, Git, and `qemu-x86_64` on a processor without AVX2.
+Needs x86-64 Linux with glibc 2.39 or newer, [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, Git, `curl`, Python 3.11 or newer for the repository checks, and `qemu-x86_64` on a processor without AVX2.
 
 ```sh
 toolchain/fetch-rattle.sh                     # the pinned Rattle source, into .rattle
@@ -18,6 +18,14 @@ Rattle publishes no compiler binary. Build one from the pinned commit as its REA
 
 Erlang/OTP and Elixir are downloaded at pinned versions. `MODULE.bazel.lock` is enforced: after editing `MODULE.bazel`, run `bazel mod deps --lockfile_mode=update`.
 
+CI's plan job runs these checks, which need no build:
+
+```sh
+python3 -I scripts/check_plan.py
+python3 -I scripts/test_check_provenance.py
+python3 -I scripts/check_provenance.py --cleared <(git show origin/main:sources.toml)
+```
+
 ## Merge gates
 
 A pull request merges only with every check green and a Muse review of 5/5. Every code file names its origin in its first lines (`Origin: wanda`, or `Origin: <source>:<path>` for a port), and CI refuses a port from a source that [sources.toml](sources.toml) does not clear.
@@ -28,3 +36,7 @@ A pull request merges only with every check green and a Muse review of 5/5. Ever
 - [The executor protocol and tools](docs/EXECUTOR.md)
 - [Roadmap: 6 milestones, 25 phases](.planning/ROADMAP.md)
 - [Requirements](.planning/REQUIREMENTS.md)
+
+## Licence
+
+Wanda is licensed under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0). Code taken from other sources keeps its notice in [NOTICE](NOTICE). Report vulnerabilities as [SECURITY.md](SECURITY.md) says.

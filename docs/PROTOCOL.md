@@ -1,6 +1,6 @@
 # Core protocol, version 1
 
-How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 to 8 built.
+How the host and one core process talk. The design is in [SPEC.md](SPEC.md) sections 4 and 5; this page is what Phases 4 to 9 built.
 
 ## Frames
 

@@ -1,0 +1,53 @@
+# Origin: wanda
+"""Lint gates over every file git would publish. `bazel run //tools:format` applies the formatters."""
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# Each gate in lint.sh and the tools it takes, in the order it takes them.
+_GATES = {
+    "actionlint": [
+        "actionlint",
+        "shellcheck",
+    ],
+    "buildifier": ["buildifier"],
+    "gitleaks": ["gitleaks"],
+    "ruff_check": ["ruff"],
+    "ruff_format": ["ruff"],
+    "shellcheck": ["shellcheck"],
+    "shfmt": ["shfmt"],
+    "zizmor": ["zizmor"],
+}
+
+# A gate reads files from every package, which Bazel cannot declare as inputs. So it runs outside the
+# sandbox ("local") and its result is never reused ("external").
+[
+    sh_test(
+        name = gate + "_test",
+        size = "small",
+        srcs = ["lint.sh"],
+        args = [gate] + ["$(rootpath @%s//:%s)" % (tool, tool) for tool in tools],
+        data = ["@%s//:%s" % (tool, tool) for tool in tools],
+        tags = [
+            "external",
+            "local",
+        ],
+    )
+    for gate, tools in _GATES.items()
+]
+
+sh_binary(
+    name = "format",
+    srcs = ["lint.sh"],
+    args = [
+        "format",
+        "$(rootpath @ruff//:ruff)",
+        "$(rootpath @shfmt//:shfmt)",
+        "$(rootpath @buildifier//:buildifier)",
+    ],
+    data = [
+        "@buildifier",
+        "@ruff",
+        "@shfmt",
+    ],
+)

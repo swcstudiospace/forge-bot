@@ -1,0 +1,5 @@
+# Origin: wanda
+self-hosted-runner:
+  # The pool that ci.yml's Bazel job names.
+  labels:
+    - ci-pool

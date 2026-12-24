@@ -14,6 +14,6 @@ elixir_test(
 elixir_test(
     name = "format_test",
     size = "small",
-    data = ["test/conformance_test.exs"],
+    data = glob(["test/**/*.exs"]),
     tests = ["//toolchain:format_check.exs"],
 )

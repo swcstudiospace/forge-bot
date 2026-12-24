@@ -1,0 +1,16 @@
+# Origin: wanda
+# Versions pinned by hand in workflows and toolchain/ (tools, OTP, Elixir, Rust) are not covered.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: bazel
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /guest
+    schedule:
+      interval: weekly

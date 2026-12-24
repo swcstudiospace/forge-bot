@@ -1,6 +1,6 @@
 # The host, version 1
 
-How a session is kept and taken up again. The design is in [SPEC.md](SPEC.md) section 8; this page is what Phase 6 built. The host's side of the pipe to the core is [PROTOCOL.md](PROTOCOL.md).
+How a session is kept and taken up again. The design is in [SPEC.md](SPEC.md) section 8; this page is what Phases 6 to 9 built. The host's side of the pipe to the core is [PROTOCOL.md](PROTOCOL.md).
 
 ## Processes
 

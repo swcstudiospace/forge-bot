@@ -1,0 +1,22 @@
+# Origin: wanda
+"""Tests of the plan and provenance gates, on the pinned Python."""
+
+load("@rules_python//python:py_test.bzl", "py_test")
+
+py_test(
+    name = "test_check_plan",
+    size = "small",
+    srcs = [
+        "check_plan.py",
+        "test_check_plan.py",
+    ],
+)
+
+py_test(
+    name = "test_check_provenance",
+    size = "small",
+    srcs = [
+        "check_provenance.py",
+        "test_check_provenance.py",
+    ],
+)

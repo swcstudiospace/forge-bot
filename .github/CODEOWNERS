@@ -1,0 +1,13 @@
+# Origin: wanda
+# The trust roots: what the merge gates run, what they trust and what the build downloads.
+# This only holds where branch protection requires a review from code owners.
+/.github/        @SomeRandmGuyy
+/scripts/        @SomeRandmGuyy
+/toolchain/      @SomeRandmGuyy
+/sources.toml    @SomeRandmGuyy
+/NOTICE          @SomeRandmGuyy
+/LICENSE         @SomeRandmGuyy
+/SECURITY.md     @SomeRandmGuyy
+/MODULE.bazel*   @SomeRandmGuyy
+/.bazelrc        @SomeRandmGuyy
+/.bazelversion   @SomeRandmGuyy

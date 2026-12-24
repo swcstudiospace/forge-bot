@@ -118,7 +118,11 @@ defmodule Wanda.PortTest do
     path = Path.join(System.tmp_dir!(), "input-#{System.unique_integer([:positive])}")
     File.write!(path, bytes)
 
-    System.cmd("sh", ["-c", ~s(exec "$@" < "$0"), path, executable | args], env: [])
+    try do
+      System.cmd("sh", ["-c", ~s(exec "$@" < "$0"), path, executable | args], env: [])
+    after
+      File.rm!(path)
+    end
   end
 
   test "ends on a length over the limit, with the reason" do

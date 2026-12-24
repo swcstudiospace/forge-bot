@@ -1,2 +1,0 @@
-{"event": {"type": "input", "content": "hello"}, "effects": [{"type": "event.emit", "content": "hello"}]}
-{"event": {"type": "cancel"}, "effects": [{"type": "turn.end", "reason": "interrupted"}]}

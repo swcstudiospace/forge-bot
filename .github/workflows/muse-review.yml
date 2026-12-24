@@ -1,3 +1,4 @@
+# Origin: wanda
 # Owner reversal (2026-12-08): the review job is back on
 # ubuntu-24.04 - GitHub-hosted runners are free and unlimited for
 # public repositories. The self-hosted migration is undone same-day;
@@ -26,15 +27,13 @@
 # (2) Job timeout-minutes is 120 (never 360).
 # (3) The job fails a fork PR in its first step and never skips it, because
 #     GitHub counts a skipped required check as passed.
-# (4) Steps open with an actions/checkout (fetch-depth 0), then a
-#     host-facts step running scripts/ci_host_facts.sh, then Resolve, then
-#     the pinned-SHA checkout. The host-facts step is guarded by
-#     hashFiles('scripts/ci_host_facts.sh') != '' so caller repos without
-#     that script do not break.
+# (4) Steps open with an actions/checkout (fetch-depth 0), then Resolve,
+#     then the pinned-SHA checkout.
 # (5) No pull-request code runs beside the write token and the model
 #     credentials before the driver decides to run it:
 #     - the opening checkout takes the base revision and keeps no
-#       credentials, so host-facts is the reviewed script, never the PR's;
+#       credentials, so no PR content is on disk before Resolve has checked
+#       the PR;
 #     - Resolve refuses a fork PR named through workflow_dispatch (the first
 #       step reads only the pull_request payload) and takes the head branch,
 #       commit and author from the PR itself, never from dispatch inputs;
@@ -42,12 +41,12 @@
 #     - the driver starts with an empty Bun config and no env file, because
 #       its working directory is the PR tree and Bun would otherwise load
 #       that tree's bunfig.toml (`preload` is code execution) and .env.
-#     (4)'s guard and (5) are the deliberate deviations from agent-swarm's
-#     literal caller shape.
+#     (5) is the deliberate deviation from agent-swarm's literal caller shape.
 # Wanda hardening over the organisation template (do not revert on sync):
-# downloads are HTTPS-only with time and size limits, the omp binary is
-# verified here against a pinned sha256 instead of running a remote install
-# script, and inline Python runs isolated (-I) so the PR tree cannot shadow
+# downloads are HTTPS-only with time and size limits, the omp binary and the
+# Qwen package are verified here against a pinned sha256 instead of running a
+# remote install script or `npm install`, credential files written by this job
+# are removed when it ends, and inline Python runs isolated (-I) so the PR tree cannot shadow
 # the standard library. Tool and reviewer installs run outside the PR tree,
 # fork PRs fail, and only authors with write access are reviewed.
 name: Muse Review
@@ -120,16 +119,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The base revision, not the default PR merge commit: the host-facts
-          # step below executes a script from this tree.
+          # The base revision, not the default PR merge commit: nothing from
+          # the PR is checked out until Resolve has accepted it.
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Host facts
-        # Only on pull_request: the checkout above is then the base revision.
-        if: github.event_name == 'pull_request' && hashFiles('scripts/ci_host_facts.sh') != ''
-        run: scripts/ci_host_facts.sh
 
       - name: Resolve pull request
         id: pr
@@ -197,7 +191,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.10"
+          python-version: "3.13"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -298,20 +292,34 @@ jobs:
       # Fallback review bots (five-bot hierarchy: Muse > Claude > DeepSeek >
       # Qwen > OpenRouter; docs/three-bot-review.md). Claude and DeepSeek are
       # API-key providers called directly by the driver (no CLI install). This
-      # template inlines its installs, as the Muse binary step above does; the
-      # same logic ships as the composites actions/install-qwen-cli,
-      # actions/install-omp-cli and actions/qwen-auth
-      # for org workflows that check out ./.org-ci. Nothing these steps write
-      # lands in the workspace, so the exclude list above needs no additions.
+      # template inlines its installs, as the Muse binary step above does;
+      # org workflows that check out ./.org-ci have the composites
+      # actions/install-qwen-cli, actions/install-omp-cli and
+      # actions/qwen-auth. Nothing these steps write lands in the workspace,
+      # so the exclude list above needs no additions.
+      #
+      # The published Qwen package is a self-contained bundle with no required
+      # dependencies, so the verified tarball is unpacked as is: npm never
+      # resolves floating packages or runs install scripts beside this job's
+      # secrets. Bump QWEN_VERSION and QWEN_SHA256 together.
       - name: Install Qwen CLI
         # Outside the PR tree, so no file in it configures this tool.
         working-directory: ${{ runner.temp }}
         env:
           QWEN_VERSION: "0.28.6"
+          QWEN_SHA256: "2b5890c758eb662f1f6e3ce84fd601d76dcf19c0ab37ab70325fe7fef83ef362"
         run: |
           set -euo pipefail
-          npm install -g "@qwen-code/qwen-code@${QWEN_VERSION}"
-          qwen --version
+          asset="https://registry.npmjs.org/@qwen-code/qwen-code/-/qwen-code-${QWEN_VERSION}.tgz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$RUNNER_TEMP/qwen-download.tgz" "$asset"
+          echo "${QWEN_SHA256}  $RUNNER_TEMP/qwen-download.tgz" | sha256sum -c -
+          rm -rf "$RUNNER_TEMP/qwen"
+          mkdir -p "$RUNNER_TEMP/qwen" "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/qwen-download.tgz" -C "$RUNNER_TEMP/qwen" --strip-components=1
+          chmod 0755 "$RUNNER_TEMP/qwen/cli-entry.js"
+          ln -sf "$RUNNER_TEMP/qwen/cli-entry.js" "$RUNNER_TEMP/bin/qwen"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          [ "$("$RUNNER_TEMP/bin/qwen" --version)" = "${QWEN_VERSION}" ]
 
       # Pinned binary install: the release asset is verified here against the
       # sha256 below. Bump OMP_VERSION and OMP_SHA256 together.
@@ -337,8 +345,8 @@ jobs:
       # owner enrolled the org secret MUSE_AUTH_JSON - the contents of a real
       # `muse login` auth.json from the subscription host, proven portable
       # (a scratch-HOME copy reports the subscription tier in `muse usage`
-      # and answers `muse exec`). Materialize it here at mode 0600,
-      # runner-ephemeral; the value comes only from the secrets context
+      # and answers `muse exec`). Materialize it here at mode 0600 (the last
+      # step removes it); the value comes only from the secrets context
       # (masked), is never echoed, committed or uploaded. The preflight fails
       # the job closed when the file does not authenticate. Without the
       # secret the step is a no-op note and the driver still fails closed
@@ -451,3 +459,20 @@ jobs:
           # a `preload` entry runs before the driver, with every secret above).
           : > "$RUNNER_TEMP/bunfig.toml"
           bun --config="$RUNNER_TEMP/bunfig.toml" --env-file=/dev/null "$RUNNER_TEMP/muse-reviewer/src/ship/muse-ci.ts"
+
+      # A self-hosted runner keeps $HOME between jobs, so the credential files
+      # written above must not outlive this one, even when it fails or is
+      # cancelled. Only files this job wrote are removed: without the secret a
+      # host's own login is left alone.
+      - name: Remove review credentials
+        if: always()
+        env:
+          HAS_MUSE_AUTH: ${{ secrets.MUSE_AUTH_JSON != '' }}
+          HAS_QWEN_AUTH: ${{ secrets.QWEN_AUTH_JSON != '' }}
+        run: |
+          if [ "$HAS_MUSE_AUTH" = "true" ]; then
+            rm -f "$HOME/.config/muse/auth.json"
+          fi
+          if [ "$HAS_QWEN_AUTH" = "true" ]; then
+            rm -f "$HOME/.qwen/settings.json" "$HOME/.qwen/subscription_credentials.json"
+          fi

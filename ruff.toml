@@ -1,0 +1,7 @@
+# Lint and format settings for every .py file in the tree.
+line-length = 120
+# CI's plan job also runs the scripts on the runner's own Python, which may be 3.11.
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
