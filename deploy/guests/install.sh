@@ -7,7 +7,8 @@
 #   sudo deploy/guests/install.sh --uninstall  take it out again; the guests' work trees are kept
 #
 # It does not restart Docker (it reloads it), so running containers keep running. It refuses a
-# machine where Nomad or Kata were set up by something else.
+# machine where Nomad or Kata were set up by something else. It runs as root and builds what is in
+# this checkout, so run it only from a checkout you trust.
 set -euo pipefail
 
 nomad_version=2.1.1
@@ -297,7 +298,7 @@ systemctl restart wanda-nomad
 export NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=$ca
 export NOMAD_CLIENT_CERT=$tls/global-cli-nomad.pem NOMAD_CLIENT_KEY=$tls/global-cli-nomad-key.pem
 api() { curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" --key "$NOMAD_CLIENT_KEY" "$@"; }
-led() { [[ $(api "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) == *4647* ]]; }
+led() { [[ $(api "$NOMAD_ADDR/v1/status/leader" 2>/dev/null || true) == *4647* ]]; } # its RPC port
 for _ in $(seq 150); do
   ! led || break
   sleep 0.2

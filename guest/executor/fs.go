@@ -470,7 +470,7 @@ func (s *Server) stage(directory string, data []byte) (*os.File, string, *opErro
 
 func (s *Server) syncDirectory(path string) error {
 	directory, err := s.root.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY, 0)
-	if err != nil {
+	if err != nil { // the caller says so: the new name may not survive a crash
 		return err
 	}
 	return errors.Join(syncDir(directory), directory.Close())

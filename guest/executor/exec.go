@@ -240,11 +240,16 @@ func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
 	err := p.command.Wait()
 	if !held {
 		// Wait has reaped the leader, so nothing may kill by its number from here on. A kernel that
-		// cannot wait without reaping: cleaning up late is better than not at all.
+		// cannot wait without reaping: cleaning up late is better than not at all, by the number
+		// only while no other process has taken it.
 		p.mu.Lock()
 		p.reaped = true
 		p.mu.Unlock()
-		_ = killAll(leader, p.mark)
+		if errors.Is(syscall.Kill(leader, 0), syscall.ESRCH) {
+			_ = killAll(leader, p.mark)
+		} else {
+			killEach(-1, p.mark)
+		}
 	}
 
 	state := p.command.ProcessState
@@ -383,9 +388,22 @@ func requestMark() (string, error) {
 // meanwhile.
 func killAll(leader int, mark string) error {
 	group := syscall.Kill(-leader, syscall.SIGKILL)
-	found := false
+	found := killEach(leader, mark)
+	switch {
+	case !errors.Is(group, syscall.ESRCH):
+		return group
+	case found:
+		return nil
+	default:
+		return os.ErrProcessDone
+	}
+}
+
+// killEach kills the processes of the session or with the mark until none is left, or the rounds are
+// spent, and says whether there were any. A negative session matches none.
+func killEach(session int, mark string) (found bool) {
 	for range killRounds {
-		members := processesOf(leader, mark)
+		members := processesOf(session, mark)
 		if len(members) == 0 {
 			break
 		}
@@ -395,14 +413,7 @@ func killAll(leader int, mark string) error {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	switch {
-	case !errors.Is(group, syscall.ESRCH):
-		return group
-	case found:
-		return nil
-	default:
-		return os.ErrProcessDone
-	}
+	return found
 }
 
 // processesOf gives the processes that have not ended and are in the leader's session or carry the
