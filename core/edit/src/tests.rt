@@ -47,8 +47,9 @@ fn refuses_lines_that_were_not_shown()
     assert!(verdict(10, &[(0, 4), (5, 10)], &[(3, 6)]) == (4, 0, 4));
     assert!(verdict(10, &[(0, 4)], &[(0, 1), (7, 7)]) == (4, 1, 6));
     assert!(verdict(10, &[(1, 10)], &[(0, 0)]) == (4, 0, 0));
-    // Shown runs out of order: the refusal line is past the run holding the part's first line.
-    assert!(verdict(10, &[(3, 6), (0, 3)], &[(1, 5)]) == (4, 0, 3));
+    // Runs out of order or over each other: the line named is the first that no run holds.
+    assert!(verdict(10, &[(3, 6), (0, 3)], &[(1, 5)]) == (0, 0, 0));
+    assert!(verdict(10, &[(4, 6), (0, 3)], &[(1, 5)]) == (4, 0, 3));
     assert!(verdict(10, &[(0, 4), (0, 3)], &[(1, 5)]) == (4, 0, 4));
     assert!(verdict(10, &[(0, 3), (0, 4)], &[(1, 5)]) == (4, 0, 4));
 }
