@@ -5,8 +5,6 @@ defmodule Wanda.Executor.Guest.Files do
   hash, and `Wanda.Executor.Guest.Shown` reads that back before the file is changed.
   """
 
-  require Logger
-
   alias Wanda.{EditCheck, Guest}
   alias Wanda.Executor.Guest.{Shown, Text}
 
@@ -124,8 +122,7 @@ defmodule Wanda.Executor.Guest.Files do
   @doc "Writes a whole file: a new one, or one whose every line the model has been shown."
   def write(%{"path" => path, "content" => new}, versions, opts)
       when is_binary(path) and is_binary(new) do
-    with :ok <- outside_git(path),
-         :ok <- fits(new) do
+    with :ok <- fits(new) do
       case request(opts, "stat", %{"path" => path}) do
         {:error, "not_found: " <> _} -> put(opts, path, new, "absent")
         {:ok, _there} -> write_over(opts, path, new, versions)
@@ -171,7 +168,6 @@ defmodule Wanda.Executor.Guest.Files do
     fields = %{"path" => path, "data_b64" => Base.encode64(data), "expect_hash" => expected}
 
     with :ok <- outside_git(path),
-         :ok <- no_link(opts, path),
          {:ok, %{"hash" => hash}} <- request(opts, "write", fields) do
       total = length(Text.lines(data))
 
@@ -450,10 +446,7 @@ defmodule Wanda.Executor.Guest.Files do
   defp unchecked(_failure), do: {:error, "the edit could not be checked, so nothing was changed"}
 
   defp whole(opts, path) do
-    # Checked before the file is read, not only at the write in `put/4`: an
-    # edit of `.git/...` is refused however it is spelled, before any read.
-    with :ok <- outside_git(path),
-         {:ok, data, result} <- fetch(opts, path, %{"limit" => @edit_bytes}),
+    with {:ok, data, result} <- fetch(opts, path, %{"limit" => @edit_bytes}),
          true <- result["eof"] || {:error, "the file is too large to edit"},
          :ok <- readable(data, false) do
       {:ok, data, result}
@@ -473,115 +466,14 @@ defmodule Wanda.Executor.Guest.Files do
     end
   end
 
-  # A component that is a link is not written through: `link -> .git` would
-  # otherwise reach `.git` under a name the spelling check above passes.
-  # Only a stat that says `link` blocks; anything else (absent, unreadable)
-  # is left for the write itself to refuse.
-  # Checked on the same decoded spelling `outside_git/1` uses, so a component
-  # reached only through that spelling is the prefix stat'ed here. The guest
-  # repeats this at write time, where no round-trip separates check and write.
-  defp no_link(opts, path) do
-    case decoded_for_check(path) do
-      {:ok, decoded_path} ->
-        # Stat every spelling the write could take: the decoded one (a component
-        # only that spelling reaches) and the original one the guest is given.
-        prefixes =
-          [decoded_path, path]
-          |> Enum.flat_map(fn spelling ->
-            spelling
-            |> Shown.normalize()
-            |> String.split("/")
-            |> Enum.scan("", fn name, seen ->
-              if seen == "", do: name, else: seen <> "/" <> name
-            end)
-          end)
-          |> Enum.uniq()
-
-        if Enum.any?(prefixes, fn prefix ->
-             match?({:ok, %{"kind" => "link"}}, request(opts, "stat", %{"path" => prefix}))
-           end),
-           do: {:error, "the path is a link: write what it names"},
-           else: :ok
-
-      :error ->
-        {:error, "the path could not be checked, so nothing was written"}
-    end
-  end
-
   # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary
   # `git` command. The case of a name does not matter to some file systems.
-  # Fail closed: decode the whole path until it stops changing, and refuse if it has not
-  # settled after many rounds or holds a NUL. A bounded 3 rounds let a separator or the
-  # dot of `.git` encoded more times than that through, to be decoded again downstream.
   defp outside_git(path) do
-    case decoded_for_check(path) do
-      {:ok, decoded_path} ->
-        names =
-          decoded_path
-          |> String.split("/")
-          |> Enum.map(&git_name/1)
+    names = path |> Shown.normalize() |> String.split("/")
 
-        if Enum.any?(names, &(&1 == ".git")),
-          do: {:error, "nothing under .git is written or edited"},
-          else: :ok
-
-      :error ->
-        {:error, "the path could not be checked, so nothing was written"}
-    end
-  rescue
-    error ->
-      Logger.error("the path could not be checked for .git: #{inspect(error)}")
-      {:error, "the path could not be checked, so nothing was written"}
-  end
-
-  # Some file systems fold case and drop trailing dots and spaces, and a separator may be
-  # spelled `\` or percent-encoded: what they would take for `.git` is refused here. What
-  # precedes a `:` names the file on a stream-spelling system (`a/.git:stream` is `.git`).
-  defp git_name(name) do
-    name
-    |> decoded()
-    |> String.normalize(:nfkc)
-    |> String.split(":", parts: 2)
-    |> hd()
-    |> then(&Regex.replace(~r/[ \t.]+$/, &1, ""))
-    |> String.downcase(:ascii)
-  end
-
-  # The one decoded spelling both checks share: percent-decoded until settled,
-  # NFKC-folded, with every separator spelling folded to `/`.
-  defp decoded_for_check(path) do
-    case fully_decoded(path) do
-      {:ok, decoded_path} ->
-        {:ok,
-         decoded_path
-         |> String.normalize(:nfkc)
-         |> String.replace(["\\", "／", "＼", "∕", "⁄", "╲", "⧵"], "/")}
-
-      :error ->
-        :error
-    end
-  end
-
-  defp fully_decoded(path), do: fully_decoded(path, 16)
-
-  defp fully_decoded(path, 0) do
-    if decoded(path) != path or String.contains?(path, <<0>>), do: :error, else: {:ok, path}
-  end
-
-  defp fully_decoded(path, left) do
-    replaced = decoded(path)
-
-    cond do
-      String.contains?(replaced, <<0>>) -> :error
-      replaced == path -> {:ok, path}
-      true -> fully_decoded(replaced, left - 1)
-    end
-  end
-
-  defp decoded(path) do
-    Regex.replace(~r/%([0-9a-fA-F]{2})/, path, fn _match, hex ->
-      <<String.to_integer(hex, 16)>>
-    end)
+    if Enum.any?(names, &(String.downcase(&1, :ascii) == ".git")),
+      do: {:error, "nothing under .git is written or edited"},
+      else: :ok
   end
 
   defp request(opts, op, fields) do
@@ -597,20 +489,12 @@ defmodule Wanda.Executor.Guest.Files do
   end
 
   # A guest of another version may leave out what is read here.
-  # Every field a caller of `read` reads unconditionally when `from_line` is given is
-  # required then; without it only what `whole/2` reads (`hash`, `eof`) and `size` if
-  # present must be sound.
   defp answers?("read", fields, %{"data_b64" => data, "hash" => hash, "eof" => eof} = result),
     do:
       is_binary(data) and hash?(hash) and is_boolean(eof) and
-        (not is_map_key(result, "size") or is_integer(result["size"])) and
-        (not is_map_key(result, "cut") or is_boolean(result["cut"])) and
         (not is_map_key(fields, "from_line") or window?(result))
 
-  defp answers?("stat", _fields, %{"kind" => kind, "size" => size} = result),
-    do:
-      kind in ["file", "directory", "link", "other"] and is_integer(size) and
-        (not is_map_key(result, "mode") or is_integer(result["mode"]))
+  defp answers?("stat", _fields, _result), do: true
   defp answers?("write", _fields, %{"hash" => hash}), do: hash?(hash)
 
   defp answers?("list", _fields, %{"entries" => entries, "truncated" => truncated}),
@@ -619,12 +503,10 @@ defmodule Wanda.Executor.Guest.Files do
   defp answers?("search", _fields, %{"files" => files, "truncated" => cut, "skipped" => skipped}),
     do: is_list(files) and Enum.all?(files, &file?/1) and is_boolean(cut) and is_integer(skipped)
 
-  # An op this layer does not name is read as the map the guest answered; the ops
-  # above keep requiring every field their callers read unconditionally.
-  defp answers?(_op, _fields, result), do: is_map(result)
+  defp answers?(_op, _fields, _result), do: false
 
-  defp window?(%{"total_lines" => total} = result),
-    do: is_integer(total) and (not is_map_key(result, "cut") or is_boolean(result["cut"]))
+  defp window?(%{"total_lines" => total, "cut" => cut}),
+    do: is_integer(total) and is_boolean(cut)
 
   defp window?(_result), do: false
 
@@ -637,6 +519,7 @@ defmodule Wanda.Executor.Guest.Files do
 
   defp line_match?(%{"line" => line, "text" => text, "cut" => cut}),
     do: is_integer(line) and line >= 1 and is_binary(text) and is_boolean(cut)
+
   defp line_match?(_match), do: false
 
   defp hash?(hash), do: is_binary(hash) and byte_size(hash) >= @tag_size

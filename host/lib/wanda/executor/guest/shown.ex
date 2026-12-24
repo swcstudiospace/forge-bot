@@ -20,8 +20,6 @@ defmodule Wanda.Executor.Guest.Shown do
   """
   @spec normalize(String.t()) :: String.t()
   def normalize(path) do
-    # A backslash is a name character on the guest, not a separator: folding
-    # it to `/` would conflate two distinct files.
     names =
       path
       |> String.split("/")
@@ -50,9 +48,7 @@ defmodule Wanda.Executor.Guest.Shown do
   end
 
   @doc """
-  Where the output of a job that the model has already been given ends, for each stream. Only
-  results before the last reply count, besides an earlier call in that reply that has answered:
-  a result of the call itself, or of a call after it, has not been given to the model yet. With
+  Where the output of a job that the model has already been given ends, for each stream. With
   `repeat`, a call before the call `id` in the same reply reads the job and has not answered yet:
   both start from the same place, so only the first may give the output.
   """
@@ -63,57 +59,9 @@ defmodule Wanda.Executor.Guest.Shown do
         }
   def offsets(context, job, id \\ nil) do
     newest = Enum.reverse(context)
-    {since, from_reply} = Enum.split_while(newest, &(&1["role"] != "assistant"))
-    earlier = earlier_calls(from_reply, id)
-    prior = prior_messages(newest, from_reply)
-    default = %{stdout: 0, stderr: 0}
-
-    seen =
-      given_from_earlier(since, earlier, job) ||
-        Enum.find_value(prior, default, &given(&1, job))
-
-    if repeat?(since, earlier, job), do: Map.put(seen, :repeat, true), else: seen
+    seen = Enum.find_value(newest, %{stdout: 0, stderr: 0}, &given(&1, job))
+    if repeat?(newest, job, id), do: Map.put(seen, :repeat, true), else: seen
   end
-
-  # With no reply in the context every message is before the call; with one, only what came
-  # before it is counted as shown, as in `versions/2`.
-  defp prior_messages(newest, []), do: newest
-  defp prior_messages(_newest, [_reply | before_reply]), do: before_reply
-
-  # The calls before `id` in the last reply, or nil when `id` is not one of them.
-  defp earlier_calls([%{"calls" => calls} | _], id) when is_binary(id) and is_list(calls) do
-    case Enum.split_while(calls, &(&1["id"] != id)) do
-      {earlier, [_this | _]} -> earlier
-      _not_in_the_reply -> nil
-    end
-  end
-
-  defp earlier_calls(_from_reply, _id), do: nil
-
-  # The newest result after the reply from an earlier call that read this job. A result of any
-  # other call, the call itself included, does not move where this call starts.
-  defp given_from_earlier(since, earlier, job) do
-    ids =
-      for call <- earlier || [],
-          reads?(call, job),
-          is_binary(call["id"]),
-          into: MapSet.new(),
-          do: call["id"]
-
-    if MapSet.size(ids) == 0,
-      do: nil,
-      else: Enum.find_value(since, &given_earlier(&1, job, ids))
-  end
-
-  defp given_earlier(%{"id" => id} = message, job, ids) when is_binary(id) do
-    if MapSet.member?(ids, id), do: given(message, job)
-  end
-
-  defp given_earlier(%{"call_id" => id} = message, job, ids) when is_binary(id) do
-    if MapSet.member?(ids, id), do: given(message, job)
-  end
-
-  defp given_earlier(_message, _job, _ids), do: nil
 
   defp given(
          %{
@@ -128,36 +76,16 @@ defmodule Wanda.Executor.Guest.Shown do
 
   defp given(_message, _job), do: nil
 
-  # Only binary ids name a call: a missing id (nil) must never collide with another.
-  # Tool rows carry the call's id as `"id"` (`Wanda.Projection` takes it from the
-  # result row); `"call_id"` is kept for rows that spell it so. Only tool rows count.
-  defp repeat?(since, earlier, job) do
-    answered =
-      for message <- since,
-          message["role"] == "tool",
-          answered_id <- [message["id"], message["call_id"]],
-          is_binary(answered_id),
-          into: MapSet.new(),
-          do: answered_id
+  defp repeat?(newest, job, id) do
+    {since, from_reply} = Enum.split_while(newest, &(&1["role"] != "assistant"))
 
-    # An earlier look that answered as a repeat itself gave no offsets, so a later
-    # look in the same reply is a repeat too, even when this call's context was
-    # rebuilt after the first look answered: starting from the first look's
-    # offsets would give its output again.
-    offsetless =
-      for message <- since,
-          message["role"] == "tool",
-          is_binary(message["id"] || message["call_id"]),
-          given(message, job) == nil,
-          into: MapSet.new(),
-          do: message["id"] || message["call_id"]
-
-    Enum.any?(
-      earlier || [],
-      &(reads?(&1, job) and is_binary(&1["id"]) and
-          (not MapSet.member?(answered, &1["id"]) or
-             MapSet.member?(offsetless, &1["id"])))
-    )
+    with [%{"calls" => calls} | _] <- from_reply,
+         {earlier, [_this | _]} <- Enum.split_while(calls, &(&1["id"] != id)) do
+      answered = MapSet.new(since, & &1["id"])
+      Enum.any?(earlier, &(reads?(&1, job) and not MapSet.member?(answered, &1["id"])))
+    else
+      _not_in_the_reply -> false
+    end
   end
 
   defp reads?(%{"name" => name, "args" => %{"job" => job}}, job),

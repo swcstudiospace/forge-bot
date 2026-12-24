@@ -87,6 +87,28 @@ func TestAReadByLinesGivesWholeLines(t *testing.T) {
 	}
 }
 
+func TestAWriteDoesNotGoThroughALinkedDirectory(t *testing.T) {
+	h := greeted(t)
+	file(t, h.dir, ".git/config", "kept\n")
+	if err := os.Symlink(".git", filepath.Join(h.dir, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"docs/config", "docs/hooks/pre-commit"} {
+		expect := absent
+		if path == "docs/config" {
+			expect = hashOf("kept\n")
+		}
+		r, _, _ := h.ask("w", "write", map[string]any{"path": path, "data_b64": []byte("x"), "expect_hash": expect})
+		if code(r) != "not_a_file" {
+			t.Fatalf("%s: %q", path, code(r))
+		}
+	}
+	kept, err := os.ReadFile(filepath.Join(h.dir, ".git/config"))
+	if _, made := os.Stat(filepath.Join(h.dir, ".git/hooks")); err != nil || string(kept) != "kept\n" || made == nil {
+		t.Fatalf("%q %v", kept, err)
+	}
+}
+
 func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	h := greeted(t)
 	file(t, h.dir, "a.go", "\ufeffpackage a\r\nfunc Wanda() {}\n")

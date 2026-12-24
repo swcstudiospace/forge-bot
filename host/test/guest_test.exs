@@ -383,17 +383,15 @@ defmodule Wanda.GuestTest do
     assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
   end
 
-  test "a guest that takes no more requests is not stopped for one slow hand-over", context do
-    # As one momentarily stuck: a single hand-over that times out there must not kill the
-    # guest and every other job it tracks. The queued request is cancelled by ref when
-    # the guest takes it, and the guest goes on serving.
+  @tag :capture_log
+  test "a guest that takes no more requests is stopped", context do
+    monitor = Process.monitor(context.guest)
+    # As one that is stuck writing to an executor that no longer reads.
     :sys.suspend(context.guest)
 
     assert {:error, "unavailable", _} = Guest.request(context.guest, "stat", %{}, hand_over: 100)
-    assert Process.alive?(context.guest)
 
-    :sys.resume(context.guest)
-    assert {:ok, _} = run(context, "shell", %{"command" => "true"})
+    assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
   end
 
   @tag :capture_log

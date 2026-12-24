@@ -16,7 +16,7 @@ defmodule Wanda.ToolLayerTest do
     def init(answer), do: {:ok, answer}
 
     @impl true
-    def handle_call({:request, op, fields, _ref}, {caller, _tag}, answer) do
+    def handle_call({:request, op, fields}, {caller, _tag}, answer) do
       id = "r#{System.unique_integer([:positive])}"
       {pieces, result} = answer.(op, fields)
 
@@ -71,12 +71,7 @@ defmodule Wanda.ToolLayerTest do
           "a/../.git/config",
           "sub/.GIT/config",
           "x//.Git/./HEAD",
-          "/.git",
-          ".git%2fconfig",
-          "%2525252egit/config",
-          "a/.git:stream",
-          ".git%3astream",
-          "a/.git%3a%73tream/config"
+          "/.git"
         ] do
       assert {:error, "nothing under .git" <> _} =
                run(guest, "write", %{"path" => path, "content" => "x"})
@@ -114,13 +109,12 @@ defmodule Wanda.ToolLayerTest do
     assert {:ok, %{"stdout" => "café!�", "stderr" => "€"}} =
              run(guest, "shell", %{"command" => "x"})
 
-    # The half that nothing completes is passed on at the end, invalid bytes
-    # replaced exactly as in the result, not raw.
+    # The half that nothing completes is passed on as it is, at the end.
     assert emitted() == [
              {"stdout", "caf"},
              {"stdout", "é!"},
              {"stderr", "€"},
-             {"stdout", "�"}
+             {"stdout", <<0xC3>>}
            ]
   end
 
@@ -162,13 +156,13 @@ defmodule Wanda.ToolLayerTest do
     assert run(partial, "job_kill", %{"job" => "j"}) == {:error, @unread}
   end
 
-  test "a job_kill that ended nothing may still say exit_code is nil" do
+  test "a job_kill that ended nothing is an answer, not an error" do
     guest =
       guest(fn "job_kill", _fields ->
-        {[], {:ok, %{"ended_it" => false, "exit_code" => nil, "signal" => nil}}}
+        {[], {:ok, %{"ended_it" => false, "exit_code" => 0}}}
       end)
 
-    assert {:ok, %{"ended_it" => false, "exit_code" => nil, "job" => "j"}} =
+    assert {:ok, %{"ended_it" => false, "exit_code" => 0, "job" => "j"}} =
              run(guest, "job_kill", %{"job" => "j"})
   end
 
@@ -182,10 +176,9 @@ defmodule Wanda.ToolLayerTest do
     end
   end
 
-  test "plan mode, which runs only reads, does not let a job be ended" do
+  test "plan mode, which runs only reads, lets a job be ended" do
     reads = for %{"class" => "read", "name" => name} <- Tools.tools(), do: name
-    assert Enum.sort(reads) == ~w(job_poll job_wait list read search)
-    assert %{"class" => "execute"} = Enum.find(Tools.tools(), &(&1["name"] == "job_kill"))
+    assert Enum.sort(reads) == ~w(job_kill job_poll job_wait list read search)
   end
 
   test "two looks at one job in one reply do not give the same output twice" do
@@ -222,35 +215,5 @@ defmodule Wanda.ToolLayerTest do
     # Once the first has answered in the context, the second goes on from where it ended.
     answered = %{"role" => "tool", "id" => "c1", "name" => "job_poll", "content" => given}
     assert {:ok, %{"stdout_next" => _}} = look.(second, [reply, answered])
-
-    # With a third look in the same reply, the second answered as a repeat (no
-    # offsets): the third is a repeat too, not a re-read from the first's offsets.
-    third = %{"id" => "c3", "name" => "job_poll", "args" => %{"job" => "j"}}
-    reply3 = %{"role" => "assistant", "text" => "", "calls" => calls ++ [third]}
-    repeat_result = %{"role" => "tool", "id" => "c2", "name" => "job_wait", "content" => again}
-    assert {:ok, %{"stdout" => ""} = third_again} = look.(third, [reply3, answered, repeat_result])
-    refute is_map_key(third_again, "stdout_next")
-  end
-
-  test "an older guest without offsets: a cut character is read again at the next look" do
-    guest =
-      guest(fn "job_wait", fields ->
-        if fields["stdout_from"] == 0 do
-          {[{"stdout", <<"caf", 0xC3>>}], {:ok, %{"state" => "running", "more" => false}}}
-        else
-          {[{"stdout", <<0xC3, 0xA9, "!">>}], {:ok, %{"state" => "exited", "more" => false}}}
-        end
-      end)
-
-    look = fn from ->
-      run(guest, "job_poll", %{"job" => "j"}, %{context: %{stdout: from, stderr: 0}})
-    end
-
-    # `live/1` stores the raw piece (cut bytes included), so the fallback offset is the
-    # raw count backed off by the cut byte: 4 - 1 = 3, and the next look re-reads it.
-    assert {:ok, %{"stdout" => "caf", "stdout_next" => 3}} = look.(0)
-    assert emitted() == [{"stdout", "caf"}]
-    assert {:ok, %{"stdout" => "é!", "stdout_next" => 6}} = look.(3)
-    assert emitted() == [{"stdout", "é!"}]
   end
 end

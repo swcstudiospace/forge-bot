@@ -17,12 +17,11 @@ defmodule Wanda.Lease do
 
   require Logger
 
-  @enforce_keys [:dir, :epoch]
+  @enforce_keys [:dir, :epoch, :claim]
   defstruct [:dir, :epoch, :claim]
 
   # `claim` is what this holder wrote into its file, which no other holder writes.
-  # It is not enforced, so a lease built by older code (without it) still works.
-  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer(), claim: binary() | nil}
+  @type t :: %__MODULE__{dir: Path.t(), epoch: pos_integer(), claim: binary()}
 
   @doc "Takes the lease for the calling process, unless a live process holds it."
   @spec acquire(Path.t(), Path.t()) :: {:ok, t()} | {:error, :locked | :no_proc | term()}
@@ -42,19 +41,11 @@ defmodule Wanda.Lease do
 
   @doc "Whether the lease was not given up and no one has taken a later one."
   @spec held?(t()) :: boolean()
-  def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) when is_binary(claim) do
+  # Asked before every commit, so the directory is not listed. The next holder takes the next
+  # epoch, and a holder after that one removes this file.
+  def held?(%__MODULE__{dir: dir, epoch: epoch, claim: claim}) do
     File.read(file(dir, epoch)) == {:ok, claim} and
-      highest(dir) == epoch and
-      not released?(dir, epoch)
-  end
-
-  # A lease built without its claim (older code): held only if the file
-  # names this very process, as it did before the claim was kept.
-  def held?(%__MODULE__{dir: dir, epoch: epoch}) do
-    holder = holder(dir, epoch)
-
-    holder["process"] == List.to_string(:erlang.pid_to_list(self())) and
-      highest(dir) == epoch and
+      not File.exists?(file(dir, epoch + 1)) and
       not released?(dir, epoch)
   end
 
@@ -76,29 +67,18 @@ defmodule Wanda.Lease do
            do: File.mkdir(dir)
 
     case made do
-      # Ancestors may not be ours to sync: best-effort there, strict for the
-      # lease's own directory in `taken/2`.
-      :ok -> sync_dir(parent, true)
-      {:error, :eexist} -> if File.dir?(dir), do: sync_dir(parent, true), else: {:error, :enotdir}
+      :ok -> sync_dir(parent)
+      {:error, :eexist} -> if File.dir?(dir), do: sync_dir(parent), else: {:error, :enotdir}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp sync_dir(dir, best_effort \\ false) do
+  defp sync_dir(dir) do
     with {:ok, fd} <- :file.open(dir, [:read, :raw, :directory]) do
-      result =
-        case :file.sync(fd) do
-          {:error, reason} when best_effort and reason in [:einval, :eacces, :eperm] -> :ok
-          {:error, :einval} -> :ok
-          synced -> synced
-        end
-
+      result = :file.sync(fd)
       _ = :file.close(fd)
       result
     end
-  else
-    {:error, reason} when best_effort and reason in [:eacces, :eperm, :einval, :enoent] -> :ok
-    other -> other
   end
 
   # What a claim says of the calling process, which others need to tell whether it still lives.
@@ -106,10 +86,10 @@ defmodule Wanda.Lease do
     started = start_time(proc, System.pid())
     boot = boot_id(proc)
 
-    if started && boot not in [nil, ""] do
+    if started && boot do
       {:ok,
        %{
-         "os_pid" => Integer.to_string(System.pid()),
+         "os_pid" => System.pid(),
          "started" => started,
          "boot" => boot,
          "process" => List.to_string(:erlang.pid_to_list(self()))
@@ -146,10 +126,7 @@ defmodule Wanda.Lease do
   defp taken(dir, %__MODULE__{epoch: epoch} = lease) do
     # The link is durable only once the directory is. A lease that is not is given back.
     with true <- highest(dir) == epoch,
-         :ok <- sync_dir(dir),
-         # The directory's own entry is durable only once its parent is: whoever made
-         # `dir` may have died before syncing it, which would lose the lease file.
-         :ok <- sync_dir(Path.dirname(dir)) do
+         :ok <- sync_dir(dir) do
       prune(dir, epoch)
       {:ok, lease}
     else
@@ -196,14 +173,11 @@ defmodule Wanda.Lease do
          proc,
          current_boot
        )
-       when (is_binary(os_pid) or is_integer(os_pid)) and is_binary(process) do
-    # Claims written by older code hold the pid as an integer; read it as the string it names.
-    os_pid = to_string(os_pid)
-
+       when is_binary(os_pid) and is_binary(process) do
     cond do
       boot != current_boot or start_time(proc, os_pid) != started -> false
       # This BEAM: the holder is one of its processes, which may have died since.
-      os_pid == Integer.to_string(System.pid()) -> process_alive?(process)
+      os_pid == System.pid() -> process_alive?(process)
       true -> true
     end
   end

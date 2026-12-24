@@ -55,68 +55,11 @@ defmodule Wanda.Policy do
     end
   end
 
-  # The rules are read at every turn, from many processes, so what was already said is kept
-  # node-wide in `:persistent_term`, not per-process: a staying problem is said once, and
-  # again only if it goes and comes back. The kept map is bounded; past the bound it is
-  # reset, which may say a staying problem once more.
-  @reported_max 64
-
+  # The rules are read at every turn, so a problem that stays is said once by the process that
+  # reads them, and again only if it goes and comes back.
   defp report(source, problems) do
-    lock = {__MODULE__, :report}
-
-    # Serialize the read-modify-write: without it concurrent turns both log the same problem.
-    # The lock is only for the bookkeeping: it is let go before any logging,
-    # so IO under it cannot stall other reporters, and if it is not got the
-    # dedup is still recorded (best effort) so the next turn is not a storm.
-    locked =
-      try do
-        :global.set_lock(lock, [node()], 5_000)
-      catch
-        :exit, _reason -> false
-      end
-
-    fresh =
-      try do
-        key = {__MODULE__, :reported}
-        reported = :persistent_term.get(key, %{})
-        fresh = problems -- Map.get(reported, source, [])
-
-        # Without the lock another reporter owns the bookkeeping: say what is fresh
-        # here but record nothing, so the problem is not silenced until it changes.
-        if locked do
-          # A healthy source keeps no entry: storing `[]` for every distinct source would
-          # fill the bound with silence and reset it, re-logging staying problems. Past
-          # the bound one other entry goes, not every other source's dedup state.
-          reported =
-            cond do
-              problems == [] ->
-                Map.delete(reported, source)
-
-              map_size(reported) >= @reported_max and not is_map_key(reported, source) ->
-                reported
-                |> Map.delete(reported |> Map.keys() |> hd())
-                |> Map.put(source, problems)
-
-              true ->
-                Map.put(reported, source, problems)
-            end
-
-          :persistent_term.put(key, reported)
-        end
-
-        fresh
-      after
-        if locked do
-          try do
-            :global.del_lock(lock, [node()])
-          catch
-            :exit, _reason -> :ok
-          end
-        end
-      end
-
-    if locked, do: Enum.each(fresh, fn {level, message} -> Logger.log(level, message) end)
-    :ok
+    before = Process.put({__MODULE__, source}, problems) || []
+    for {level, message} <- problems -- before, do: Logger.log(level, message)
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)

@@ -26,7 +26,7 @@ defmodule Wanda.Recovery do
 
     for session <- sessions(config.root), interrupted?(config, session, now) do
       start(config, session)
-      Process.sleep(config.recover_every_ms || 0)
+      Process.sleep(config.recover_every_ms)
     end
 
     :ok
@@ -36,9 +36,7 @@ defmodule Wanda.Recovery do
   defp sessions(root) do
     case File.ls(root) do
       {:ok, names} ->
-        names
-        |> Enum.filter(&(Regex.match?(@id, &1) and real_dir?(Path.join(root, &1))))
-        |> Enum.sort()
+        names |> Enum.filter(&Regex.match?(@id, &1)) |> Enum.sort()
 
       {:error, reason} ->
         Logger.error("no session is taken up: #{root} cannot be read: #{inspect(reason)}")
@@ -56,44 +54,10 @@ defmodule Wanda.Recovery do
     end
   end
 
-  # `lstat` does not follow links: a symlink named as a session is not one, and a journal
-  # reached through a link is not read as this root's.
-  defp real_dir?(path) do
-    match?({:ok, %File.Stat{type: :directory}}, File.lstat(path))
-  end
-
-  defp real_file?(path) do
-    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
-  end
-
   defp interrupted?(config, session, now) do
     dir = Path.join(config.root, session)
-    journal = Journal.path(dir)
 
-    cond do
-      not real_dir?(dir) ->
-        false
-
-      # A journal that is there but is not a regular file cannot be read: say so,
-      # as `recent_work?/3` does for one that fails to parse. A missing one is a
-      # session that was never started, which is left alone in silence.
-      not real_file?(journal) ->
-        case File.lstat(journal) do
-          {:ok, _stat} ->
-            Logger.warning("session #{session} is not taken up: its journal is not a file")
-            false
-
-          {:error, :enoent} ->
-            false
-
-          {:error, reason} ->
-            Logger.warning("session #{session} is not taken up: its journal is #{inspect(reason)}")
-            false
-        end
-
-      true ->
-        recent_work?(config, dir, now)
-    end
+    File.exists?(Journal.path(dir)) and recent_work?(config, dir, now)
   end
 
   defp recent_work?(config, dir, now) do

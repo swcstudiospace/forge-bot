@@ -4,8 +4,8 @@ defmodule Wanda.Executor.Guest.Declarations do
   The tools as data: what the core needs of each (`name`, `class`, `decision`, `required`,
   `interruptible`) and what a model is told (`description`, `parameters` as a JSON schema).
 
-  `job_kill` is of class `execute`: it ends a process, so plan mode (reads only) refuses it.
-  The guest ends only the session's own jobs.
+  `job_kill` is of class `read` although it ends a process: plan mode runs only reads, and a job
+  started before it must still be one the session can end. The guest ends only the session's own.
   """
 
   @decisions ~w(allow ask deny)
@@ -127,7 +127,7 @@ defmodule Wanda.Executor.Guest.Declarations do
       |> Map.put("interruptible", true),
       tool(
         "job_kill",
-        "execute",
+        "read",
         "allow",
         "Ends a job and everything that it started.",
         %{"job" => text("The job")},

@@ -54,47 +54,6 @@ defmodule Wanda.CodingTextTest do
     assert Shown.offsets(context, "none") == %{stdout: 0, stderr: 0}
   end
 
-  test "offsets are bounded by the reply that makes the call" do
-    poll = fn id, out, err ->
-      %{
-        "role" => "tool",
-        "id" => id,
-        "name" => "job_poll",
-        "content" => %{"job" => "j", "stdout_next" => out, "stderr_next" => err}
-      }
-    end
-
-    calls =
-      for id <- ["c1", "c2", "c3"],
-        do: %{"id" => id, "name" => "job_poll", "args" => %{"job" => "j"}}
-
-    reply = %{"role" => "assistant", "text" => "", "calls" => calls}
-    prior = poll.("c0", 3, 1)
-    first = poll.("c1", 9, 2)
-    later = poll.("c3", 99, 99)
-
-    # A later call of the same reply does not move where the first call starts.
-    assert Shown.offsets([prior, reply, later], "j", "c1") == %{stdout: 3, stderr: 1}
-    # Nor where a repeat starts: the first has not answered yet.
-    assert Shown.offsets([prior, reply, later], "j", "c2") ==
-             %{stdout: 3, stderr: 1, repeat: true}
-
-    # Once the first has answered, the second goes on from where it ended.
-    assert Shown.offsets([prior, reply, first, later], "j", "c2") == %{stdout: 9, stderr: 2}
-
-    # In the next reply the repeat's answer, which gives no offsets, moves nothing.
-    left =
-      %{"role" => "tool", "id" => "c2", "name" => "job_poll", "content" => %{"job" => "j"}}
-
-    next = %{
-      "role" => "assistant",
-      "text" => "",
-      "calls" => [%{"id" => "c4", "name" => "job_poll", "args" => %{"job" => "j"}}]
-    }
-
-    assert Shown.offsets([prior, reply, first, left, next], "j", "c4") == %{stdout: 9, stderr: 2}
-  end
-
   test "a file is split into lines and put back as it was" do
     for data <- [
           "",

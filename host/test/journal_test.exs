@@ -54,7 +54,7 @@ defmodule Wanda.JournalTest do
     whole = File.read!(file)
 
     # Cuts inside the header, just after it and inside the payload.
-    for cut <- [5, 9, 12, 20] do
+    for cut <- [1, 5, 9, 12, 20] do
       File.rm_rf!(torn(context.dir))
       File.write!(file, whole <> binary_part(whole, 0, cut))
 
@@ -95,9 +95,9 @@ defmodule Wanda.JournalTest do
     whole = File.read!(file)
     <<first::32, _::binary>> = whole
     second = 12 + first
-    <<kept::binary-size(second), last::binary>> = whole
+    <<kept::binary-size(^second), last::binary>> = whole
     body = byte_size(last) - 1
-    <<head::binary-size(body), byte>> = last
+    <<head::binary-size(^body), byte>> = last
     damaged = head <> <<Bitwise.bxor(byte, 1)>>
     File.write!(file, kept <> damaged)
 
@@ -134,51 +134,17 @@ defmodule Wanda.JournalTest do
     end
   end
 
-  test "frames written under the old header still open, and new commits follow them", context do
-    legacy = fn commit ->
-      payload = JSON.encode!(commit)
-      size = byte_size(payload)
-      [<<size::32, :erlang.crc32(payload)::32>>, payload]
-    end
-
-    file = Journal.path(context.dir)
-
-    File.write!(
-      file,
-      Enum.flat_map(
-        [
-          %{"seq" => 0, "parent" => -1, "at" => 0, "entries" => [%{"n" => 1}]},
-          %{"seq" => 1, "parent" => 0, "at" => 0, "entries" => [%{"n" => 2}]}
-        ],
-        legacy
-      )
-    )
-
-    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
-    assert numbers(commits) == [1, 2]
-    assert {:ok, journal, %{seq: 2}} = Journal.commit(journal, [%{"n" => 3}])
-    Journal.close(journal)
-
-    assert {:ok, _journal, commits} = Journal.open(context.dir, context.lease)
-    assert numbers(commits) == [1, 2, 3]
-  end
-
-  test "a legacy frame after a new-format frame still opens on its CRC and seq", context do
-    # A downgraded writer appended it whole: its payload CRC and the seq chain
-    # prove it, so re-upgrade reads it instead of bricking the journal.
-    context |> written(1) |> Journal.close()
-    file = Journal.path(context.dir)
-
+  test "frames under a header with no length checksum are refused and left alone", context do
     payload =
-      JSON.encode!(%{"seq" => 1, "parent" => 0, "at" => 0, "entries" => [%{"n" => 2}]})
+      JSON.encode!(%{"seq" => 0, "parent" => -1, "at" => 0, "entries" => [%{"n" => 1}]})
 
-    size = byte_size(payload)
-    legacy = [<<size::32, :erlang.crc32(payload)::32>>, payload]
-    File.write!(file, legacy, [:append])
+    old = <<byte_size(payload)::32, :erlang.crc32(payload)::32, payload::binary>>
+    file = Journal.path(context.dir)
+    File.write!(file, old <> old)
 
-    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
-    assert numbers(commits) == [1, 2]
-    assert {:ok, _journal, %{seq: 2}} = Journal.commit(journal, [%{"n" => 3}])
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    assert File.read!(file) == old <> old
+    refute File.exists?(torn(context.dir))
   end
 
   test "a damaged length in the middle cuts nothing", context do
@@ -187,7 +153,7 @@ defmodule Wanda.JournalTest do
     <<first::32, _::binary>> = bytes = File.read!(file)
     # The second frame now claims 8 MiB more than it has, more than the file holds.
     length_byte = 12 + first + 1
-    <<head::binary-size(length_byte), byte, rest::binary>> = bytes
+    <<head::binary-size(^length_byte), byte, rest::binary>> = bytes
     damaged = head <> <<Bitwise.bxor(byte, 0x80)>> <> rest
     File.write!(file, damaged)
 

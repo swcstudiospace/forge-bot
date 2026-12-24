@@ -79,16 +79,10 @@ defmodule Wanda.Guests.Keeper do
   # One that has ended already is detached. One that will not stop, stuck writing to its executor,
   # is killed.
   defp detach(guest) do
-    GenServer.stop(guest, :normal, 1_000)
+    GenServer.stop(guest, :normal, 5_000)
   catch
-    :exit, {:timeout, _} ->
-      # A guest started by name is not a pid here: resolve it, or it is leaked.
-      pid = if is_pid(guest), do: guest, else: GenServer.whereis(guest)
-      if is_pid(pid), do: Process.exit(pid, :kill)
-      :ok
-
-    :exit, _gone ->
-      :ok
+    :exit, {:timeout, _} -> Process.exit(guest, :kill)
+    :exit, _gone -> :ok
   end
 
   # A guest is emptied and ended with no executor attached to it, so that one whose executor will

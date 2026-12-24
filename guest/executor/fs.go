@@ -245,36 +245,22 @@ type writeResult struct {
 	Size int    `json:"size"`
 }
 
-// noLinkComponents refuses a path whose directory components include a link, checked here at
-// write time so no round-trip separates the check from the write it guards. Absent components
-// are left for the write to make or refuse.
-func (s *Server) noLinkComponents(path string) *opError {
-	dir := filepath.Dir(path)
-	if dir == "." {
-		return nil
-	}
-	prefix := ""
-	for _, part := range strings.Split(dir, string(filepath.Separator)) {
-		if part == "" || part == "." {
+// noLinkDirectories refuses a path that reaches its file through a link, which the root would
+// follow: the host judges a write by the names in its path, and a link would hide `.git` behind
+// another name. Directories that are not there yet are left for the write to make.
+func (s *Server) noLinkDirectories(path string) *opError {
+	for i := 0; i < len(path); i++ {
+		if path[i] != filepath.Separator {
 			continue
 		}
-		// Textual prefixes, never filepath.Join: Join cleans ".." away
-		// (Join("a", "..") is "."), so a link reached through ".." would
-		// never be the prefix that gets statted.
-		if prefix == "" {
-			prefix = part
-		} else {
-			prefix = prefix + string(filepath.Separator) + part
-		}
-		info, err := s.root.Lstat(prefix)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		info, err := s.root.Lstat(path[:i])
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil
+		case err != nil:
 			return classify(err)
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return fail("not_a_file", "the path is a link: write what it names")
+		case info.Mode()&fs.ModeSymlink != 0:
+			return fail("not_a_file", "the path goes through a link: write what it names")
 		}
 	}
 	return nil
@@ -312,11 +298,12 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 
-	if failure := s.noLinkComponents(path); failure != nil {
-		return nil, failure
-	}
 	// A request that is bound to fail makes nothing, not even a directory.
 	if _, failure := s.expect(ctx, path, request.ExpectHash); failure != nil {
+		return nil, failure
+	}
+	// After the look above, which answers `outside_tree` for a link that leaves the tree.
+	if failure := s.noLinkDirectories(path); failure != nil {
 		return nil, failure
 	}
 	staged, temporary, failure := s.stage(filepath.Dir(path), data)
@@ -339,21 +326,6 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	// The last moment at which a kill leaves the file as it was.
 	if ctx.Err() != nil {
 		return nil, stopped()
-	}
-	// Re-checked here, immediately before the rename: a component replaced by a
-	// link while the content was staged must not be written through. This narrows
-	// the window to the rename itself; it cannot close it (no descriptor-relative
-	// rename is available here), so the comment claims no more than that. The
-	// final component is checked too, here at the last moment: `expect` checked
-	// it earlier, and a rename would replace a link itself rather than write
-	// through it, but a link swapped in for `absent` must not be replaced unseen.
-	if failure := s.noLinkComponents(path); failure != nil {
-		return nil, failure
-	}
-	if info, err := s.root.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
-		return nil, fail("not_a_file", "the path is a link: write what it names")
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) && request.ExpectHash != absent {
-		return nil, classify(err)
 	}
 	// A link fails where a rename would replace a file that a command made just now.
 	var err error

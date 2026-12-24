@@ -29,9 +29,9 @@ defmodule Wanda.Guest do
   @doc """
   Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
   that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
-  program is given) and `token_by`. `:env` puts the token in the environment and is the default;
-  `:frame` sends it as a first frame instead, for a program that takes `--token-frame` and no
-  token in its environment. `greet_within` and `kill_within` are how many milliseconds the executor
+  program is given) and `token_by`. `:frame` sends the token as a first frame and is the default
+  without `args`; `:env` puts it in the environment, where commands can read it from `/proc`, and is
+  the default with `args`. `greet_within` and `kill_within` are how many milliseconds the executor
   may take to greet and to answer a kill.
   """
   def start_link(opts),
@@ -67,18 +67,9 @@ defmodule Wanda.Guest do
       pid ->
         monitor = Process.monitor(pid)
         within = Keyword.get(opts, :hand_over, @hand_over)
-        ref = make_ref()
 
         try do
-          case tell(pid, {:request, op, fields, ref}, within) do
-            {:error, :hand_over} ->
-              flush_call(ref)
-              if Process.alive?(pid), do: GenServer.cast(pid, {:cancel_hand_over, ref})
-              {unavailable(), acc}
-
-            {:error, :gone} ->
-              {unavailable(), acc}
-
+          case tell(pid, {:request, op, fields}, within) do
             {:ok, id} ->
               deadline = now() + Keyword.get(opts, :timeout, @answer_within)
 
@@ -93,7 +84,7 @@ defmodule Wanda.Guest do
 
               await(wait, acc, fun)
 
-            {:ok, refused} ->
+            refused ->
               {refused, acc}
           end
         catch
@@ -104,28 +95,15 @@ defmodule Wanda.Guest do
     end
   end
 
-  # A guest that does not take a message in time is not killed for it: merely being slow
-  # (or suspended) does not lose every other job it tracks. The call stays queued, so the
-  # caller undoes it by ref (a request) or by id (an abandon) once the guest takes it;
-  # those queued messages arrive after the call from the same process, so the undo still
-  # lands. An interrupt that is taken late is a no-op once the request has ended.
+  # A guest that does not take a message in time is stuck writing to an executor that no longer
+  # reads. Ending it closes that executor's input, and drops what was not yet handed over, so a
+  # request that is given up here does not run later.
   defp tell(pid, message, within) do
-    {:ok, GenServer.call(pid, message, within)}
+    GenServer.call(pid, message, within)
   catch
-    # Only a timeout means the call may still be queued in the guest; a guest that
-    # is gone (or restarting) will never take it, so there is nothing to undo.
-    :exit, {:timeout, _reason} -> {:error, :hand_over}
-    :exit, _reason -> {:error, :gone}
-  end
-
-  # A reply to a timed-out call can still land here; drop it so it is not mistaken
-  # for a later message.
-  defp flush_call(ref) do
-    receive do
-      {^ref, _reply} -> :ok
-    after
-      0 -> :ok
-    end
+    :exit, {:timeout, _call} = reason ->
+      Process.exit(pid, :unresponsive)
+      exit(reason)
   end
 
   # A guest that its supervisor is starting again is waited for: nothing has been sent to it yet.
@@ -143,10 +121,8 @@ defmodule Wanda.Guest do
   defp await(%{pid: pid, id: id, monitor: monitor, interrupt: interrupt} = wait, acc, fun) do
     receive do
       {:wanda_interrupt, ^interrupt} when is_binary(interrupt) ->
-        case tell(pid, {:interrupt, id}, wait.hand_over) do
-          {:ok, :ok} -> await(wait, acc, fun)
-          {:error, :hand_over} -> {unavailable(), acc}
-        end
+        :ok = tell(pid, {:interrupt, id}, wait.hand_over)
+        await(wait, acc, fun)
 
       {:wanda_guest, ^pid, ^id, {:output, name, data}} ->
         await(wait, fun.(name, data, acc), fun)
@@ -158,11 +134,9 @@ defmodule Wanda.Guest do
         {unavailable(), acc}
     after
       max(wait.deadline - now(), 0) ->
-        # Flush whatever is already here even if abandon timed out: its queued
-        # call carries this id only, so the guest still abandons this request.
-        _ = tell(pid, {:abandon, id}, wait.hand_over)
+        # Once the guest has let the request go, it sends nothing more for it.
+        :ok = tell(pid, {:abandon, id}, wait.hand_over)
         flush(pid, id)
-
         {{:error, "timeout", "the guest did not answer"}, acc}
     end
   end
@@ -181,7 +155,8 @@ defmodule Wanda.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    token_by = Keyword.get(opts, :token_by, :env)
+    by = if Keyword.has_key?(opts, :args), do: :env, else: :frame
+    token_by = Keyword.get(opts, :token_by, by)
 
     args =
       Keyword.get_lazy(opts, :args, fn -> root_args(token_by, Keyword.fetch!(opts, :root)) end)
@@ -248,20 +223,7 @@ defmodule Wanda.Guest do
   end
 
   @impl true
-  def handle_call({:request, op, fields, ref}, {caller, _tag}, state),
-    do: request(op, fields, ref, caller, state)
-
-  def handle_call({:request, op, fields}, {caller, _tag}, state),
-    do: request(op, fields, nil, caller, state)
-
-  defp request(op, fields, ref, caller, state) do
-    # A caller that gave up (or died) while this sat queued must not start work:
-    # its undo cast lands only after this call, by mailbox order.
-    if Process.alive?(caller), do: do_request(op, fields, ref, caller, state),
-      else: {:reply, {:error, "unavailable", "the guest is not available"}, state}
-  end
-
-  defp do_request(op, fields, ref, caller, state) do
+  def handle_call({:request, op, fields}, {caller, _tag}, state) do
     id = "r#{state.next}"
 
     case frame(Map.merge(fields, %{"id" => id, "op" => op})) do
@@ -275,8 +237,7 @@ defmodule Wanda.Guest do
           seq: 0,
           op: op,
           owner: fields["owner"],
-          job: fields["job"],
-          ref: ref
+          job: fields["job"]
         }
 
         state = %{state | next: state.next + 1, pending: Map.put(state.pending, id, entry)}
@@ -286,18 +247,6 @@ defmodule Wanda.Guest do
         {:reply, refused, state}
     end
   end
-
-  # A hand-over the caller gave up on: the queued request was taken after all (it precedes
-  # this cast in the mailbox), so undo it by its ref. Already finished: nothing to undo.
-  def handle_cast({:cancel_hand_over, ref}, state) when is_reference(ref) do
-    case Enum.find(state.pending, fn {_id, entry} -> entry[:ref] == ref end) do
-      {id, _entry} -> {:noreply, abandon(state, id)}
-      nil -> {:noreply, state}
-    end
-  end
-
-  # A legacy request carried no ref, so a late undo cannot name it.
-  def handle_cast({:cancel_hand_over, _ref}, state), do: {:noreply, state}
 
   def handle_call({:abandon, id}, _from, state), do: {:reply, :ok, abandon(state, id)}
 
@@ -310,10 +259,7 @@ defmodule Wanda.Guest do
   def handle_info({port, {:data, frame}}, %{port: port} = state) do
     case JSON.decode(frame) do
       {:ok, %{"id" => id, "type" => "final"} = final} ->
-        case heard(state, id) do
-          {:ok, state} -> {:noreply, finish(state, id, final)}
-          {:stop, state} -> {:stop, :unresponsive, state}
-        end
+        {:noreply, state |> heard(id) |> finish(id, final)}
 
       {:ok, %{"id" => id, "type" => name, "seq" => seq, "data_b64" => data}}
       when name in ["stdout", "stderr"] and is_binary(data) ->
@@ -327,7 +273,7 @@ defmodule Wanda.Guest do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state),
     do: {:stop, {:executor_exit, status}, state}
 
-  def handle_info({:silent, id}, %{probe: {id, _timer, _deadline, _target}} = state),
+  def handle_info({:silent, id}, %{probe: {id, _timer}} = state),
     do: {:stop, :unresponsive, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
@@ -347,38 +293,25 @@ defmodule Wanda.Guest do
     end
   end
 
-  # A stale `{:silent, id}` (its timer fired, then an answer cleared the probe): not a
-  # live probe, so it must never stop the guest.
-  def handle_info({:silent, _id}, state), do: {:noreply, state}
-
   def handle_info(_message, state), do: {:noreply, state}
 
   # The frames of one request are numbered from 1. One that is missing or cannot be read means
   # that what the guest says can no longer be trusted.
   defp output(state, id, name, seq, decoded) do
-    # Any frame bearing the probe's id shows the executor still answers, not only `final`.
-    case heard(state, id) do
-      {:stop, state} ->
-        {:stop, :unresponsive, state}
+    case {state.pending[id], decoded} do
+      # A request that nobody waits for any more.
+      {nil, _decoded} ->
+        {:noreply, state}
 
-      {:ok, state} ->
-        case {state.pending[id], decoded} do
-          # A request that nobody waits for any more.
-          {nil, _decoded} ->
-            {:noreply, state}
+      {%{caller: nil}, _decoded} ->
+        {:noreply, state}
 
-          # An abandoned request's frames are still numbered: a bad seq is a
-          # protocol break here as everywhere, not output to drop silently.
-          {%{caller: nil, seq: last}, {:ok, _bytes}} when seq == last + 1 ->
-            {:noreply, put_in(state.pending[id].seq, seq)}
+      {%{seq: last} = entry, {:ok, bytes}} when seq == last + 1 ->
+        send(entry.caller, {:wanda_guest, self(), id, {:output, name, bytes}})
+        {:noreply, put_in(state.pending[id].seq, seq)}
 
-          {%{seq: last} = entry, {:ok, bytes}} when seq == last + 1 ->
-            send(entry.caller, {:wanda_guest, self(), id, {:output, name, bytes}})
-            {:noreply, put_in(state.pending[id].seq, seq)}
-
-          _broken ->
-            {:stop, :protocol, state}
-        end
+      _broken ->
+        {:stop, :protocol, state}
     end
   end
 
@@ -388,20 +321,10 @@ defmodule Wanda.Guest do
         state
 
       # A job that was started for a caller that had gone: nobody will learn its id.
-      # Any other answer whose caller gave up still ends the watch it may have made over?
-      # had kept, exactly as `answered/4` does for a caller that stayed.
       {%{caller: nil} = entry, pending} ->
-        answer = outcome(final)
-        state = %{state | pending: pending}
-
-        case {entry.op, answer} do
-          {"job_start", {:ok, %{"job" => job}}} ->
-            end_job(state, job, entry.owner)
-
-          _other ->
-            if over?(entry.op, answer),
-              do: forget(state, entry.job, entry.owner),
-              else: state
+        case outcome(final) do
+          {:ok, %{"job" => job}} -> end_job(%{state | pending: pending}, job, entry.owner)
+          _not_started -> %{state | pending: pending}
         end
 
       {entry, pending} ->
@@ -417,24 +340,12 @@ defmodule Wanda.Guest do
     do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner, id})}
 
   defp answered(state, _id, entry, answer) do
-    # The monitor of a `job_start` watch is not this request's to drop: an unrelated
-    # answer must not demonitor the watch its caller still owns. `forget/3` is the
-    # only place that watch is given up, and only when the job is over.
-    unless is_map_key(state.started, entry.monitor),
-      do: Process.demonitor(entry.monitor, [:flush])
-
+    Process.demonitor(entry.monitor, [:flush])
     if over?(entry.op, answer), do: forget(state, entry.job, entry.owner), else: state
   end
 
   # Whether an answer about a job says that nothing of it is left to end.
-  # Only an answer that says the job ended (or already had) ends the watch: `%{}` from
-  # an older guest that did not kill it must not make the host forget a running job.
-  # An exit code or signal says the job ended, whatever `ended_it` also says
-  # ("already ended" is documented beside them): check those first.
-  defp over?("job_kill", {:ok, %{"exit_code" => code}}) when is_integer(code), do: true
-  defp over?("job_kill", {:ok, %{"signal" => signal}}) when is_integer(signal), do: true
-  defp over?("job_kill", {:ok, %{"ended_it" => true}}), do: true
-  defp over?("job_kill", {:ok, %{"ended_it" => false}}), do: false
+  defp over?("job_kill", {:ok, _result}), do: true
   defp over?("job_wait", {:ok, %{"state" => "exited"}}), do: true
   defp over?(op, {:error, "not_found", _message}), do: op in ["job_kill", "job_wait"]
   defp over?(_op, _answer), do: false
@@ -489,10 +400,14 @@ defmodule Wanda.Guest do
       %{caller: nil} ->
         state
 
-      entry ->
+      %{op: "job_start"} = entry ->
         Process.demonitor(entry.monitor, [:flush])
         state = put_in(state.pending[id], %{entry | caller: nil, monitor: nil})
         kill(state, id)
+
+      entry ->
+        Process.demonitor(entry.monitor, [:flush])
+        kill(%{state | pending: Map.delete(state.pending, id)}, id)
     end
   end
 
@@ -504,50 +419,14 @@ defmodule Wanda.Guest do
     command(state, frame)
     state = %{state | next: state.next + 1}
 
-    # Each kill is timed on its own: a later kill replaces the probe (cancelling its
-    # timer), so an executor that answered an earlier kill but not this one is caught,
-    # and an answer to the earlier kill cannot clear this kill's timer.
-    # A later kill replaces the probe. The old timer is cancelled and its stale
-    # `{:silent, _}` (pinned by id in `handle_info/2`) can never stop the guest
-    # for this kill; no message is drained from the mailbox here.
-    if state.probe do
-      {_old_id, timer, _deadline, _target} = state.probe
-      Process.cancel_timer(timer)
-    end
-
-    deadline = now() + state.kill_within
-
-    %{
-      state
-      | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within), deadline, target}
-    }
+    if state.probe,
+      do: state,
+      else: %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
   end
 
-  # A late answer to a kill whose deadline already passed does not clear it: the
-  # executor exceeded `kill_within`, by the clock, whatever the mailbox order was.
-  # In time, the probe clears and its abandoned target (answer not a `job_start`,
-  # whose job a later final must still end) leaves `pending`, so it cannot grow
-  # without bound when the executor never sends that final.
-  defp heard(%{probe: {id, timer, deadline, target}} = state, id) do
+  defp heard(%{probe: {id, timer}} = state, id) do
     Process.cancel_timer(timer)
-
-    if now() > deadline do
-      {:stop, state}
-    else
-      {:ok, drop_abandoned(%{state | probe: nil}, target)}
-    end
-  end
-
-  defp heard(state, _id), do: {:ok, state}
-
-  defp drop_abandoned(state, target) do
-    case state.pending[target] do
-      %{caller: nil, op: op} when op != "job_start" ->
-        %{state | pending: Map.delete(state.pending, target)}
-
-      _other ->
-        state
-    end
+    %{state | probe: nil}
   end
 
   defp heard(state, _id), do: state
