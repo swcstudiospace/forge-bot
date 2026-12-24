@@ -128,10 +128,28 @@ pub struct Attestation {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct OutboxEntry {
     seq: u64,
-    status: String, // "pending" | "acked"
+    status: String, // "pending" | "acked" | "quarantined"
     verdict: AttestationInput,
     #[serde(default)]
     log_index: Option<u64>,
+    /// F-69: failed delivery attempts; repeatedly-undeliverable entries
+    /// are quarantined instead of starving every later entry forever.
+    #[serde(default)]
+    attempts: u64,
+}
+
+/// F-69: delivery attempts after which an entry is quarantined (visible
+/// in the outbox, skipped by flush) rather than failing every flush.
+const MAX_DELIVERY_ATTEMPTS: u64 = 3;
+
+fn should_quarantine(attempts: u64) -> bool {
+    attempts >= MAX_DELIVERY_ATTEMPTS
+}
+
+/// F-69: true iff `reviewer` is the configured delivery identity
+/// (canonical principal comparison, spelling-independent).
+fn reviewer_matches_identity(reviewer: &str, identity_principal: &str) -> bool {
+    canonical_principal(reviewer) == canonical_principal(identity_principal)
 }
 
 fn outbox_path(data_dir: &Path) -> PathBuf {
@@ -601,6 +619,12 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
+fn opt_arg(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+}
+
 fn arg(args: &[String], name: &str) -> Result<String> {
     args.windows(2)
         .find(|w| w[0] == name)
@@ -734,6 +758,7 @@ async fn main() -> Result<()> {
                 status: "pending".to_string(),
                 verdict,
                 log_index: None,
+                attempts: 0,
             };
             match acquire_lock_with_timeout(&data_dir, std::time::Duration::from_secs(2))? {
                 Some(_lock) => {
@@ -1051,7 +1076,7 @@ mod tests {
         // Spill append needs no lock; flush-side merge folds it in under lock.
         append_spill_entry(
             &dir,
-            &OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None },
+            &OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 },
         )
         .unwrap();
         drop(held);

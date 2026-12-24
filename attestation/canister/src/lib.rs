@@ -30,8 +30,26 @@ const MAX_SCAN_PER_CALL: u64 = 100;
 /// with a controller-managed allowlist before any mainnet deployment (W3).
 const MAX_ATTESTATIONS_PER_REVIEWER: u64 = 10_000;
 
+/// F-71: hard global bound on total entries, independent of how many
+/// (free-to-mint) reviewer principals exist. The per-reviewer quota alone
+/// only slows storage/cycles exhaustion per identity; this cap bounds the
+/// log itself however many identities are created.
+const MAX_TOTAL_ATTESTATIONS: u64 = 1_000_000;
+
 fn quota_exceeded(current: u64) -> bool {
     current >= MAX_ATTESTATIONS_PER_REVIEWER
+}
+
+fn global_cap_exceeded(total: u64) -> bool {
+    total >= MAX_TOTAL_ATTESTATIONS
+}
+
+/// F-71: reviewer-allowlist gate. An empty allowlist gates nobody (local
+/// replica / Phase 0 bootstrap); once a controller lists any reviewer,
+/// only listed principals may attest. Controllers must populate the
+/// allowlist before this canister is reachable beyond a local replica.
+fn attest_gate_allows(allowlist_empty: bool, is_listed: bool) -> bool {
+    allowlist_empty || is_listed
 }
 
 /// F-61: a `verify_attestation*` call may walk at most one bounded window
@@ -324,6 +342,14 @@ thread_local! {
             MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(4)))
         )
     );
+
+    /// F-71: controller-managed reviewer allowlist (canonical principal
+    /// text -> true). Presence in the map is what gates `attest`.
+    static ALLOWLIST: RefCell<StableBTreeMap<String, bool, Memory>> = RefCell::new(
+        StableBTreeMap::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(5)))
+        )
+    );
 }
 
 fn current_root() -> [u8; 32] {
@@ -379,6 +405,19 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         publish_root();
         return existing;
     }
+    // F-71: controller-managed allowlist gate (inactive while empty, for
+    // local-replica bootstrap) and a hard global cap, so free-to-mint
+    // principals cannot exhaust storage/cycles one quota at a time.
+    let (allowlist_empty, is_listed) = ALLOWLIST.with(|a| {
+        let a = a.borrow();
+        (a.len() == 0, a.get(&attested_by).unwrap_or(false))
+    });
+    if !attest_gate_allows(allowlist_empty, is_listed) {
+        panic!("attest: reviewer is not on the allowlist");
+    }
+    if global_cap_exceeded(COUNT.with(|c| *c.borrow().get())) {
+        panic!("attest: global attestation cap reached ({MAX_TOTAL_ATTESTATIONS} entries)");
+    }
     // F-62: per-reviewer quota on distinct entries, checked after the
     // dedup hit above so idempotent retries never trip it.
     let reviewer_count = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
@@ -430,6 +469,54 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     // the log's tip without trusting a single replica.
     publish_root();
     log_index
+}
+
+/// F-71: true iff the caller is a canister controller (per management
+/// canister `canister_status`); fails closed on any error.
+async fn caller_is_controller() -> bool {
+    let caller = canonical_principal(&ic_cdk::caller().to_text());
+    match ic_cdk::api::management_canister::main::canister_status().await {
+        Ok(status) => status
+            .settings
+            .controllers
+            .iter()
+            .any(|c| canonical_principal(&c.to_text()) == caller),
+        Err(_) => false,
+    }
+}
+
+/// F-71: controller-only allowlist management. `allowed=true` lists the
+/// reviewer (activating the gate for everyone else); `false` delists.
+#[ic_cdk::update]
+pub async fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
+    if !caller_is_controller().await {
+        panic!("set_reviewer_allowed: caller is not a canister controller");
+    }
+    let principal = canonical_principal(&reviewer_principal);
+    match Principal::from_text(&principal) {
+        Ok(p) if p != Principal::anonymous() => {}
+        _ => panic!("set_reviewer_allowed: invalid reviewer principal"),
+    }
+    ALLOWLIST.with(|a| {
+        let mut a = a.borrow_mut();
+        if allowed {
+            a.insert(principal, true).expect("persist allowlist");
+        } else {
+            a.remove(&principal);
+        }
+    });
+    true
+}
+
+/// F-71: effective gate decision for `reviewer_principal` (an empty
+/// allowlist admits any reviewer; see `attest_gate_allows`).
+#[ic_cdk::query]
+pub fn is_reviewer_allowed(reviewer_principal: String) -> bool {
+    let principal = canonical_principal(&reviewer_principal);
+    ALLOWLIST.with(|a| {
+        let a = a.borrow();
+        attest_gate_allows(a.len() == 0, a.get(&principal).unwrap_or(false))
+    })
 }
 
 #[ic_cdk::query]
@@ -554,19 +641,17 @@ const R32_LEN: usize = 32;
 /// the tip itself is the O(1) case. For early entries in a long log,
 /// clients walk bounded windows with `verify_attestation_range` so no
 /// single call exceeds instruction limits.
-fn chain_to_tip(log_index: u64) -> bool {
-    let n = count();
-    // F-61: refuse unbounded walks; far-from-tip entries verify via
-    // chained `verify_attestation_range` windows (outbox does this), so
-    // no verify call traps on instruction limits as the log grows.
-    if log_index >= n || !within_verify_window(log_index, n) {
+/// F-68: recompute one bounded window `[log_index, end)` and require it
+/// to end exactly at caller-supplied `expected_end_root`.
+fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
+    if end <= log_index || end - log_index > MAX_SCAN_PER_CALL || end > count() {
         return false;
     }
     let mut prev_root = match prev_root_for(log_index) {
         Some(r) => r,
         None => return false,
     };
-    for i in log_index..n {
+    for i in log_index..end {
         let entry = match get_attestation(i) {
             Some(a) if a.log_index == i => a,
             _ => return false,
@@ -576,7 +661,28 @@ fn chain_to_tip(log_index: u64) -> bool {
             None => return false,
         };
     }
-    hex::encode(prev_root).eq_ignore_ascii_case(&log_root())
+    hex::encode(prev_root).eq_ignore_ascii_case(expected_end_root)
+}
+
+/// F-68: near-tip entries walk to the certified tip root; older entries
+/// (beyond one window from the tip) verify their bounded window against
+/// the immutable entry at the window end instead of blanket-false, so a
+/// valid historical attestation is distinguishable from a tampered one.
+/// Clients chaining windows to the tip (outbox) get the full proof via
+/// `verify_attestation[_full]_bounded` + `verify_attestation_range`.
+fn chain_certified(log_index: u64) -> bool {
+    let n = count();
+    if log_index >= n {
+        return false;
+    }
+    if within_verify_window(log_index, n) {
+        return chain_window(log_index, n, &log_root());
+    }
+    let end = (log_index + MAX_SCAN_PER_CALL).min(n);
+    match get_attestation(end - 1) {
+        Some(last) => chain_window(log_index, end, &last.entry_hash),
+        None => false,
+    }
 }
 
 #[ic_cdk::update]
@@ -592,7 +698,31 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
     {
         return false;
     }
-    chain_to_tip(log_index)
+    chain_certified(log_index)
+}
+
+/// F-68: findings-hash check inside consensus plus a bounded window to a
+/// caller-supplied end root — succeeds for historical entries that are
+/// more than one window behind the tip.
+#[ic_cdk::update]
+pub fn verify_attestation_bounded(
+    log_index: u64,
+    expected_findings_hash: String,
+    end_index: u64,
+    expected_end_root: String,
+) -> bool {
+    let target = match get_attestation(log_index) {
+        Some(a) => a,
+        None => return false,
+    };
+    if target.log_index != log_index
+        || !target
+            .findings_hash
+            .eq_ignore_ascii_case(&expected_findings_hash)
+    {
+        return false;
+    }
+    chain_window(log_index, end_index, &expected_end_root)
 }
 
 /// F-34+F-35: certified check of *all* caller-supplied expected fields
@@ -600,18 +730,10 @@ pub fn verify_attestation(log_index: u64, expected_findings_hash: String) -> boo
 /// so a legacy/forged controller entry cannot verify. Clients must pass
 /// locally-known expected fields, never fields copied from an
 /// uncertified query readback.
-#[ic_cdk::update]
-pub fn verify_attestation_full(log_index: u64, expected: AttestationInput) -> bool {
-    let mut expected = expected;
-    if validate_input(&expected).is_err() {
-        return false;
-    }
-    normalize_input(&mut expected);
-    let target = match get_attestation(log_index) {
-        Some(a) => a,
-        None => return false,
-    };
-    let matches = target.log_index == log_index
+/// All expected-field comparisons incl. `attested_by == reviewer_principal`
+/// (F-34+F-35); `expected` must already be normalized.
+fn expected_matches(target: &Attestation, log_index: u64, expected: &AttestationInput) -> bool {
+    target.log_index == log_index
         && target.repo == expected.repo
         && target.pr == expected.pr
         && target.commit_sha.eq_ignore_ascii_case(&expected.commit_sha)
@@ -623,8 +745,43 @@ pub fn verify_attestation_full(log_index: u64, expected: AttestationInput) -> bo
         && target.findings_hash.eq_ignore_ascii_case(&expected.findings_hash)
         && target.ci_run_id == expected.ci_run_id
         && canonical_principal(&target.attested_by)
-            == canonical_principal(&target.reviewer_principal);
-    matches && chain_to_tip(log_index)
+            == canonical_principal(&target.reviewer_principal)
+}
+
+#[ic_cdk::update]
+pub fn verify_attestation_full(log_index: u64, expected: AttestationInput) -> bool {
+    let mut expected = expected;
+    if validate_input(&expected).is_err() {
+        return false;
+    }
+    normalize_input(&mut expected);
+    let target = match get_attestation(log_index) {
+        Some(a) => a,
+        None => return false,
+    };
+    expected_matches(&target, log_index, &expected) && chain_certified(log_index)
+}
+
+/// F-68: full-field check inside consensus plus a bounded window to a
+/// caller-supplied end root, for entries far behind the tip.
+#[ic_cdk::update]
+pub fn verify_attestation_full_bounded(
+    log_index: u64,
+    expected: AttestationInput,
+    end_index: u64,
+    expected_end_root: String,
+) -> bool {
+    let mut expected = expected;
+    if validate_input(&expected).is_err() {
+        return false;
+    }
+    normalize_input(&mut expected);
+    let target = match get_attestation(log_index) {
+        Some(a) => a,
+        None => return false,
+    };
+    expected_matches(&target, log_index, &expected)
+        && chain_window(log_index, end_index, &expected_end_root)
 }
 
 /// Bounded window: `[start,end)` must link consecutively and end at
@@ -782,6 +939,17 @@ mod tests {
         assert!(within_verify_window(5, 5 + MAX_SCAN_PER_CALL));
         assert!(!within_verify_window(5, 5 + MAX_SCAN_PER_CALL + 1));
         assert!(!within_verify_window(6, 5));
+    }
+
+    #[test]
+    fn global_cap_and_allowlist_gate_bounds() {
+        assert!(!global_cap_exceeded(MAX_TOTAL_ATTESTATIONS - 1));
+        assert!(global_cap_exceeded(MAX_TOTAL_ATTESTATIONS));
+        // Empty allowlist = bootstrap-open; populated = listed only (F-71).
+        assert!(attest_gate_allows(true, false));
+        assert!(attest_gate_allows(true, true));
+        assert!(attest_gate_allows(false, true));
+        assert!(!attest_gate_allows(false, false));
     }
 
     fn record_at(idx: u64, ts: u64, prev_root: [u8; 32]) -> Attestation {
