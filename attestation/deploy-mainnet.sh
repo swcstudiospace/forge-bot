@@ -65,7 +65,10 @@ principal_crc_ok() {
   # bits leaves bytes/CRC/acc unchanged but pushes accbits to >=5;
   # such non-canonical text can never match the printed principal.
   [ "$accbits" -lt 5 ] || return 1
-  [ "${#bytes[@]}" -ge 4 ] || return 1
+  # Blob (decoded minus the 4-byte CRC) is 0..=29 bytes, so the
+  # decoded total is 4..=33 bytes (53 chars max). The 0-byte blob
+  # is the management canister (aaaaa-aa); >29 bytes is over-long.
+  if [ "${#bytes[@]}" -lt 4 ] || [ "${#bytes[@]}" -gt 33 ]; then return 1; fi
   for ((n = 0; n < 256; n++)); do
     c2=$n
     for ((k = 0; k < 8; k++)); do
@@ -90,7 +93,11 @@ if [ "$OVE_PRINCIPAL" = "$FORGE_PRINCIPAL" ]; then
   echo "REFUSED: OVE_PRINCIPAL equals FORGE_PRINCIPAL (D3 — Forge must never be a controller)." >&2
   exit 2
 fi
-if ! printf '%s' "$OVE_PRINCIPAL" | grep -Eq '^([a-z0-9]{5}-){4,}[a-z0-9]{1,5}$' \
+# Canonical grouping for any valid blob length: full 5-char groups
+# separated by '-', then a final 1..5-char group (e.g. aaaaa-aa for
+# the 0-byte blob, up to 53 chars / 29-byte blob, capped in
+# principal_crc_ok); the old {4,} requirement refused short blobs.
+if ! printf '%s' "$OVE_PRINCIPAL" | grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' \
    || ! principal_crc_ok "$OVE_PRINCIPAL"; then
   echo "REFUSED: OVE_PRINCIPAL is not a valid ICP principal (lowercase base32 groups separated by '-', CRC32 checksum over the blob)." >&2
   exit 2

@@ -6,7 +6,7 @@
 set -eu -o pipefail
 # Paths resolve relative to this script/repo (fresh-clone reproducible);
 # runtime state dirs keep $HOME defaults but are env-overridable.
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 H=${FORGE_NEXUS_HOST:-$SCRIPT_DIR/target/release/forge-nexus-host}
 D=${FORGE_NEXUS_DB:-$HOME/forge-icp-nexus/db}
 K=$SCRIPT_DIR/kip
@@ -25,8 +25,17 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # paths inside or an ancestor of the script/repo or $HOME, and an
 # existing non-directory. The default $HOME/forge-icp-nexus/db, and a
 # not-yet-existing override path, pass (bootstrap creates it).
-if [ -n "$D" ] && command -v realpath >/dev/null 2>&1; then D=$(realpath -m "$D"); fi
+# SCRIPT_DIR, REPO_ROOT and $HOME are canonicalised the same way as
+# $D so every comparison below is physical-vs-physical; a logical
+# comparator reached through a symlink would otherwise miss a
+# canonical $D that is exactly $HOME/repo/an ancestor of them.
 REPO_ROOT=$(dirname "$SCRIPT_DIR")
+if command -v realpath >/dev/null 2>&1; then
+  if [ -n "$D" ]; then D=$(realpath -m "$D"); fi
+  SCRIPT_DIR=$(realpath -m "$SCRIPT_DIR")
+  REPO_ROOT=$(realpath -m "$REPO_ROOT")
+  if [ -n "${HOME:-}" ]; then HOME=$(realpath -m "$HOME"); fi
+fi
 case $D in
   /*) ;;
   *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
