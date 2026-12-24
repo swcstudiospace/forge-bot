@@ -55,8 +55,11 @@ defmodule Wanda.GuestsLiveTest do
       two = "live-#{unquote(kernel)}-#{System.system_time()}-2"
 
       on_exit(fn ->
-        {:ok, _supervisor} = Guests.start_link(Keyword.put(options, :name, Cleanup))
-        for session <- [one, two], do: :ok = Guests.discard(Cleanup, session)
+        # This test's own pool has stopped by now.
+        cleanup = Module.concat(pool, "Cleanup")
+        {:ok, supervisor} = Guests.start_link(Keyword.put(options, :name, cleanup))
+        for session <- [one, two], do: :ok = Guests.discard(cleanup, session)
+        Supervisor.stop(supervisor)
       end)
 
       IO.puts(shell(pool, one, "uname -srm"))

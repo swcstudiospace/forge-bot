@@ -47,7 +47,6 @@ step() { echo "== $*"; }
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 owner=${SUDO_USER:-}
 [[ -n $owner && $owner != root ]] || die "run it with sudo from the account that runs Wanda's host"
-group=$(id -gn "$owner")
 
 install -m 0644 /dev/null "$log"
 exec > >(tee -a "$log") 2>&1
@@ -56,8 +55,10 @@ exec > >(tee -a "$log") 2>&1
 # used.
 docker_runtimes() { # docker_runtimes add|remove
   local next
-  next=$(mktemp)
-  python3 -I - "$1" "$daemon" "$next" <<'PY'
+  install -d -m 0755 "$(dirname "$daemon")"
+  # Beside the file it replaces, so that the change is one rename: Docker never reads half of it.
+  next=$(mktemp "$daemon.XXXXXX")
+  python3 -I - "$1" "$daemon" "$next" <<'PY' || { rm -f "$next"; exit 1; }
 import json, os, sys
 action, path, out = sys.argv[1:]
 config = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
@@ -78,23 +79,27 @@ with open(out, "w") as file:
     json.dump(config, file, indent=2)
     file.write("\n")
 PY
-  dockerd --validate --config-file="$next" >/dev/null || die "Docker would refuse the new $daemon; nothing changed"
+  dockerd --validate --config-file="$next" >/dev/null ||
+    { rm -f "$next"; die "Docker would refuse the new $daemon; nothing changed"; }
   if [[ -f $daemon && ! -f $daemon.before-wanda ]]; then cp -p "$daemon" "$daemon.before-wanda"; fi
-  install -m 0644 "$next" "$daemon"
-  rm -f "$next"
+  chmod 0644 "$next"
+  sync "$next"
+  mv "$next" "$daemon"
   systemctl reload docker
 }
 
-claim() { # claim PATH...: takes a place that is free or this script's already, and remembers it
-  local path
+# claim PATH...: takes places that are free or this script's already, and remembers them. It takes all
+# or none: what --uninstall removes is what is listed, so a refusal must leave nothing listed.
+claim() {
+  local path free=()
   for path; do
-    if ! grep -qxF "$path" "$owned" 2>/dev/null; then
-      # A folder that holds nothing is nobody's: taking an earlier install out can leave one.
-      [[ ! -e $path ]] || [[ -d $path && -z $(ls -A "$path") ]] ||
-        die "$path exists and this script did not put it there"
-      echo "$path" >>"$owned"
-    fi
+    ! grep -qxF "$path" "$owned" 2>/dev/null || continue
+    # A folder that holds nothing is nobody's: taking an earlier install out can leave one.
+    [[ ! -e $path ]] || [[ -d $path && -z $(ls -A "$path") ]] ||
+      die "$path exists and this script did not put it there"
+    free+=("$path")
   done
+  [[ ${#free[@]} -eq 0 ]] || printf '%s\n' "${free[@]}" >>"$owned"
 }
 
 uninstall() {
@@ -143,13 +148,14 @@ systemctl is-active --quiet docker || die "Docker is not running"
 [[ -z $(systemctl list-unit-files --no-legend 'nomad*') ]] || die "a Nomad service exists"
 systemctl is-active --quiet wanda-nomad ||
   [[ -z $(ss -Hltn 'sport >= :4646 and sport <= :4648') ]] || die "something listens on ports 4646 to 4648"
-[[ -f $owned || ! -e $state ]] || die "$state exists and this script did not put it there"
+[[ -f $owned || ! -e $state || -z $(ls -A "$state") ]] || die "$state exists and this script did not put it there"
 install -d -m 0755 "$state"
 # Every place is taken before any is written, so that a refusal leaves the machine as it was.
-claim /usr/local/bin/nomad /opt/kata /etc/nomad.d "$unit" "/etc/systemd/system/$work_unit" "$data"
+places=(/usr/local/bin/nomad /opt/kata /etc/nomad.d "$unit" "/etc/systemd/system/$work_unit" "$data")
 for kernel in "${kernels[@]}"; do
-  claim "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml"
+  places+=("/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml")
 done
+claim "${places[@]}"
 install -d -m 0755 "$cache"
 
 fetch() { # fetch FILE SHA256 URL
@@ -195,13 +201,17 @@ for kernel in "${kernels[@]}"; do
 # starts this in the container's bundle: the limit is taken out of it, and the machine's size is the limit.
 for last; do :; done
 if [ "$last" = start ]; then
+  # Written beside it and renamed, so that a write that fails leaves the description whole.
   /usr/bin/python3 -I -c '
-import json
+import json, os
 with open("config.json") as file:
     spec = json.load(file)
+    mode = os.fstat(file.fileno()).st_mode & 0o777
 spec.get("linux", {}).get("resources", {}).pop("memory", None)
-with open("config.json", "w") as file:
+with open("config.json.wanda", "w") as file:
     json.dump(spec, file)
+os.chmod("config.json.wanda", mode)
+os.replace("config.json.wanda", "config.json")
 ' || exit 1
 fi
 SHIM
@@ -220,10 +230,13 @@ done
 [[ $(docker ps -q | wc -l) -ge $running ]] || die "a running container stopped; look before going on"
 
 step "the guest image"
-docker build -q -f "$here/Dockerfile" -t wanda-guest:1 "$repo"
+built=$(docker build -q -f "$here/Dockerfile" "$repo")
+# A tag that names these contents: a guest that is started again keeps the image it was made with.
+image=wanda-guest:${built#sha256:}
+docker tag "$built" "$image"
 for kernel in "${kernels[@]}"; do
   # With a memory limit, as Nomad starts one.
-  timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" wanda-guest:1 uname -srm ||
+  timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" "$image" uname -srm ||
     die "Docker cannot start a $kernel guest; see journalctl -u containerd"
 done
 
@@ -252,6 +265,7 @@ systemctl enable --quiet --now "$work_unit"
 # Nomad's own authority and the two certificates it signs. They are made before Nomad starts, it
 # answers nobody who shows none, and until the first token is taken only root can show one.
 step "certificates"
+# `nomad tls` writes each key readable by root alone (0600) from the start.
 command -v openssl >/dev/null || die "openssl is missing"
 install -d -m 0755 "$tls"
 if [[ ! -f $ca ]]; then
@@ -267,9 +281,9 @@ renew server -server
 renew cli -cli
 chmod 0600 "$tls/nomad-agent-ca-key.pem" "$tls/global-server-nomad-key.pem"
 chmod 0644 "$ca" "$tls/global-server-nomad.pem" "$tls/global-cli-nomad.pem"
-# An earlier run that stopped short may have left the client key open to the host's group.
+# An earlier run that stopped short may have left the client key open to the host's account.
 if [[ ! -s $management ]]; then
-  chgrp root "$tls/global-cli-nomad-key.pem"
+  chown root:root "$tls/global-cli-nomad-key.pem"
   chmod 0600 "$tls/global-cli-nomad-key.pem"
 fi
 
@@ -300,9 +314,10 @@ else: stop wanda-nomad, look for who did it, move $data away and run this again"
   mv "$management.new" "$management"
   unset answer
 fi
-# The host shows the client certificate, so its account reads that key and no other.
-chgrp "$group" "$tls/global-cli-nomad-key.pem"
-chmod 0640 "$tls/global-cli-nomad-key.pem"
+# The host shows the client certificate, so its account reads that key and no other. The account alone:
+# a group of its may have other members.
+chown "$owner" "$tls/global-cli-nomad-key.pem"
+chmod 0400 "$tls/global-cli-nomad-key.pem"
 NOMAD_TOKEN=$(cat "$management")
 export NOMAD_TOKEN
 nomad namespace apply -description "Wanda's guests" wanda
@@ -311,19 +326,20 @@ for _ in $(seq 150); do
   [[ $(nomad node status -self -verbose 2>/dev/null || true) != *kata-linux* ]] || break
   sleep 0.2
 done
-nomad job run -detach "$here/wanda-guest.nomad.hcl"
+nomad job run -detach -var "image=$image" "$here/wanda-guest.nomad.hcl"
 token_file=$state/guests.env
 token=
-# shellcheck disable=SC1090
-[[ ! -s $token_file ]] || token=$(. "$token_file" && echo "$WANDA_NOMAD_TOKEN")
+# Read, not sourced: the file is the host account's, and this runs as root.
+[[ ! -s $token_file ]] || token=$(sed -n 's/^WANDA_NOMAD_TOKEN=//p' "$token_file")
 [[ -n $token ]] || token=$(nomad acl token create -name=wanda-host -policy=wanda-host -json |
   python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])')
 (
-  umask 027
+  umask 077
   printf 'WANDA_NOMAD_%s\n' "ADDR=$NOMAD_ADDR" "TOKEN=$token" "CACERT=$NOMAD_CACERT" \
     "CLIENT_CERT=$NOMAD_CLIENT_CERT" "CLIENT_KEY=$NOMAD_CLIENT_KEY" >"$token_file.new"
 )
-chgrp "$group" "$token_file.new"
+chown "$owner" "$token_file.new"
+chmod 0400 "$token_file.new"
 mv "$token_file.new" "$token_file"
 
 step "a guest of each kernel, through Nomad"
@@ -353,7 +369,16 @@ for kernel in "${kernels[@]}"; do
   [[ $interfaces == "lo " ]] || die "the $kernel guest has these network interfaces: $interfaces"
   inside sh -c 'cd /alloc/data && echo ok >check && git init -q g && python3 -c "print(open(\"check\").read().strip())"'
   inside wanda-executor --sole --wipe --root /alloc/data
+  # The guest goes and takes this command with it, so Nomad is asked whether it ended.
   inside wanda-executor --sole --end || true
+  ended=
+  for _ in $(seq 150); do
+    ended=$(asked "$NOMAD_ADDR/v1/job/${job//\//%2F}/allocations?namespace=wanda" |
+      python3 -I -c 'import json,sys;print(all(a["ClientStatus"] in ("complete","failed","lost") for a in json.load(sys.stdin)))')
+    [[ $ended != True ]] || break
+    sleep 0.2
+  done
+  [[ $ended == True ]] || die "the $kernel guest did not end"
 done
 
 echo

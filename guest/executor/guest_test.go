@@ -152,6 +152,11 @@ func TestWipeEmptiesTheTreeAndFollowsNoLink(t *testing.T) {
 		os.WriteFile(kept, []byte("x"), 0o600),
 		os.MkdirAll(locked, 0o700),
 		os.WriteFile(filepath.Join(locked, "file"), []byte("x"), 0o400),
+		// Directories that cannot even be listed until the walk has opened them.
+		os.MkdirAll(filepath.Join(tree, "shut", "inner"), 0o700),
+		os.WriteFile(filepath.Join(tree, "shut", "inner", "file"), []byte("x"), 0o600),
+		os.Chmod(filepath.Join(tree, "shut", "inner"), 0),
+		os.Chmod(filepath.Join(tree, "shut"), 0),
 		os.WriteFile(filepath.Join(tree, ".hidden"), []byte("x"), 0o600),
 		os.Symlink(outside, filepath.Join(tree, "out")),
 		os.Symlink(kept, filepath.Join(tree, "a", "kept")),

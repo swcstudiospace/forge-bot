@@ -104,6 +104,8 @@ defmodule Wanda.Nomad do
     path = "/v1/job/#{URI.encode_www_form(nomad.job)}/dispatch"
     body = %{"Meta" => meta, "IdPrefixTemplate" => key}
 
+    # Nomad takes the idempotency token of a write from the query, not from the body
+    # (`parseWriteRequest` in its command/agent/http.go).
     with {:ok, %{"DispatchedJobID" => id}} <-
            call(nomad, :post, path, [{"idempotency_token", once}], body) do
       {:ok, id}
