@@ -45,13 +45,23 @@ defmodule Wanda.Core do
 
   @spec step(t(), String.t(), map()) :: {:ok, [effect()], t()} | {:error, term()}
   def step(%__MODULE__{} = core, type, body) do
+    deadline = System.monotonic_time(:millisecond) + @timeout
+
     with {:ok, event} <- frame(core, core.seq, type, body),
          {:ok, probe} <- frame(core, core.seq + 1, "echo", %{"probe" => core.seq}),
-         :ok <- CorePort.send_frame(core.port, event),
-         :ok <- CorePort.send_frame(core.port, probe),
-         {:ok, effects} <- collect(core.port, probe, [], System.monotonic_time(:millisecond) + @timeout) do
+         :ok <- send_before(core.port, event, deadline),
+         :ok <- send_before(core.port, probe, deadline),
+         {:ok, effects} <- collect(core.port, probe, [], deadline) do
       {:ok, effects, %{core | seq: core.seq + 2}}
     end
+  end
+
+  # The deadline covers the sends as well as the collect: a step whose sends have
+  # already used up @timeout fails instead of starting a fresh wait in collect/4.
+  defp send_before(port, frame, deadline) do
+    if System.monotonic_time(:millisecond) < deadline,
+      do: CorePort.send_frame(port, frame),
+      else: {:error, :timeout}
   end
 
   @spec close(t()) :: :ok

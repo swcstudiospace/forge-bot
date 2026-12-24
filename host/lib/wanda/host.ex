@@ -338,7 +338,8 @@ defmodule Wanda.Host do
 
   defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)
 
-  # A core that cannot be started would fail every session at its first turn.
+  # Only existence and the executable bit are checked here: an empty or ill-formed
+  # executable passes start and fails at Core.open when a session first tries to run it.
   defp check_core({nil, _args}), do: refuse("the core needs qemu-x86_64, which is not found")
 
   defp check_core({executable, args}) when is_binary(executable) and is_list(args) do
@@ -463,7 +464,7 @@ defmodule Wanda.Host do
   defp name?(name) do
     is_binary(name) and byte_size(name) in 1..128 and String.valid?(name) and
       name == String.trim(name) and
-      not String.match?(name, ~r/["\\\x00-\x1F\x7F]/)
+      not String.match?(name, ~r/["\\\s\x00-\x1F\x7F]/)
   end
 
   defp timeouts(given) do
@@ -540,10 +541,14 @@ defmodule Wanda.Host do
   # ".." climbs from the *kernel-resolved* dir, not the lexical one: if dir (or a
   # component of it) is itself a symlink, dirname/1 of the lexical path would climb
   # to the wrong parent. Re-resolving dir first restores kernel semantics.
+  defp resolve_parts(_dir, [".." | _rest], links) when links <= 0, do: :unresolved
+
   defp resolve_parts(dir, [".." | rest], links) do
-    case resolve_path(dir, links) do
+    # The re-resolution consumes link budget too, so a loop through ".." cannot
+    # restart resolution forever at the same count.
+    case resolve_path(dir, links - 1) do
       :unresolved -> :unresolved
-      resolved -> resolve_parts(Path.dirname(resolved), rest, links)
+      resolved -> resolve_parts(Path.dirname(resolved), rest, links - 1)
     end
   end
 
@@ -558,7 +563,7 @@ defmodule Wanda.Host do
         else
           # A relative target is resolved against the directory containing the
           # symlink, kernel-resolved first (dir may itself contain a symlink).
-          case resolve_path(dir, links) do
+          case resolve_path(dir, links - 1) do
             :unresolved -> :unresolved
             resolved -> resolve_parts(resolved, Path.split(target) ++ rest, links - 1)
           end

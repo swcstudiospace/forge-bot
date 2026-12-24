@@ -75,7 +75,7 @@ defmodule Wanda.Projection do
     # Only the kind of the error and the top stack frame (module.function/arity, no args)
     # are logged: messages/values can hold what the session holds. The {:error,:corrupt}
     # return is what Session.init stops on and the warden marks the session down for.
-    error in [FunctionClauseError, KeyError, BadMapError] ->
+    error in [FunctionClauseError, KeyError, BadMapError, Protocol.UndefinedError, ArgumentError] ->
       kind =
         case error do
           %_{__struct__: struct} -> inspect(struct)
@@ -91,11 +91,8 @@ defmodule Wanda.Projection do
 
       Logger.error("a journal does not add up to a session: #{kind}#{where}")
       {:error, :corrupt}
-  catch
-    # A throw carries no stacktrace; log only its kind.
-    kind, _reason ->
-      Logger.error("a journal does not add up to a session: #{inspect(kind)}")
-      {:error, :corrupt}
+    # No catch: a throw/exit from build/1 is a programming error, re-raised as such
+    # rather than masked as :corrupt.
   end
 
   @spec apply_commit(t(), Journal.commit()) :: t()

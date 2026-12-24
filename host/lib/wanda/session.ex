@@ -58,7 +58,8 @@ defmodule Wanda.Session do
     Process.flag(:trap_exit, true)
     dir = Path.join(config.root, id)
 
-    with {:ok, lease} <- Lease.acquire(dir),
+    with {:ok, _config} <- validate_timeouts(config),
+         {:ok, lease} <- Lease.acquire(dir),
          {:ok, journal, commits} <- Journal.open(dir, lease),
          {:ok, projection} <- Projection.load(commits) do
       state = %__MODULE__{
@@ -406,14 +407,15 @@ defmodule Wanda.Session do
   end
 
   # Backpressure: an emitting provider/executor waits until the session has taken the piece.
-  # The wait is bounded by the owning task's timeout (or 32 s when that is :infinity), never
-  # :infinity: past the task's deadline its timeout handler must be able to kill it, and a
-  # piece queued behind core steps is dropped as {:error, :dropped} instead of held forever.
+  # The wait is capped at 32 s, never the owning task's whole timeout (up to 30 min or
+  # :infinity): while the session is busy in a core step (at most 30 s) or suspended its
+  # task-timeout handler cannot run, so a long wait would tie the task up indefinitely and
+  # a piece queued behind core steps is dropped as {:error, :dropped} instead of held.
   @emit_ms 32_000
 
   defp emit_timeout(config, kind) do
     case Map.get(config.timeouts, kind) do
-      within when is_integer(within) and within > 0 -> within
+      within when is_integer(within) and within > 0 -> min(within, @emit_ms)
       _other -> @emit_ms
     end
   end
@@ -436,7 +438,7 @@ defmodule Wanda.Session do
 
     case Enum.find(state.tasks, &match?({_ref, {:question, ^id, _task, _emit_ref}}, &1)) do
       nil -> {state, []}
-      {ref, {:question, _id, task, _emit_ref}} -> set_aside(state, ref, id, task)
+      {ref, {:question, _id, task, emit_ref}} -> set_aside(state, ref, id, task, emit_ref)
     end
   end
 
@@ -495,14 +497,14 @@ defmodule Wanda.Session do
   end
 
   # A question is a pure wait, which steering ends. An answer that came first is kept.
-  defp set_aside(state, ref, id, task) do
+  defp set_aside(state, ref, id, task, emit_ref) do
     result =
       case Task.shutdown(task, :brutal_kill) do
         {:ok, result} -> result
         _unanswered -> {:error, "set aside: a new message arrived before an answer"}
       end
 
-    answered(state |> drop_task(ref, task) , id, result)
+    answered(state |> drop_task(ref, emit_ref), id, result)
   end
 
   # Plan mode refuses what only an approval would have let run.
@@ -512,11 +514,11 @@ defmodule Wanda.Session do
       {_ref, {:approval, id, _task, _emit_ref}} -> not reading?(state, id)
       _other -> false
     end)
-    |> Enum.reduce(state, fn {ref, {:approval, id, task, _emit_ref}}, state ->
+    |> Enum.reduce(state, fn {ref, {:approval, id, task, emit_ref}}, state ->
       # An earlier refusal may have ended the turn, and the rest with it.
       if is_map_key(state.tasks, ref) do
         Task.shutdown(task, :brutal_kill)
-        finished(:approval, id, false, drop_task(state, ref, task))
+        finished(:approval, id, false, drop_task(state, ref, emit_ref))
       else
         state
       end
@@ -551,17 +553,21 @@ defmodule Wanda.Session do
         _none -> nil
       end
 
-    existing = queued || admitted
+    # Both retained entries count: a queued match must not mask an admitted entry
+    # that differs (or lacks a field), which would misclassify the retry as :same.
+    existing = Enum.reject([queued, admitted], &is_nil/1)
 
-    # Fail closed: every field must be present in the retained entry to call a retry
+    # Fail closed: every field must be present in each retained entry to call a retry
     # :same. An admitted message from an older journal may lack lane/source; treating
     # absent fields as matching would silently drop a same-id input that differs there.
     fields = ["id", "lane", "source", "content"]
 
     cond do
-      is_nil(existing) -> :new
-      Enum.all?(fields, &Map.has_key?(existing, &1)) and
-          Map.take(existing, fields) == Map.take(input, fields) -> :same
+      existing == [] -> :new
+      Enum.all?(existing, fn entry ->
+        Enum.all?(fields, &Map.has_key?(entry, &1)) and
+          Map.take(entry, fields) == Map.take(input, fields)
+      end) -> :same
       true -> :different
     end
   end
@@ -632,13 +638,30 @@ defmodule Wanda.Session do
     }
   end
 
+  # A bad timeout is a corrupt config: refuse it at init ({:stop, _}), rather than
+  # exit({:bad_timeout, _}) from start_task mid-turn on every task.
+  defp validate_timeouts(%{timeouts: timeouts} = config) when is_map(timeouts) do
+    bad =
+      Enum.find([:model, :tool, :hook, :approval, :question], fn kind ->
+        case Map.get(timeouts, kind) do
+          :infinity -> false
+          value when is_integer(value) and value in 1..86_400_000 -> false
+          _other -> true
+        end
+      end)
+
+    if bad, do: {:error, {:bad_timeout, bad}}, else: {:ok, config}
+  end
+
+  defp validate_timeouts(_config), do: {:error, {:bad_timeout, :timeouts}}
+
   defp late(:model), do: "the provider did not answer in time"
   defp late(:tool), do: "the call did not finish in time, and may have had effects"
   defp late(_approval_or_hook), do: "no answer came in time"
 
   defp finished(state, ref, result) do
-    {kind, meta, task, _emit_ref} = Map.fetch!(state.tasks, ref)
-    finished(kind, meta, result, drop_task(state, ref, task))
+    {kind, meta, _task, emit_ref} = Map.fetch!(state.tasks, ref)
+    finished(kind, meta, result, drop_task(state, ref, emit_ref))
   end
 
   defp finished(:model, _meta, {:ok, reply}, state) do
@@ -742,24 +765,17 @@ defmodule Wanda.Session do
 
   # Removes a task's registrations: its timeout timer (cancelled, not left to fire a day
   # later) and its emit ref (so a reused pid can no longer broadcast for it).
-  defp drop_task(state, ref, task) do
+  defp drop_task(state, ref, emit_ref) do
     timers =
       case Map.pop(state.timers, ref) do
         {nil, timers} -> timers
         {timer, timers} -> Process.cancel_timer(timer, async: true, info: false); timers
       end
 
-    # Remove exactly this task's emit ref, never every emit of a (possibly reused) pid.
-    emits =
-      case state.tasks do
-        %{^ref => {_kind, _meta, _task, emit_ref}} when not is_nil(emit_ref) ->
-          Map.delete(state.emits, emit_ref)
-
-        _other ->
-          # This task registered no emit ref, so it owns none: never drop another
-          # (possibly concurrent, pid-sharing) task's emit registration.
-          state.emits
-      end
+    # Remove exactly this task's emit ref (passed by the caller, never looked up by pid):
+    # if its task entry was already removed, a pid lookup could drop a newer task's
+    # registration after pid reuse, and skipping the delete would leak the ref.
+    emits = if emit_ref, do: Map.delete(state.emits, emit_ref), else: state.emits
     %{state | tasks: Map.delete(state.tasks, ref), timers: timers, emits: emits}
   end
 

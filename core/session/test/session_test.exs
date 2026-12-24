@@ -122,7 +122,7 @@ defmodule Wanda.SessionTest do
   """
   use ExUnit.Case, async: true
 
-  alias Wanda.{Clarify, Core, Host, Journal}
+  alias Wanda.{Clarify, Core, Host, Journal, Lease}
 
   alias Wanda.SessionTest.{
     Approve,
@@ -462,6 +462,27 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
+  test "a queued match does not mask a differing admitted entry with the same id", context do
+    dir = Path.join(context.root, @session)
+    File.mkdir_p!(dir)
+    {:ok, lease} = Lease.acquire(dir)
+    {:ok, journal, _commits} = Journal.open(dir, lease)
+
+    entries = [
+      %{"kind" => "turn_started", "run_id" => "s1.1"},
+      %{"kind" => "input", "id" => "u1", "lane" => "steering", "source" => "operator"},
+      %{"kind" => "accepted", "id" => "u1", "lane" => "steering", "source" => "operator", "content" => "do u1"}
+    ]
+
+    {:ok, journal, _commit} = Journal.commit(journal, entries)
+    Journal.close(journal)
+    Lease.release(lease)
+
+    {host, _pid} = host(context, provider: {Provider, block: true})
+    assert input(host, "u1") == {:error, :duplicate_id}
+    assert length(of_kind(context, "accepted")) == 1
+  end
+
   test "a hook's rewrite is what is journalled and run", context do
     {host, _pid} = host(context, hooks: {Rewrite, nil}, hook_points: ["before_tool"])
     :ok = input(host, "u1")
@@ -796,6 +817,7 @@ defmodule Wanda.SessionTest do
           {[core: {nil, []}], ~r/qemu/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
           {[tools: tools(%{"name" => " write"})], ~r/not a tool/},
+          {[tools: tools(%{"name" => "a b"})], ~r/not a tool/},
           {[tools: tools(%{"name" => "wri\x7Fte"})], ~r/not a tool/},
           {[tools: tools(%{"parameters" => %{"x" => {1, 2}}})], ~r/not a tool/},
           {[tools: tools(%{"required" => ["a", "a"]})], ~r/not a tool/},
