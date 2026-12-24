@@ -130,7 +130,7 @@ func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 		t.Fatalf("%+v", found)
 	}
 	// The end of a line is not part of it.
-	if found := search(map[string]any{"pattern": "a$"}); !slices.Equal(paths(found), []string{"a.go"}) {
+	if found := search(map[string]any{"pattern": "package a$"}); !slices.Equal(paths(found), []string{"a.go"}) {
 		t.Fatalf("%+v", found)
 	}
 	if found := search(map[string]any{"pattern": "wanda", "path": "sub"}); !slices.Equal(paths(found), []string{"sub/b.txt"}) {
