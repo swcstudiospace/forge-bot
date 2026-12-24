@@ -181,6 +181,17 @@ func (p *prepared) start() error {
 	return p.command.Start()
 }
 
+// kill ends every process of a started command, unless its leader has been reaped: the number of a
+// reaped leader may be another process's by now.
+func (p *prepared) kill() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reaped || p.command.Process == nil {
+		return os.ErrProcessDone
+	}
+	return killAll(p.command.Process.Pid, p.mark)
+}
+
 // prepare sets a command up to run in a session of its own, in a directory of the tree, with an
 // environment built for it. When ctx ends, every process that it started is killed.
 func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map[string]string) (*prepared, *opError) {
@@ -211,18 +222,7 @@ func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map
 	p := &prepared{command: command, mark: mark, release: func() { directory.Close() }}
 	command.Cancel = p.kill
 	return p, nil
-}
-
-// kill ends every process of a started command, unless its leader has been reaped: the number of a
-// reaped leader may be another process's by now.
-func (p *prepared) kill() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.reaped || p.command.Process == nil {
-		return os.ErrProcessDone
-	}
-	return killAll(p.command.Process.Pid, p.mark)
-}
+} // p.kill and wait share p.reaped, under p.mu
 
 // wait waits for a started command, ends what it left running and says how it ended.
 func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
