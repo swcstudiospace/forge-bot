@@ -14,23 +14,21 @@ concurrency:
 
 jobs:
   plan:
-    # Branch protection requires this check by name, so it also fails when the Bazel or attestation
+    # Branch protection requires this check by name, so it also fails when the Bazel, host or attestation
     # job did not succeed. `always()`, because a skipped required check counts as passed.
     name: Plan check
-    needs: [bazel, attestation]
+    needs: [bazel, nexus-host, attestation]
     if: always()
     # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
-      - name: Require the Bazel tests
+      - name: Require the Bazel and host tests
         env:
           BAZEL_RESULT: ${{ needs.bazel.result }}
-        run: test "$BAZEL_RESULT" = success
-      - name: Require the attestation tests
-        env:
+          HOST_RESULT: ${{ needs.nexus-host.result }}
           ATTESTATION_RESULT: ${{ needs.attestation.result }}
-        run: test "$ATTESTATION_RESULT" = success
+        run: test "$BAZEL_RESULT" = success && test "$HOST_RESULT" = success && test "$ATTESTATION_RESULT" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -49,6 +47,21 @@ jobs:
             cleared=(--cleared "$RUNNER_TEMP/cleared.toml")
           fi
           python3 -I scripts/check_provenance.py "${cleared[@]}"
+      - name: Pilot script and deploy parser tests
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s nexus-host
+          bash attestation/test-deploy-parsers.sh
+
+  nexus-host:
+    name: Nexus host test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path nexus-host/Cargo.toml
 
   attestation:
     # The attestation crates are Cargo projects outside the Bazel build.
