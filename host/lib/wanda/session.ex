@@ -223,9 +223,12 @@ defmodule Wanda.Session do
       "hooks" => state.config.hook_points,
       "unfinished" => unfinished,
       "queued" => Enum.map(queued, &Map.take(&1, ["id", "lane", "source"])),
-      "resume" => resume,
-      "on_result" => Projection.on_result?(state.projection)
+      "resume" => resume
     }
+
+    # Sent only when true: an older core rejects the unknown name whole, and a
+    # fresh turn needs no closing note anyway.
+    open = if Projection.on_result?(state.projection), do: Map.put(open, "on_result", true), else: open
 
     drive(
       %{state | core: core, sent: MapSet.new(queued, & &1["id"])},
@@ -297,6 +300,8 @@ defmodule Wanda.Session do
             )
           end
 
+          pending_before = state.pending_hook
+
           {state, more} =
             Enum.reduce(effects, {%{state | core: core}, []}, fn effect, {state, more} ->
               if match?(%{type: "error", body: %{"reason" => "unknown_call"}}, effect) do
@@ -307,13 +312,21 @@ defmodule Wanda.Session do
               end
             end)
 
-          # A turn.end among those effects closed the core: a hook retry into it would
-          # only be refused again, so the answer is dropped here instead.
-          if is_nil(state.core) do
-            Logger.warning("session #{state.id}: a hook answer came after the turn ended and was dropped")
-            drive(state, events ++ more)
-          else
-            unknown_call_retry(state, body, events ++ more)
+          # If running those effects set a new pending hook, the refused answer is
+          # stale: retrying with the new pending id would stop the wrong call, so
+          # it is dropped and the new hook's own task will answer. A turn.end among
+          # those effects closed the core likewise.
+          cond do
+            is_nil(state.core) ->
+              Logger.warning("session #{state.id}: a hook answer came after the turn ended and was dropped")
+              drive(state, events ++ more)
+
+            not is_nil(state.pending_hook) and state.pending_hook != pending_before ->
+              Logger.warning("session #{state.id}: a stale hook answer was dropped; a new hook is pending")
+              drive(state, events ++ more)
+
+            true ->
+              unknown_call_retry(state, body, events ++ more)
           end
         else
           {state, more} =
@@ -403,11 +416,13 @@ defmodule Wanda.Session do
   end
 
   # The core's contract for an id (docs/PROTOCOL.md): 1..128 bytes written without a
-  # backslash. Quotes and control characters are not excluded by the core.
+  # backslash. The core also rejects escaped strings, so a quote, control character
+  # or DEL — which JSON encoding would have to escape — is not a sendable id either.
   defp valid_id?(id),
     do:
       is_binary(id) and String.valid?(id) and byte_size(id) in 1..@max_name and
-        not String.contains?(id, "\\")
+        not String.contains?(id, "\\") and not String.contains?(id, "\"") and
+        not String.match?(id, ~r/[\x00-\x1F\x7F]/)
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))

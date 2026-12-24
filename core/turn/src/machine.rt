@@ -320,7 +320,11 @@ impl Machine {
     ) -> Phase {
         // One call, one result row, as the protocol refuses it: a direct caller that lists
         // an unfinished call twice is refused whole and stays unopened, rather than
-        // journalling two result rows for one call.
+        // journalling two result rows for one call. The count is bounded first, as in
+        // `reply`, so the quadratic check stays bounded for a direct caller too.
+        if unfinished.len() > MAX_CALLS {
+            return self.refuse(Refusal::InvalidEvent, Phase::New);
+        }
         let mut seen_at: usize = 0;
         for call in &unfinished {
             let mut prev: usize = 0;
