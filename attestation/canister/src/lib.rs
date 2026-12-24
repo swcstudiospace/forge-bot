@@ -613,11 +613,14 @@ fn root_cell_ok() -> bool {
     ROOT.with(|r| r.borrow().get().len() == 32)
 }
 
-/// F-17: a persisted anchor is trusted only when tied to consensus ROOT:
-/// within one window the stored successor links from the anchor must land
-/// exactly on the ROOT cell (zero steps: anchor root == ROOT). A planted
-/// fork anchor whose predecessor merely recomputes to its root fails this
-/// and falls back to the genesis anchor in `trusted_checkpoint_anchor`.
+/// F-17/F-40: a persisted anchor is trusted only when tied to consensus ROOT:
+/// within one window every stored successor from the anchor must *recompute*
+/// (not merely name stored `prev_hash`/`entry_hash` strings) step-by-step
+/// from the anchor root and land exactly on the ROOT cell (zero steps:
+/// anchor root == ROOT). Rewriting successor records to bridge a fork
+/// anchor to the canonical ROOT hex therefore fails. A planted fork anchor
+/// whose predecessor merely recomputes to its root fails this and falls
+/// back to the genesis anchor in `trusted_checkpoint_anchor`.
 fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
     if anchor_next == 0 {
         return anchor_root == genesis_root();
@@ -637,17 +640,20 @@ fn anchor_tied_to_root(anchor_next: u64, anchor_root: [u8; 32]) -> bool {
     if anchor_next > n || n - anchor_next > MAX_SCAN_PER_CALL {
         return false;
     }
-    let mut prev_hex = hex::encode(anchor_root);
+    let mut root = anchor_root;
     for i in anchor_next..n {
         let Some(e) = LOG.with(|l| l.borrow().get(&i)) else {
             return false;
         };
-        if e.log_index != i || !e.prev_hash.eq_ignore_ascii_case(&prev_hex) {
+        if e.log_index != i {
             return false;
         }
-        prev_hex = e.entry_hash.clone();
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
     }
-    prev_hex.eq_ignore_ascii_case(&hex::encode(current_root()))
+    root == current_root()
 }
 
 fn trusted_checkpoint_anchor() -> (u64, [u8; 32]) {
@@ -724,23 +730,18 @@ fn advance_checkpoint(up_to: u64) {
     }
 }
 
-/// Inch the checkpoint toward `up_to` in bounded windows until it
-/// passes `up_to` or stops making progress (broken/missing entry).
-/// Without this loop a lagging anchor (>100 behind the target) made
-/// dedup revalidation, predecessor checks and historical-window
-/// verification fail forever, because the only callers that advanced
-/// the checkpoint were unreachable past the window (F-42/F-46/F-47).
+/// Inch the checkpoint toward `up_to` by at most one bounded
+/// `MAX_SCAN_PER_CALL` window per call (F-42). Looping here recomputed
+/// the whole log in a single `attest`/`reconcile_state`/`post_upgrade`
+/// update when the anchor lagged or fell back to genesis,\n/// trapping on long logs. Repeated update calls each advance one
+/// further window until the anchor passes `up_to` or stops making
+/// progress (broken/missing entry); callers fail closed meanwhile.
 fn advance_checkpoint_toward(up_to: u64) {
-    loop {
-        let (next, _) = checkpoint_anchor();
-        if next > up_to {
-            break;
-        }
-        advance_checkpoint(up_to);
-        if checkpoint_anchor().0 == next {
-            break;
-        }
+    let (next, _) = checkpoint_anchor();
+    if next > up_to {
+        return;
     }
+    advance_checkpoint(up_to);
 }
 
 /// Bounded validity w.r.t. a checkpoint anchor (F-10), replacing the
@@ -772,31 +773,14 @@ fn valid_from_anchor(
         // recomputed chain to land exactly on the certified anchor
         // root — a tampered older entry paired with a tampered
         // successor cannot satisfy this (bounded to one window).
-        if anchor_next - idx > MAX_SCAN_PER_CALL {
-            // Checkpoint-covered entry far behind the anchor: the
-            // anchor was walked over this entry when the checkpoint
-            // advanced through it, so trust it in O(1) via local
-            // linkage — self-valid (checked above), recomputes, and
-            // its stored successor names its recomputed root (and is
-            // itself self-valid). A single-entry tamper breaks the
-            // successor link. Walking every successor to the anchor
-            // would be unbounded for deep entries and wedged dedup
-            // resubmission / historical windows >1 window behind.
-            let Some(root) = recomputed_entry_root(entry) else {
-                return false;
-            };
-            if idx + 1 == anchor_next {
-                return root == anchor_root;
-            }
-            let Some(succ) = get_entry(idx + 1) else {
-                return false;
-            };
-            return succ.log_index == idx + 1
-                && succ
-                    .prev_hash
-                    .eq_ignore_ascii_case(&hex::encode(root))
-                && stored_entry_self_valid(idx + 1, &succ);
-        }
+        // F-41: no O(1) far-behind shortcut. A tampered deep entry
+        // (e.g. timestamp, outside the dedup key) paired with a
+        // recomputed successor is self-valid and links locally, so
+        // only walking every successor to the anchor root rejects
+        // it — the same walk as the within-window case below, at any
+        // distance. (Failing closed beyond one window instead would
+        // permanently reject legitimate deep dedup resubmissions and
+        // historical windows behind a tip anchor.)
         let Some(mut root) = recomputed_entry_root(entry) else {
             return false;
         };
@@ -2689,6 +2673,51 @@ mod tests {
     }
 
     #[test]
+    fn fork_bridge_and_far_behind_pair_tamper_rejected() {
+        // F-40: successor rewritten to bridge a fork anchor to the
+        // canonical ROOT hex (stored entry_hash copied from ROOT)
+        // must fail the recompute-based tie, unlike the canonical
+        // successor which ties.
+        reset_test_state();
+        let e0 = record_ci(0, 100, genesis_root(), "canon-a");
+        let e1 = record_ci(1, 200, root_of(&e0), "canon-b");
+        let f0 = record_ci(0, 999, genesis_root(), "fork-a");
+        plant(&[(0, e0.clone()), (1, e1.clone())], root_of(&e1), 2);
+        store_checkpoint(1, root_of(&e0));
+        assert!(anchor_tied_to_root(1, root_of(&e0)), "canonical successor recomputes to ROOT");
+        let mut bridged = e1.clone();
+        bridged.prev_hash = hex::encode(root_of(&f0));
+        // entry_hash left as the canonical ROOT hex: old string-only
+        // tie accepted this; recompute must not.
+        plant(&[(0, e0.clone()), (1, bridged.clone())], root_of(&e1), 2);
+        store_checkpoint(1, root_of(&f0));
+        assert!(!anchor_tied_to_root(1, root_of(&f0)), "bridged fork successor must not tie");
+        assert!(!dedup_entry_trusted(1, &bridged));
+        // F-41: paired tamper far behind the anchor (timestamp is
+        // outside the dedup key) is self-valid and links locally,
+        // but walking successors to the anchor root rejects it,
+        // while the legitimate deep entry still validates.
+        let mut chain: Vec<Attestation> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=130u64 {
+            let e = record_at(i, 100 + i, prev);
+            prev = root_of(&e);
+            chain.push(e);
+        }
+        let anchor_root = root_of(&chain[119]);
+        let good: std::collections::HashMap<u64, Attestation> =
+            chain.iter().map(|e| (e.log_index, e.clone())).collect();
+        assert!(valid_from_anchor(0, &chain[0], 120, anchor_root, |i| good.get(&i).cloned()));
+        let bad0 = record_at(0, 999, genesis_root());
+        let bad1 = record_at(1, chain[1].timestamp, root_of(&bad0));
+        assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));
+        let mut bad = good.clone();
+        bad.insert(0, bad0.clone());
+        bad.insert(1, bad1);
+        assert!(!valid_from_anchor(0, &bad0, 120, anchor_root, |i| bad.get(&i).cloned()));
+    }
+
+    #[test]
     fn lagging_corrupt_anchor_and_long_log_corrupt_root_recover() {
         // F-28/F-29: 151 canonical entries (beyond one window).
         reset_test_state();
@@ -2702,7 +2731,15 @@ mod tests {
         let tip_root = prev;
         plant(&entries, tip_root, 151);
         store_checkpoint(10, [9u8; 32]); // lagging corrupt anchor, predecessor is canonical e9
+        // F-42: one call advances at most one bounded window from
+        // genesis; repeated calls (as separate updates would) inch
+        // the remainder and repair the corrupt anchor.
         advance_checkpoint_toward(150);
+        assert_eq!(checkpoint_anchor().0, MAX_SCAN_PER_CALL, "one call, one bounded window");
+        for _ in 0..10 {
+            if checkpoint_anchor().0 > 150 { break; }
+            advance_checkpoint_toward(150);
+        }
         assert_eq!(checkpoint_anchor(), (151, tip_root), "genesis walk repairs corrupt anchor");
         assert!(is_valid_stored_entry(150, &entries[150].1));
         // F-29: short ROOT on the long log repairs via reconcile.
