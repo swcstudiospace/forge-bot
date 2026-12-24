@@ -12,10 +12,12 @@ sha256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
 repository=swcstudiospace/forge-bot
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 commit="$(<toolchain/RATTLE_COMMIT)"
-[[ $commit == "$published" ]] || {
-	echo "no compiler is published for $commit; see $0" >&2; exit 1
-}
-# A directory of its own: what an earlier step left behind is never run.
+if [[ $commit != "$published" ]]; then
+	echo "no compiler is published for $commit; see $0" >&2
+	exit 1
+fi
+# A directory of its own: what an earlier step left behind is never run. It stays for the build, which
+# runs the compiler from there.
 compiler="$(mktemp -d)/rattle"
 curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 --retry 3 \
 	-o "$compiler" "https://github.com/$repository/releases/download/rattle-$commit/rattle-x86_64-linux"
