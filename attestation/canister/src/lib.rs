@@ -249,8 +249,13 @@ pub fn is_authorized_caller(caller: &str, reviewer_principal: &str) -> bool {
     ) else {
         return false;
     };
+    // F-27: the management canister can never authenticate as a user
+    // identity, so it can never be a reviewer/caller (dead allowlist entry).
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     caller != Principal::anonymous()
+        && caller != management
         && reviewer != Principal::anonymous()
+        && reviewer != management
         && caller == reviewer
 }
 
@@ -271,8 +276,11 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 pub fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    // F-27: reject the management principal (`aaaaa-aa`) too — no user
+    // identity can authenticate as it, so it can never attest.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&input.reviewer_principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => {
             return Err(
                 "reviewer_principal must be a valid non-anonymous principal".to_string(),
@@ -1775,8 +1783,13 @@ fn set_reviewer_allowed_as(caller: &str, reviewer_principal: &str, allowed: bool
         return Err("set_reviewer_allowed: caller is not a canister controller".to_string());
     }
     let principal = canonical_principal(reviewer_principal);
+    // F-27: mirror `derive_init_controllers`/`set_controller_as` — the
+    // management canister (`aaaaa-aa`) can never authenticate, so listing
+    // it would create a dead allowlist entry (`is_reviewer_allowed` true,
+    // no authenticable caller). Reject on both allow and delist paths.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => return Err("set_reviewer_allowed: invalid reviewer principal".to_string()),
     }
     ALLOWLIST.with(|a| {
@@ -2617,6 +2630,7 @@ mod tests {
             "aaaaa-aa",
             reviewer
         ));
+        assert!(!is_authorized_caller("aaaaa-aa", "aaaaa-aa"), "F-27: management principal can never attest");
         assert!(!is_authorized_caller("2vxsx-fae", "2vxsx-fae"));
         assert!(!is_authorized_caller("forge-p", "forge-p"));
         assert!(!is_authorized_caller("", ""));
@@ -2629,6 +2643,8 @@ mod tests {
             Box::new(|i| i.repo = String::new()),
             Box::new(|i| i.repo = "x".repeat(129)),
             Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.reviewer_principal = "aaaaa-aa".to_string()), // F-27 management principal
+            Box::new(|i| i.reviewer_principal = "2vxsx-fae".to_string()), // anonymous
             Box::new(|i| i.score = String::new()),
             Box::new(|i| i.score = "x".repeat(17)),
             Box::new(|i| i.verdict = String::new()),
@@ -3024,6 +3040,10 @@ mod tests {
         }
         assert!(set_reviewer_allowed_as(DEPLOYER, reviewer, true).is_ok());
         assert!(set_reviewer_allowed_as(reviewer, reviewer, true).is_err());
+        // F-27: management principal rejected on allow and delist paths.
+        assert!(set_reviewer_allowed_as(DEPLOYER, "aaaaa-aa", true).is_err(), "management principal cannot be allowlisted");
+        assert!(set_reviewer_allowed_as(DEPLOYER, "aaaaa-aa", false).is_err(), "management principal rejected on removal path too");
+        assert!(!is_reviewer_allowed("aaaaa-aa".to_string()), "no dead allowlist entry for management principal");
     }
 
     fn reviewer_count_of(p: &str) -> u64 {

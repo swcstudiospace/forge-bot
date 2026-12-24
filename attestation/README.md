@@ -123,6 +123,15 @@ principal explicitly, per the install command above.
 > this session (no replica/network run); merge remains blocked as
 > Phase-0/W1 proof until that fresh-install re-drill is executed and
 > receipted — do not cite host unit tests as that proof.
+> Round-12 (F-26): still NOT executed or receipted at reviewed HEAD
+> `b4317ea83a04ba81c7eb4d713e772a0569b92f10` in this session (no
+> replica/network run available; shell execution disabled); merge
+> remains blocked as Phase-0/W1 proof until a fresh-install re-drill
+> (install with `(vec principal)` argument ->
+> `set_reviewer_allowed` -> submit -> flush -> verify, incl.
+> fail-closed allowlist) is executed on a real replica and receipted
+> in `W1-RECEIPT.md` — do not cite host unit tests or the historical
+> pre-fix drill as that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

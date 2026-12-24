@@ -63,8 +63,11 @@ fn is_hex_of_len(value: &str, lens: &[usize]) -> bool {
 fn validate_input(input: &AttestationInput) -> Result<(), String> {
     check_field("repo", &input.repo, 128)?;
     check_field("reviewer_principal", &input.reviewer_principal, 128)?;
+    // F-27: mirror the canister — reject the management principal
+    // (`aaaaa-aa`), which no user identity can authenticate as.
+    let management = Principal::from_text("aaaaa-aa").expect("management principal");
     match Principal::from_text(&input.reviewer_principal) {
-        Ok(p) if p != Principal::anonymous() => {}
+        Ok(p) if p != Principal::anonymous() && p != management => {}
         _ => {
             return Err(
                 "reviewer_principal must be a valid non-anonymous principal".to_string(),
@@ -947,11 +950,16 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
         Ok(_lock) => {
             _lock.assert_held()?;
             let created = !spill_path(data_dir).exists();
+            // F-28: O_NOFOLLOW — a pre-planted spill symlink must fail
+            // closed (ELOOP) instead of redirecting the append and the
+            // chmod 0600 (`make_private`) to its target outside data_dir,
+            // consistent with O_NOFOLLOW identity handling elsewhere.
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
                 .create(true)
                 .append(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(spill_path(data_dir))?;
             make_private(&f);
             terminate_partial_final_line(&mut f)?;
@@ -2131,6 +2139,8 @@ mod tests {
             Box::new(|i| i.repo = "x".repeat(129)),
             Box::new(|i| i.repo = "bad\u{1}repo".to_string()),
             Box::new(|i| i.reviewer_principal = String::new()),
+            Box::new(|i| i.reviewer_principal = "aaaaa-aa".to_string()), // F-27 management principal
+            Box::new(|i| i.reviewer_principal = "2vxsx-fae".to_string()), // anonymous
             Box::new(|i| i.reviewer_principal = "x".repeat(129)),
             Box::new(|i| i.score = String::new()),
             Box::new(|i| i.score = "x".repeat(17)),
@@ -2494,6 +2504,24 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(orphan_claim_files(&dir).is_empty());
         drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlinked_spill_is_refused_and_target_untouched() {
+        // F-28: a pre-planted spill symlink must fail closed (O_NOFOLLOW);
+        // the append and chmod 0600 must not reach its target.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_data_dir("spilllink");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside-target.txt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&outside, spill_path(&dir)).unwrap();
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        assert!(append_spill_entry(&dir, &entry).is_err(), "symlinked spill must be refused");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me", "target must not be appended to");
+        assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o644, "target must not be chmodded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
