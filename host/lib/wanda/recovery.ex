@@ -68,8 +68,32 @@ defmodule Wanda.Recovery do
 
   defp interrupted?(config, session, now) do
     dir = Path.join(config.root, session)
+    journal = Journal.path(dir)
 
-    real_dir?(dir) and real_file?(Journal.path(dir)) and recent_work?(config, dir, now)
+    cond do
+      not real_dir?(dir) ->
+        false
+
+      # A journal that is there but is not a regular file cannot be read: say so,
+      # as `recent_work?/3` does for one that fails to parse. A missing one is a
+      # session that was never started, which is left alone in silence.
+      not real_file?(journal) ->
+        case File.lstat(journal) do
+          {:ok, _stat} ->
+            Logger.warning("session #{session} is not taken up: its journal is not a file")
+            false
+
+          {:error, :enoent} ->
+            false
+
+          {:error, reason} ->
+            Logger.warning("session #{session} is not taken up: its journal is #{inspect(reason)}")
+            false
+        end
+
+      true ->
+        recent_work?(config, dir, now)
+    end
   end
 
   defp recent_work?(config, dir, now) do

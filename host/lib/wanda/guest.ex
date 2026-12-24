@@ -29,9 +29,9 @@ defmodule Wanda.Guest do
   @doc """
   Options: `executor` (the program), `root` (the work tree) and optionally `name`. For a program
   that reaches an executor elsewhere: `args` in place of `--root`, `env` (pairs of strings that the
-  program is given) and `token_by`. `:frame` sends the token as a first frame and is the default
-  without `args`; `:env` puts it in the environment, where commands can read it from `/proc`, and is
-  the default with `args`. `greet_within` and `kill_within` are how many milliseconds the executor
+  program is given) and `token_by`. `:env` puts the token in the environment and is the default;
+  `:frame` sends it as a first frame instead, for a program that takes `--token-frame` and no
+  token in its environment. `greet_within` and `kill_within` are how many milliseconds the executor
   may take to greet and to answer a kill.
   """
   def start_link(opts),
@@ -173,8 +173,7 @@ defmodule Wanda.Guest do
   @impl true
   def init(opts) do
     executor = Keyword.fetch!(opts, :executor)
-    by = if Keyword.has_key?(opts, :args), do: :env, else: :frame
-    token_by = Keyword.get(opts, :token_by, by)
+    token_by = Keyword.get(opts, :token_by, :env)
 
     args =
       Keyword.get_lazy(opts, :args, fn -> root_args(token_by, Keyword.fetch!(opts, :root)) end)

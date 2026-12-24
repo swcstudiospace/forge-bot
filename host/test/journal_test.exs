@@ -96,6 +96,52 @@ defmodule Wanda.JournalTest do
     assert File.read!(torn(context.dir)) == :binary.copy(<<0>>, 4096)
   end
 
+  test "a short zero tail after the last frame is removed, not corruption", context do
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    whole = File.read!(file)
+
+    for count <- [1, 5, 11] do
+      File.rm_rf!(torn(context.dir))
+      File.write!(file, whole <> :binary.copy(<<0>>, count))
+
+      assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+      assert numbers(commits) == [1, 2]
+      Journal.close(journal)
+      assert File.read!(file) == whole
+      assert File.read!(torn(context.dir)) == :binary.copy(<<0>>, count)
+    end
+  end
+
+  test "frames written under the old header still open, and new commits follow them", context do
+    legacy = fn commit ->
+      payload = JSON.encode!(commit)
+      size = byte_size(payload)
+      [<<size::32, :erlang.crc32(payload)::32>>, payload]
+    end
+
+    file = Journal.path(context.dir)
+
+    File.write!(
+      file,
+      Enum.flat_map(
+        [
+          %{"seq" => 0, "parent" => -1, "at" => 0, "entries" => [%{"n" => 1}]},
+          %{"seq" => 1, "parent" => 0, "at" => 0, "entries" => [%{"n" => 2}]}
+        ],
+        legacy
+      )
+    )
+
+    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+    assert numbers(commits) == [1, 2]
+    assert {:ok, journal, %{seq: 2}} = Journal.commit(journal, [%{"n" => 3}])
+    Journal.close(journal)
+
+    assert {:ok, _journal, commits} = Journal.open(context.dir, context.lease)
+    assert numbers(commits) == [1, 2, 3]
+  end
+
   test "a damaged length in the middle cuts nothing", context do
     context |> written(3) |> Journal.close()
     file = Journal.path(context.dir)

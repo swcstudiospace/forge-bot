@@ -7,6 +7,8 @@ defmodule Wanda.Journal do
   a JSON payload. One frame is one commit, so its entries are all there after a crash or none of
   them is. A commit returns only once the bytes are durable. The length has its own checksum so that
   a damaged one is not taken for a write that a crash cut short, which would drop all that follows.
+  Frames written before the length carried a checksum have only the payload's CRC (an 8-byte
+  header); those are still read, so an existing journal opens after an upgrade.
 
   Only the holder of the session's `Wanda.Lease` writes. Each commit first checks that the lease
   is still held and that the file ends where this writer left it, so that two writers cannot
@@ -19,6 +21,7 @@ defmodule Wanda.Journal do
 
   @file_name "journal.log"
   @header 12
+  @legacy_header 8
   @max_frame 16 * 1_048_576
 
   @enforce_keys [:fd, :lease, :size, :seq]
@@ -126,71 +129,109 @@ defmodule Wanda.Journal do
     end
   end
 
-  defp parse(bytes), do: parse(bytes, 0, [])
+  defp parse(bytes), do: parse(bytes, 0, [], :either)
 
-  defp parse(<<>>, at, commits), do: {:ok, Enum.reverse(commits), at}
+  defp parse(<<>>, at, commits, _hint), do: {:ok, Enum.reverse(commits), at}
 
-  defp parse(<<size::32, size_crc::32, crc::32, rest::binary>>, at, commits) do
+  # A whole frame is taken under either header, so a journal written before the length
+  # carried a checksum (and one appended to since) still opens. The format of the frames
+  # before a cut one only judges that cut: the bytes of a header a crash stopped halfway
+  # cannot prove which checksum they were leading up to.
+  defp parse(<<size::32, second::32, third::32, rest::binary>> = frame, at, commits, hint) do
+    legacy_rest = <<third::32, rest::binary>>
+
     cond do
-      # Zero fill after the last frame is a crash leftovers; a damaged header is not,
-      # even when nothing but zeros follows it.
-      :erlang.crc32(<<size::32>>) != size_crc ->
-        if size == 0 and size_crc == 0 and crc == 0,
-          do: torn(rest, at, commits),
-          else: {:error, :corrupt}
-
-      size > @max_frame ->
-        {:error, :corrupt}
-
-      # The length is sound and the payload is not all there: the last write was cut.
-      byte_size(rest) < size ->
+      # Zero fill after the last frame is a crash leftover, of any length.
+      zeros?(frame) ->
         {:ok, Enum.reverse(commits), at}
 
       true ->
-        <<payload::binary-size(size), later::binary>> = rest
+        case {size_crc?(size, second), whole(rest, size, third),
+              whole(legacy_rest, size, second)} do
+          {true, {:ok, payload, later}, _legacy} ->
+            case decode(payload, length_of(commits)) do
+              {:ok, commit} -> parse(later, at + @header + size, [commit | commits], :new)
+              {:error, :corrupt} -> {:error, :corrupt}
+            end
 
-        if :erlang.crc32(payload) == crc do
-          # A payload that passes its checksum was written whole, so a bad one is no torn write.
-          with {:ok, commit} <- decode(payload, length_of(commits)),
-               do: parse(later, at + @header + size, [commit | commits])
-        else
-          torn(later, at, commits)
+          {_new, _new_whole, {:ok, payload, later}} ->
+            case decode(payload, length_of(commits)) do
+              {:ok, commit} ->
+                parse(later, at + @legacy_header + size, [commit | commits], :legacy)
+
+              {:error, :corrupt} ->
+                {:error, :corrupt}
+            end
+
+          # The length is sound: the payload is not all there, or it is damaged and
+          # only the last frame can be one a crash left that way.
+          {true, :error, :error} ->
+            if byte_size(rest) < size do
+              {:ok, Enum.reverse(commits), at}
+            else
+              torn(binary_part(rest, size, byte_size(rest) - size), at, commits)
+            end
+
+          _neither ->
+            if hint == :legacy and size in 1..@max_frame and
+                 byte_size(legacy_rest) < size,
+               do: {:ok, Enum.reverse(commits), at},
+               else: {:error, :corrupt}
         end
     end
   end
 
   # Less than a header: the last write was cut, if what is there could be the start of a
-  # header for a frame that fits. Anything else is damaged, not torn.
-  defp parse(short, at, commits) do
-    if short_header?(short),
+  # header for a frame that fits, or is zero fill a crash left past the last frame.
+  # Anything else is damaged, not torn.
+  defp parse(short, at, commits, hint) do
+    if zeros?(short) or short_header?(short, hint),
       do: {:ok, Enum.reverse(commits), at},
       else: {:error, :corrupt}
   end
 
+  defp size_crc?(size, second), do: :erlang.crc32(<<size::32>>) == second
+
+  # A whole payload under a header of `size` bytes whose CRC is `crc`, and what follows it.
+  defp whole(rest, size, crc)
+       when size >= 1 and size <= @max_frame and byte_size(rest) >= size do
+    <<payload::binary-size(size), later::binary>> = rest
+    if :erlang.crc32(payload) == crc, do: {:ok, payload, later}, else: :error
+  end
+
+  defp whole(_rest, _size, _crc), do: :error
+
   # Fewer than 4 bytes: the bytes seen must be the high bytes of some size from 1 to
-  # `@max_frame`. An all-zero tail is not: a frame's size is never 0, and zero fill is
-  # only trusted at a whole header or more, so a short zero tail is damage, not a tear.
-  defp short_header?(bytes) when byte_size(bytes) < 4 do
-    if bytes == :binary.copy(<<0>>, byte_size(bytes)) do
-      false
-    else
-      <<head::unsigned-size(8 * byte_size(bytes))>> = bytes
-      shift = 8 * (4 - byte_size(bytes))
-      low = head <<< shift
-      high = low + (1 <<< shift) - 1
-      low <= @max_frame and high >= 1
+  # `@max_frame` (the length leads both headers).
+  defp short_header?(bytes, _hint) when byte_size(bytes) < 4 do
+    <<head::unsigned-size(8 * byte_size(bytes))>> = bytes
+    shift = 8 * (4 - byte_size(bytes))
+    low = head <<< shift
+    high = low + (1 <<< shift) - 1
+    low <= @max_frame and high >= 1
+  end
+
+  defp short_header?(<<size::32, rest::binary>>, hint) do
+    cond do
+      size < 1 or size > @max_frame ->
+        false
+
+      # A legacy header cut short: its CRC may not be all there, but what payload
+      # there is cannot be the whole of a frame that fits.
+      hint == :legacy ->
+        byte_size(rest) < 4 or byte_size(rest) - 4 < size
+
+      true ->
+        crc_prefix?(size, rest)
     end
   end
 
-  defp short_header?(<<size::32, rest::binary>>) do
-    size >= 1 and size <= @max_frame and crc_prefix?(size, rest)
-  end
-
-  defp crc_prefix?(_size, <<>>), do: true
-
+  # The bytes after the length may run past the length's CRC into the next one, whose
+  # value a cut payload cannot yet prove: only the CRC's own bytes are compared.
   defp crc_prefix?(size, rest) do
     crc = <<:erlang.crc32(<<size::32>>)::32>>
-    binary_part(crc, 0, byte_size(rest)) == rest
+    seen = min(byte_size(rest), 4)
+    binary_part(crc, 0, seen) == binary_part(rest, 0, seen)
   end
 
   # Only the last frame can be one that a crash left half written.
@@ -213,7 +254,9 @@ defmodule Wanda.Journal do
   defp ready(fd, dir, file, size, bytes) do
     # An empty log may be new, or left by a process that died before its directory was durable.
     # A cut may also have newly created `journal.log.torn`, whose entry in `dir` must be durable
-    # before this returns, so the path is synced on every open, not only an empty journal's.
+    # before this returns, so the session's directory is synced on every open, not only an
+    # empty journal's. Its parents are not: the lease synced the parent when it made the
+    # directory, and an ancestor the host does not own may refuse a sync it need not answer for.
     with :ok <- cut(fd, dir, file, size, bytes),
          do: sync_path(dir)
   end
@@ -251,30 +294,11 @@ defmodule Wanda.Journal do
     end
   end
 
-  # A new file is durable only once its directory is, and that only once its parents are. The
-  # session's directory and the root above it must sync. Higher ones may not be ours to open.
+  # A new file is durable only once its directory is. The session's directory is ours
+  # to sync; its parents were synced by whoever made it (the lease), and higher ones
+  # may not be ours to open, let alone sync, so opening does not fail on them.
   defp sync_path(dir) do
-    dir = Path.expand(dir)
-    root = Path.dirname(dir)
-
-    # Every ancestor is synced and any failure is reported: silently skipping one would
-    # claim durability that a crash could still take away.
-    with :ok <- sync_dir(dir),
-         :ok <- sync_dir(root) do
-      Enum.reduce_while(above(root), :ok, fn ancestor, :ok ->
-        case sync_dir(ancestor) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-      end)
-    end
-  end
-
-  defp above(dir) do
-    case Path.dirname(dir) do
-      ^dir -> []
-      parent -> [parent | above(parent)]
-    end
+    sync_dir(Path.expand(dir))
   end
 
   defp sync_dir(dir) do

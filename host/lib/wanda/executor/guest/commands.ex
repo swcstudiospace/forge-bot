@@ -189,9 +189,11 @@ defmodule Wanda.Executor.Guest.Commands do
     }
   end
 
+  # Where the next look starts in the raw bytes: just past what this look received.
+  # `chunk/3` backs off a cut character from there; the cut bytes are part of the raw
+  # bytes, so counting them again here would count them twice.
   defp raw_next(from, output, name) do
-    from + byte_size(IO.iodata_to_binary(output[name])) +
-      byte_size(output["cut"][name]) - byte_size(output["cut"][name])
+    from + byte_size(IO.iodata_to_binary(output[name]))
   end
 
   # Without `stdout_next` and `stderr_next`, so that it does not move where the next look starts.
@@ -291,7 +293,8 @@ defmodule Wanda.Executor.Guest.Commands do
   # The documented shape (docs/EXECUTOR.md): `ended_it`, and what `exec` gives. An older
   # or buggy guest answering `%{}` must not be taken for a job that ended.
   defp answers?("job_kill", %{"ended_it" => ended_it} = result) when is_boolean(ended_it) do
-    (not is_map_key(result, "exit_code") or is_integer(result["exit_code"])) and
+    (not is_map_key(result, "exit_code") or is_integer(result["exit_code"]) or
+       is_nil(result["exit_code"])) and
       (not is_map_key(result, "signal") or is_integer(result["signal]) or
          is_nil(result["signal"])) and
       Enum.all?(["timed_out", "killed"], fn key ->

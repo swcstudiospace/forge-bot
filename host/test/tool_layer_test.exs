@@ -159,6 +159,16 @@ defmodule Wanda.ToolLayerTest do
     assert run(partial, "job_kill", %{"job" => "j"}) == {:error, @unread}
   end
 
+  test "a job_kill that ended nothing may still say exit_code is nil" do
+    guest =
+      guest(fn "job_kill", _fields ->
+        {[], {:ok, %{"ended_it" => false, "exit_code" => nil, "signal" => nil}}}
+      end)
+
+    assert {:ok, %{"ended_it" => false, "exit_code" => nil, "job" => "j"}} =
+             run(guest, "job_kill", %{"job" => "j"})
+  end
+
   test "an edit or shell option that is no decision is refused when the tools are declared" do
     for opts <- [[edit: "alow"], [shell: :ask], [edit: nil], [shell: ""]] do
       assert_raise ArgumentError, fn -> Tools.tools(opts) end

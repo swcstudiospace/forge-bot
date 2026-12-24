@@ -121,6 +121,9 @@ defmodule Wanda.PolicyTest do
       assert decisions({JsonFile, path}) == ["deny", "deny", "deny"], text
     end
 
+    File.write!(path, "")
+    assert JsonFile.rules(path) == {:error, :malformed}
+
     File.write!(path, ~s({"tools": {}}) <> String.duplicate(" ", 70_000))
     assert JsonFile.rules(path) == {:error, :too_large}
     assert {:error, _} = JsonFile.rules(dir)
