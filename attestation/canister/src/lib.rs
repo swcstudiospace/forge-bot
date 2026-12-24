@@ -665,41 +665,34 @@ fn trusted_checkpoint_anchor() -> (u64, [u8; 32]) {
 /// checkpoint forward until it catches up with the tip. Stops (fails
 /// closed) at the first missing/broken entry.
 fn advance_checkpoint(up_to: u64) {
-    // F-17: start from the ROOT-tied anchor when one exists. An untied
-    // anchor within one window of the tip is discarded (walk from
-    // genesis repairs it); only a lagging anchor farther than one
-    // window from the tip — whose tie cannot be evaluated boundedly —
-    // is inched from its predecessor-verified root, and consumers still
-    // gate trust via `trusted_checkpoint_anchor` until it ties to ROOT.
+    // Start from the persisted anchor whenever its predecessor entry
+    // recomputes exactly to the anchor root (genesis: zero root), at
+    // any distance from the tip. Discarding a within-window untied
+    // anchor for a genesis restart cycles forever after a trap
+    // between the LOG insert and the ROOT write on a long log: ROOT
+    // still names the orphan's predecessor, so no anchor at/below
+    // the orphan tip ties to ROOT, the genesis walk stalls at
+    // genesis+window, the lagging-anchor rule then inches to the
+    // final window, and the next call discards it again. A
+    // predecessor-verified anchor can always inch forward along the
+    // stored chain; canonical trust is still gated separately via
+    // `trusted_checkpoint_anchor` (ROOT-tied) and, for reconcile,
+    // the ROOT-tie check in `reconcile_state`.
+    // F-28: a corrupt raw anchor whose predecessor does not recompute
+    // to it is discarded — walk from genesis, which repairs the cell.
     let (raw_next, raw_root) = checkpoint_anchor();
-    let (trusted_next, trusted_root) = trusted_checkpoint_anchor();
-    let (mut next, mut root) = (trusted_next, trusted_root);
-    let adopted_raw = next == 0
-        && raw_next > 0
-        && effective_count().saturating_sub(raw_next) > MAX_SCAN_PER_CALL;
-    if adopted_raw {
-        next = raw_next;
-        root = raw_root;
-    }
-    // F-14: never trust a persisted anchor blindly — its predecessor
-    // entry must recompute to the anchor root (genesis: zero root).
-    // F-28: a lagging corrupt raw anchor whose predecessor does not
-    // recompute to it is discarded, not returned on forever — walk from
-    // the trusted genesis anchor, which repairs the checkpoint cell.
-    let prev_ok = if next == 0 {
-        root == genesis_root()
+    let raw_prev_ok = if raw_next == 0 {
+        raw_root == genesis_root()
     } else {
-        LOG.with(|l| l.borrow().get(&(next - 1))).is_some_and(|e| {
-            e.log_index == next - 1 && recomputed_entry_root(&e) == Some(root)
+        LOG.with(|l| l.borrow().get(&(raw_next - 1))).is_some_and(|e| {
+            e.log_index == raw_next - 1 && recomputed_entry_root(&e) == Some(raw_root)
         })
     };
-    if !prev_ok {
-        if !(adopted_raw && next != trusted_next) {
-            return;
-        }
-        next = trusted_next;
-        root = trusted_root;
-    }
+    let (mut next, mut root) = if raw_prev_ok {
+        (raw_next, raw_root)
+    } else {
+        (0, genesis_root())
+    };
     let start = (next, root);
     let mut steps = 0u64;
     while next <= up_to && steps < MAX_SCAN_PER_CALL {
@@ -780,7 +773,29 @@ fn valid_from_anchor(
         // root — a tampered older entry paired with a tampered
         // successor cannot satisfy this (bounded to one window).
         if anchor_next - idx > MAX_SCAN_PER_CALL {
-            return false;
+            // Checkpoint-covered entry far behind the anchor: the
+            // anchor was walked over this entry when the checkpoint
+            // advanced through it, so trust it in O(1) via local
+            // linkage — self-valid (checked above), recomputes, and
+            // its stored successor names its recomputed root (and is
+            // itself self-valid). A single-entry tamper breaks the
+            // successor link. Walking every successor to the anchor
+            // would be unbounded for deep entries and wedged dedup
+            // resubmission / historical windows >1 window behind.
+            let Some(root) = recomputed_entry_root(entry) else {
+                return false;
+            };
+            if idx + 1 == anchor_next {
+                return root == anchor_root;
+            }
+            let Some(succ) = get_entry(idx + 1) else {
+                return false;
+            };
+            return succ.log_index == idx + 1
+                && succ
+                    .prev_hash
+                    .eq_ignore_ascii_case(&hex::encode(root))
+                && stored_entry_self_valid(idx + 1, &succ);
         }
         let Some(mut root) = recomputed_entry_root(entry) else {
             return false;
@@ -923,11 +938,32 @@ fn last_valid_entry() -> Option<(u64, Attestation)> {
     // bounded windows so the scan below validates against the anchor,
     // not genesis, however far the anchor lagged.
     advance_checkpoint_toward(tip);
+    // Long-log orphan recovery: after a trap between LOG and ROOT,
+    // the walked anchor ends at the orphan tip but does not tie to
+    // the lagging ROOT cell, so `trusted_checkpoint_anchor` falls
+    // back to genesis and no candidate validates. Accept the walked
+    // anchor here only — its predecessor recomputes to its root, and
+    // `advance_checkpoint_toward` recomputed every step to it — while
+    // `reconcile_state` separately gates writing COUNT/ROOT on the
+    // derived tip tying to ROOT (equal, extending it by one via
+    // prev_hash, or a corrupt ROOT cell).
+    let (raw_next, raw_root) = checkpoint_anchor();
+    let walked_ok = raw_next > 0
+        && LOG.with(|l| l.borrow().get(&(raw_next - 1))).is_some_and(|e| {
+            e.log_index == raw_next - 1 && recomputed_entry_root(&e) == Some(raw_root)
+        });
+    let valid_for_reconcile = |idx: u64, e: &Attestation| {
+        is_valid_stored_entry(idx, e)
+            || (walked_ok
+                && valid_from_anchor(idx, e, raw_next, raw_root, |i| {
+                    LOG.with(|l| l.borrow().get(&i))
+                }))
+    };
     // Bounded fast path: persisted COUNT/ROOT already agreeing with a
     // self-valid tip needs no further validation.
     if let Some(tip_entry) = LOG.with(|l| l.borrow().get(&tip)) {
         if stored_entry_self_valid(tip, &tip_entry)
-            && is_valid_stored_entry(tip, &tip_entry)
+            && valid_for_reconcile(tip, &tip_entry)
             && COUNT.with(|c| *c.borrow().get()) == tip.saturating_add(1)
             && recomputed_entry_root(&tip_entry) == Some(current_root())
         {
@@ -941,7 +977,7 @@ fn last_valid_entry() -> Option<(u64, Attestation)> {
     let mut idx = tip;
     for _ in 0..MAX_SCAN_PER_CALL {
         if let Some(e) = LOG.with(|l| l.borrow().get(&idx)) {
-            if is_valid_stored_entry(idx, &e) {
+            if valid_for_reconcile(idx, &e) {
                 return Some((idx, e));
             }
         }
@@ -2712,5 +2748,63 @@ mod tests {
         ROOT.with(|r| { let _ = r.borrow_mut().set(vec![0u8; 3]); });
         assert!(!root_cell_ok());
         assert!(!dedup_entry_trusted(0, &bad));
+    }
+
+    #[test]
+    fn long_log_orphan_after_log_before_root_reconciles_and_adopts() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        let mut entries: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=250u64 {
+            let ci = if i == 250 { "orphan-tip".to_string() } else { format!("long-{i}") };
+            let e = record_ci(i, 100 + i, prev, &ci);
+            prev = root_of(&e);
+            entries.push((i, e));
+        }
+        let orphan_root = prev;
+        let pred_root = root_of(&entries[249].1);
+        // Trap after LOG insert, before ROOT/CWD writes: COUNT and
+        // ROOT still name the predecessor, checkpoint is pre-orphan.
+        plant(&entries, pred_root, 250);
+        store_checkpoint(250, pred_root);
+        assert_eq!(attest_with_caller(with_ci("orphan-tip"), &reviewer, 9999), 250);
+        assert_eq!(count(), 251);
+        assert_eq!(current_root(), orphan_root);
+    }
+
+    #[test]
+    fn long_log_historical_windows_and_deep_dedup() {
+        let reviewer = sample().reviewer_principal.clone();
+        bootstrap_reviewer(&reviewer);
+        let mut entries: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=250u64 {
+            let ci = if i == 0 { "deep".to_string() } else { format!("long-{i}") };
+            let e = record_ci(i, 100 + i, prev, &ci);
+            prev = root_of(&e);
+            entries.push((i, e));
+        }
+        let tip_root = prev;
+        plant(&entries, tip_root, 251);
+        store_checkpoint(251, tip_root);
+        // Historical windows chain to the tip on a healthy long log.
+        assert!(chain_window(0, 100, &entries[99].1.entry_hash));
+        assert!(chain_window(100, 200, &entries[199].1.entry_hash));
+        assert!(chain_window(200, 251, ""));
+        // Deep dedup resubmission returns the original index.
+        let key = dedup_key(&with_ci("deep"), &reviewer);
+        DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
+        REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
+        assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 9999), 0);
+        assert_eq!(count(), 251);
+        // A self-consistent tamper of the deep entry breaks the
+        // successor link and must still trap on revalidation.
+        let mut bad = entries[0].1.clone();
+        bad.score = "5/5".to_string();
+        let h = chain_hash(&genesis_root(), &bad.prev_hash, 0, &entry_input(&bad), bad.timestamp, &bad.attested_by);
+        bad.entry_hash = hex::encode(h);
+        LOG.with(|l| l.borrow_mut().insert(0, bad).expect("tamper"));
+        assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
     }
 }
