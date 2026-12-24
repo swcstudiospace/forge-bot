@@ -90,6 +90,14 @@ before installing.
 > the round-6 review-fix session (no replica run available there);
 > merge remains blocked as Phase-0/W1 proof until that re-drill is
 > executed and receipted — do not cite host unit tests as that proof.
+> Round-8 (F-14): still NOT executed or receipted at reviewed HEAD
+> `861656bb207902554b9b1da108d9dafe93c28d6b` in this review-fix
+> session (no replica/network run available); W1 exit is NOT claimed
+> here and merge remains blocked as Phase-0/W1 proof until a
+> fresh-install re-drill (install -> `set_reviewer_allowed` ->
+> submit -> flush -> verify) is executed and receipted in
+> `W1-RECEIPT.md` — do not cite host unit tests or the historical
+> pre-fix drill as that proof.
 
 Phase 0 (W1) runs entirely on a local ICP replica. Mainnet is W3, gated on
 Ove's cycles funding act (D1) with Ove as sole controller (D3), in shadow

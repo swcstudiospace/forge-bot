@@ -821,14 +821,14 @@ impl Drop for SpillLock {
 }
 
 fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join("outbox-spill.lock");
     // Deadline bounds the wait; heartbeat (below) keeps a live holder's
     // mtime fresh so the >60s stale rule never reclaims it (F-80).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
             Ok(f) => {
                 make_private(&f);
                 let token = lock_token();
@@ -918,6 +918,7 @@ fn sync_data_dir(data_dir: &Path) -> Result<()> {
 }
 
 fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     // Serialize before opening, then hold the spill lock across
     // open+write so a concurrent rename-claim cannot strand this FD (F-60).
     let line = format!("{}\n", serde_json::to_string(entry)?);
@@ -929,6 +930,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
                 .read(true)
                 .create(true)
                 .append(true)
+                .mode(0o600)
                 .open(spill_path(data_dir))?;
             make_private(&f);
             terminate_partial_final_line(&mut f)?;
@@ -962,6 +964,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
                 let mut f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
+                    .mode(0o600)
                     .open(&staging)?;
                 make_private(&f);
                 f.write_all(line.as_bytes())?;

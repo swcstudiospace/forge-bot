@@ -594,6 +594,20 @@ thread_local! {
             genesis_checkpoint_bytes(),
         )
     );
+
+    /// F-13/F-16: per-entry certification persisted at write/checkpoint
+    /// time (hex root). Written only by `attest` append (predecessor
+    /// validated against trusted anchor/ROOT) and by
+    /// `advance_checkpoint` walking recompute-linked from genesis or
+    /// from a certified predecessor, so a deep entry can be trusted
+    /// O(1) when its recomputed root equals its certification and the
+    /// trusted (ROOT-tied) anchor covers it — no unbounded walk, and
+    /// a tampered self-consistent entry mismatches its certification.
+    static CERTIFIED: RefCell<StableBTreeMap<u64, String, Memory>> = RefCell::new(
+        StableBTreeMap::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(8)))
+        )
+    );
 }
 
 fn current_root() -> [u8; 32] {
@@ -676,6 +690,23 @@ fn store_checkpoint(next: u64, root: [u8; 32]) {
     let mut v = next.to_be_bytes().to_vec();
     v.extend_from_slice(&root);
     let _ = CHECKPOINT.with(|c| c.borrow_mut().set(v));
+}
+
+fn certified_root(idx: u64) -> Option<[u8; 32]> {
+    let hex_root = CERTIFIED.with(|c| c.borrow().get(&idx))?;
+    let bytes = hex::decode(&hex_root).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&bytes);
+    Some(root)
+}
+
+fn certify_entry(idx: u64, root: [u8; 32]) {
+    CERTIFIED.with(|c| {
+        let _ = c.borrow_mut().insert(idx, hex::encode(root));
+    });
 }
 
 /// True iff the ROOT cell holds a full 32-byte root. A short/corrupt cell
@@ -778,6 +809,9 @@ fn advance_checkpoint(up_to: u64) {
         (0, genesis_root())
     };
     let start = (next, root);
+    // F-16: certify only walks originating at genesis or at a
+    // certified predecessor (transitively genesis-walked).
+    let origin_ok = next == 0 || certified_root(next - 1) == Some(root);
     let mut steps = 0u64;
     while next <= up_to && steps < MAX_SCAN_PER_CALL {
         let Some(entry) = LOG.with(|l| l.borrow().get(&next)) else {
@@ -788,6 +822,9 @@ fn advance_checkpoint(up_to: u64) {
         }
         match recompute_entry(&entry, &root) {
             Some(r) => {
+                if origin_ok {
+                    certify_entry(next, r);
+                }
                 root = r;
                 next = next.saturating_add(1);
                 steps += 1;
@@ -1102,13 +1139,35 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     // current ROOT, extends it by one entry (prev_hash == ROOT), or
     // the ROOT cell itself is short/corrupt (len != 32). Anything
     // else is inconclusive: leave COUNT/ROOT untouched, fail closed.
-    if let Some((_, entry)) = &last_valid {
+    if let Some((idx, entry)) = &last_valid {
         let cur = current_root();
         let root_cell_ok = ROOT.with(|r| r.borrow().get().len() == 32);
+        let derived = recomputed_entry_root(entry);
+        // F-15: a one-entry extension of ROOT counts only when the
+        // stored predecessor itself recomputes to the current ROOT
+        // (genesis for idx 0) — prev_hash naming ROOT alone is a
+        // planted fork tip's cheapest forgery.
+        let pred_ok = if *idx == 0 {
+            cur == genesis_root()
+        } else {
+            LOG.with(|l| l.borrow().get(&(*idx - 1)))
+                .and_then(|p| recomputed_entry_root(&p))
+                == Some(cur)
+        };
         let tied = root_cell_ok
-            && (recomputed_entry_root(entry) == Some(cur)
-                || entry.prev_hash.eq_ignore_ascii_case(&hex::encode(cur)));
-        if !tied && root_cell_ok {
+            && (derived == Some(cur)
+                || (pred_ok
+                    && entry.prev_hash.eq_ignore_ascii_case(&hex::encode(cur))));
+        // Corrupt ROOT: repair only from a certified tip whose
+        // certified root equals the derived root and at which the
+        // checkpoint anchor sits (genesis/trusted-walked across
+        // bounded calls), never from a merely predecessor-linked
+        // walked anchor.
+        let corrupt_repair = !root_cell_ok
+            && derived.is_some()
+            && certified_root(*idx) == derived
+            && checkpoint_anchor() == (*idx + 1, derived.unwrap());
+        if !tied && !corrupt_repair {
             return None;
         }
     }
@@ -1152,6 +1211,13 @@ fn dedup_entry_trusted(idx: u64, entry: &Attestation) -> bool {
     // successor (a single-entry tamper breaks that link).
     let (anchor_next, anchor_root) = trusted_checkpoint_anchor();
     if anchor_next > 0 && idx < anchor_next && stored_entry_self_valid(idx, entry) {
+        // F-16: per-entry certification (persisted at write/checkpoint
+        // time) trusts a deep checkpoint-covered entry O(1) under the
+        // ROOT-tied anchor above; a tampered entry mismatches its
+        // certification and is rejected without an unbounded walk.
+        if let Some(cert) = certified_root(idx) {
+            return recomputed_entry_root(entry) == Some(cert);
+        }
         // F-18: walk every successor to the anchor root (within the
         // walk budget). A one-step successor-link check acked a
         // self-consistent entry+successor pair tamper whose recomputed
@@ -1345,6 +1411,11 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
                 .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1))
                 .expect("persist dedup index");
         });
+        if let Some(e) = get_attestation(orphan_idx) {
+            if let Some(r) = recomputed_entry_root(&e) {
+                certify_entry(orphan_idx, r);
+            }
+        }
         publish_root();
         return orphan_idx;
     }
@@ -1456,6 +1527,9 @@ fn attest_with_caller(mut input: AttestationInput, attested_by_text: &str, times
             .insert(key, dedup_packed_value(log_index, reviewer_count + 1))
             .expect("persist dedup index");
     });
+    // F-16: persist per-entry certification at write time (the
+    // predecessor was validated above via trusted anchor/ROOT tie).
+    certify_entry(log_index, entry_hash);
     // F-10: opportunistically advance the checkpoint over the new tip
     // (bounded window; usually one step when already caught up).
     advance_checkpoint(log_index);
@@ -1970,17 +2044,14 @@ fn chain_window(log_index: u64, end: u64, expected_end_root: &str) -> bool {
     chain_window_inner(log_index, end, expected_end_root, true)
 }
 
-/// F-51: composed window proof for client-side chaining to the tip.
-/// Non-tip windows prove only exact self-consistency (recompute-linked
-/// to `expected_end_root`); the tip window still requires the tie.
-/// Outbox `verify_chain`/`verify_first_window` compose contiguous
-/// windows under a stable snapshot ending in that tip window, so a
-/// valid entry >200 behind the tip verifies; a standalone non-tip
-/// `true` from this helper/`verify_attestation_range` is NOT by itself
-/// canonical-membership proof.
-fn chain_window_composed(log_index: u64, end: u64, expected_end_root: &str) -> bool {
-    chain_window_inner(log_index, end, expected_end_root, false)
-}
+// F-13: no composed (self-consistency-only) mode is exposed. Every
+// public window below calls `chain_window` with `require_tie=true`:
+// a `true` always means the recomputed end root ties to consensus
+// tip ROOT or the ROOT-tied checkpoint anchor (including via
+// per-entry certification under a covering trusted anchor), never
+// merely to a caller-supplied root over a forked window. Composition
+// across windows happens caller-side only as a conjunction of such
+// tied windows under a stable snapshot (outbox `verify_chain`).
 
 fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require_tie: bool) -> bool {
     // F-32: bound by the effective tip, not the lagging COUNT cell.
@@ -2026,13 +2097,19 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
     {
         return false;
     }
-    // F-51: composed (non-tip) windows need only the exact-root
-    // self-consistency enforced above; membership is proven by the
-    // client chaining contiguous windows to a tip window, which
-    // still requires the tie below. An empty root proves nothing here.
     if !require_tie && end != effective_count() {
+        // Internal-only path (no public caller): exact-root
+        // self-consistency. Public methods never reach here (F-13).
         return !expected_end_root.is_empty();
     }
+    // F-13/F-16: a window fully covered by the trusted (ROOT-tied)
+    // anchor ties when both its start predecessor and its last
+    // entry match their per-entry certifications.
+    let certified_tied = anchor_next > 0
+        && anchor_next >= end
+        && certified_root(end - 1) == Some(prev_root)
+        && ((log_index == 0 && start_root == genesis_root())
+            || (log_index > 0 && certified_root(log_index - 1) == Some(start_root)));
     // F-31/F-41: caller-supplied end root alone proves only window
     // self-consistency; require a canonical tie: tip ROOT cell,
     // checkpoint anchor (end or a crossed anchor root inside the
@@ -2058,6 +2135,7 @@ fn chain_window_inner(log_index: u64, end: u64, expected_end_root: &str, require
         || (tip_end_is_clean(effective_count())
             && forward_walk_ties(end, effective_count(), current_root(), prev_root))
         || anchor_walk_ties(anchor_next, anchor_root, log_index, start_root)
+        || certified_tied
         // F-39 (round-4): no unconditional explicit-root fallback. A
         // non-empty caller-supplied root (e.g. from an uncertified
         // outbox query) only proves window self-consistency, so it
@@ -2087,6 +2165,19 @@ fn chain_certified(log_index: u64) -> bool {
     // against ROOT as if it were the whole log.
     if !tip_end_is_clean(n) {
         return false;
+    }
+    // F-16: deep certified entry under a covering trusted anchor.
+    if let Some(e) = get_attestation(log_index) {
+        let (a_next, _) = trusted_checkpoint_anchor();
+        if a_next > log_index {
+            if let (Some(cert), Some(rec)) =
+                (certified_root(log_index), recomputed_entry_root(&e))
+            {
+                if cert == rec {
+                    return true;
+                }
+            }
+        }
     }
     if within_verify_window(log_index, n) {
         let mut entries = Vec::with_capacity((n - log_index) as usize);
@@ -2185,9 +2276,8 @@ pub fn verify_attestation_bounded(
     {
         return false;
     }
-    // F-51: composed window — non-tip end is exact-root self-consistency
-    // chained by the caller to a tip-tied final window; tip end ties.
-    chain_window_composed(log_index, end_index, &expected_end_root)
+    // F-13: public window must tie to tip/anchor (incl. certification).
+    chain_window(log_index, end_index, &expected_end_root)
 }
 
 /// F-34+F-35: certified check of *all* caller-supplied expected fields
@@ -2247,18 +2337,20 @@ pub fn verify_attestation_full_bounded(
         None => return false,
     };
     expected_matches(&target, log_index, &expected)
-        // F-51: composed window (see verify_attestation_bounded).
-        && chain_window_composed(log_index, end_index, &expected_end_root)
+        // F-13: tied window only (see verify_attestation_bounded).
+        && chain_window(log_index, end_index, &expected_end_root)
 }
 
 /// Bounded window: `[start,end)` must link consecutively and end at
 /// `expected_end_root`. Chain windows per call (<=MAX_SCAN_PER_CALL, F-51).
 #[ic_cdk::update]
 pub fn verify_attestation_range(start: u64, end: u64, expected_end_root: String) -> bool {
-    // F-51: intermediate windows are exact-root self-consistency only;
-    // tip windows tie to ROOT. Membership requires composing contiguous
-    // windows to the tip (outbox verify_chain under a stable snapshot).
-    chain_window_composed(start, end, &expected_end_root)
+    // F-13: every window returned true here is tied to consensus
+    // tip ROOT / trusted checkpoint anchor; self-consistent fork
+    // windows never certify. Outbox verify_chain additionally
+    // requires every contiguous window to the tip plus a stable
+    // snapshot.
+    chain_window(start, end, &expected_end_root)
 }
 
 ic_cdk::export_candid!();
@@ -2707,6 +2799,12 @@ mod tests {
         CHECKPOINT.with(|c| {
             let _ = c.borrow_mut().set(genesis_checkpoint_bytes());
         });
+        CERTIFIED.with(|l| {
+            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            clear_keys(keys, |k| {
+                l.borrow_mut().remove(&k);
+            });
+        });
     }
 
     fn bootstrap_reviewer(reviewer: &str) {
@@ -2773,6 +2871,12 @@ mod tests {
             }
         });
         let _ = CHECKPOINT.with(|c| c.borrow_mut().set(genesis_checkpoint_bytes()));
+        CERTIFIED.with(|l| {
+            let keys: Vec<u64> = l.borrow().iter().map(|(k, _)| k).collect();
+            for k in keys {
+                l.borrow_mut().remove(&k);
+            }
+        });
         for (k, v) in entries {
             LOG.with(|l| l.borrow_mut().insert(*k, v.clone()).expect("plant"));
         }
@@ -3140,6 +3244,12 @@ mod tests {
         plant(&entries, tip_root, 151);
         ROOT.with(|r| { let _ = r.borrow_mut().set(vec![0u8; 3]); });
         assert!(!root_cell_ok());
+        // F-15: corrupt-ROOT repair only after a genesis-origin
+        // certified walk reaches the tip (bounded windows).
+        for _ in 0..10 {
+            advance_checkpoint_toward(150);
+            if checkpoint_anchor() == (151, tip_root) { break; }
+        }
         let found = reconcile_state();
         assert_eq!(found.as_ref().map(|(i, _)| *i), Some(150));
         assert!(root_cell_ok());
@@ -3249,14 +3359,19 @@ mod tests {
         }
         let tip_root = prev;
         plant(&entries, tip_root, 251);
-        store_checkpoint(251, tip_root);
+        // F-16: genesis-origin checkpoint walk certifies every entry.
+        for _ in 0..10 {
+            advance_checkpoint_toward(250);
+            if checkpoint_anchor().0 > 250 { break; }
+        }
+        assert_eq!(checkpoint_anchor(), (251, tip_root));
         // Historical windows within one window of the anchor/tip chain
         // on a healthy long log; a window ending farther than one window
         // behind the tip anchor fails closed (F-45: no unbounded
         // successor walk to the anchor in one call).
         // F-33: explicit-root windows chain on a long log regardless
         // of anchor distance; empty-root tip window ties to ROOT.
-        assert!(!chain_window(0, 100, &entries[99].1.entry_hash), "F-39: deep window >1 walk behind anchor/tip fails closed untied");
+        assert!(chain_window(0, 100, &entries[99].1.entry_hash), "F-13: deep window ties via certification under ROOT-tied anchor");
         assert!(chain_window(100, 200, &entries[199].1.entry_hash), "forward-walk ties to anchor within one window");
         assert!(chain_window(200, 251, ""));
         // F-51: composed windows verify a >200-behind-tip entry end-to-end:
@@ -3272,7 +3387,8 @@ mod tests {
         let key = dedup_key(&with_ci("deep"), &reviewer);
         DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
         REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
-        assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
+        // F-16: certified deep dedup re-acks O(1) (no permanent trap).
+        assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 1_700_000_000), 0, "deep certified dedup must re-ack");
         assert_eq!(count(), 251);
         // A self-consistent tamper of the deep entry breaks the
         // successor link and must still trap on revalidation.
@@ -3300,10 +3416,14 @@ mod tests {
         }
         let tip_root = prev;
         plant(&entries, tip_root, 151);
-        store_checkpoint(151, tip_root);
-        // F-28: >100 behind anchor/tip fails closed in one call.
-        assert!(!dedup_entry_trusted(0, &entries[0].1), "deep dedup beyond bounded walk fails closed");
-        assert!(!verify_attestation(0, entries[0].1.findings_hash.clone()), "deep verify beyond bounded walk fails closed");
+        for _ in 0..10 {
+            advance_checkpoint_toward(150);
+            if checkpoint_anchor().0 > 150 { break; }
+        }
+        assert_eq!(checkpoint_anchor(), (151, tip_root));
+        // F-16: certified deep entries trust/verify O(1) in one call.
+        assert!(dedup_entry_trusted(0, &entries[0].1), "deep certified dedup trusts");
+        assert!(verify_attestation(0, entries[0].1.findings_hash.clone()), "deep certified verify passes");
         let bad0 = record_ci(0, 999, genesis_root(), "long-0");
         let bad1 = record_ci(1, 1001, root_of(&bad0), "long-1");
         assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));

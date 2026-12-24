@@ -12,27 +12,67 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
 fi
 CARGO_TARGET_DIR="$PWD/target"
 export CARGO_TARGET_DIR
-if [ -L "$CARGO_TARGET_DIR" ]; then
-  echo "build-canister.sh: target dir is a symlink; refusing to build" >&2
+# F-12: disable globbing and never word-split $PWD — a component with
+# spaces/glob characters must stay one literal component. Validate
+# every prefix component of $CARGO_TARGET_DIR through an O_NOFOLLOW
+# descriptor walk BEFORE cargo runs (creating target/ through the
+# validated parent dir_fd if absent), record each component's
+# (dev, ino), and re-validate the same inodes by descriptor after
+# the build: a symlink swap (O_NOFOLLOW open fails) or a different
+# directory (inode mismatch) refuses deployment of the wasm.
+set -f
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "build-canister.sh: python3 is required (no unsafe fallback); refusing to build" >&2
   exit 1
 fi
-# F-34 (round-3): refuse symlinked $PWD prefix components BEFORE cargo
-# builds into them — cargo itself follows a symlinked target prefix, so
-# checking only after the build leaves build inputs (and the wasm cargo
-# wrote there) outside the O_NOFOLLOW guarantee. Walk each existing
-# prefix component of $PWD now and fail closed on any symlink.
-_prefix=""
-_old_ifs="$IFS"; IFS='/'
-for _part in $PWD; do
-  [ -z "$_part" ] && continue
-  _prefix="$_prefix/$_part"
-  if [ -L "$_prefix" ]; then
-    echo "build-canister.sh: symlinked path prefix component $_prefix; refusing to build" >&2
-    exit 1
-  fi
-done
-IFS="$_old_ifs"
+_VALIDATED_INODES="$(mktemp "${TMPDIR:-/tmp}/forge-build-inodes.XXXXXX")"
+trap 'rm -f "$_VALIDATED_INODES"' EXIT
+python3 - "$CARGO_TARGET_DIR" "$_VALIDATED_INODES" <<'PYEOF'
+import os, sys
+target, out = sys.argv[1], sys.argv[2]
+parts = [p for p in os.path.abspath(target).split(os.sep) if p]
+fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+records = []
+try:
+    for i, p in enumerate(parts):
+        if i == len(parts) - 1:
+            try:
+                os.mkdir(p, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+        nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
+        st = os.fstat(nfd)
+        records.append("%s %d %d" % (p, st.st_dev, st.st_ino))
+        os.close(fd)
+        fd = nfd
+finally:
+    os.close(fd)
+with open(out, "w") as f:
+    f.write("\n".join(records) + "\n")
+PYEOF
 cargo build --locked --target wasm32-unknown-unknown --release -p forge-attestation-canister
+python3 - "$CARGO_TARGET_DIR" "$_VALIDATED_INODES" <<'PYEOF'
+import os, sys
+target, expected_path = sys.argv[1], sys.argv[2]
+want = []
+for line in open(expected_path):
+    p, d, i = line.split()
+    want.append((p, int(d), int(i)))
+parts = [p for p in os.path.abspath(target).split(os.sep) if p]
+fd = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+seen = []
+try:
+    for p in parts:
+        nfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=fd)
+        st = os.fstat(nfd)
+        seen.append((p, st.st_dev, st.st_ino))
+        os.close(fd)
+        fd = nfd
+finally:
+    os.close(fd)
+if seen != want:
+    sys.exit("build-canister.sh: target prefix inode changed during build (possible symlink swap); refusing to deploy")
+PYEOF
 WASM_SRC="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/forge_attestation_canister.wasm"
 # F-25: pathname checks (-L) before use are TOCTOU-racy — a symlink swapped
 # in after the check would be followed by cp. Re-check after the build,

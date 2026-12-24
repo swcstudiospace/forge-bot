@@ -17,6 +17,9 @@ against pre-fix code; a fresh-install re-drill at HEAD (install ->
 executed or receipted, including in the round-5 review-fix session
 (no replica run). Round-6 (F-50): still not executed or receipted
 in the round-6 review-fix session (no replica run available there).
+Round-8 (F-14): still not executed or receipted at reviewed HEAD
+`861656bb207902554b9b1da108d9dafe93c28d6b` (no replica/network run
+in that session); W1 exit is not claimed by this spike.
 Do not cite this spike as W1-complete, and do not
 merge as Phase-0/W1 proof until that re-drill is executed and receipted.
 
