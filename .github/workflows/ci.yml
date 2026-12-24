@@ -76,6 +76,6 @@ jobs:
       # The compiler this repository publishes for the pinned commit, checked against its digest. Without
       # it the job fails, so it never passes with core/ left out.
       - name: Use the Rattle compiler
-        run: toolchain/use-release-rattle.sh "$GITHUB_REPOSITORY"
+        run: toolchain/use-release-rattle.sh
       # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
       - run: toolchain/test.sh
