@@ -906,26 +906,42 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     // spill after the claim rename. Prepend (rewrite claim+existing)
     // instead of appending, preserving file/seq order at next merge.
     let existing = std::fs::read(spill).unwrap_or_default();
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(spill)?;
-    f.write_all(&bytes)?;
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        f.write_all(b"\n")?;
+    // F-46: write to a tmp file in the same directory and rename it over
+    // the spill path (under the spill lock) — never truncate-rewrite the
+    // spill in place. A crash/disk-full part-way through the concatenated
+    // write would otherwise destroy the pre-existing spill entries, whose
+    // only copy was that file. The claim is removed only after the rename
+    // lands, so a failed restore leaves both copies intact.
+    let tmp = spill.with_file_name(format!("outbox-spill.restore.{}", lock_token()));
+    let written = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            f.write_all(b"\n")?;
+        }
+        if !existing.is_empty() {
+            f.write_all(&existing)?;
+        }
+        if !existing.is_empty() && !existing.ends_with(b"\n") {
+            f.write_all(b"\n")?;
+        }
+        // F-20: both segment boundaries are terminated above; no second
+        // newline check on `bytes` — it would splice a blank line here.
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, spill)?;
+        if let Some(dir) = spill.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
     }
-    if !existing.is_empty() {
-        f.write_all(&existing)?;
-    }
-    if !existing.is_empty() && !existing.ends_with(b"\n") {
-        f.write_all(b"\n")?;
-    }
-    // F-20: the stream written above is already terminated at both
-    // segment boundaries (claim tail, then existing tail); no second
-    // newline check on `bytes` — it would splice a blank line here.
-    f.sync_all()?;
     let _ = std::fs::remove_file(claim);
     Ok(())
 }
@@ -936,9 +952,40 @@ fn restore_claim(data_dir: &Path, claim: &Path) -> Result<()> {
 }
 
 /// F-87: orphan spill claims left by a crash/power loss between the
-/// rename-claim in `merge_spill` and the claim unlink. Sorted by name
-/// (token contains pid+timestamp) so recovery order is stable.
+/// rename-claim in `merge_spill` and the claim unlink.
+/// F-48: order by creation time — the token's embedded nanosecond
+/// timestamp (`lock_token()` is `{pid}-{nanos}-{counter}`), falling back
+/// to file mtime for tokens without one — NOT lexicographically, which
+/// sorts primarily by pid (and unpadded counter) and would fold shards
+/// from different submitter processes in the wrong submission order.
 fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
+    fn claim_order_key(p: &Path) -> (u128, u64, std::ffi::OsString) {
+        let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        let token = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("outbox-spill.claim."))
+            .unwrap_or("");
+        let mut parts = token.split('-');
+        let nanos: Option<u128> = match (parts.next(), parts.next()) {
+            (Some(_pid), Some(n)) => n.parse().ok(),
+            _ => None,
+        };
+        let counter: u64 = token
+            .rsplit('-')
+            .next()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let created = nanos.unwrap_or_else(|| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        (created, counter, name)
+    }
     let mut files: Vec<PathBuf> = match std::fs::read_dir(data_dir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
@@ -952,7 +999,7 @@ fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
             .collect(),
         Err(_) => Vec::new(),
     };
-    files.sort();
+    files.sort_by_key(|p| claim_order_key(p));
     files
 }
 
@@ -1426,8 +1473,18 @@ async fn main() -> Result<()> {
             let allow_local_replica = has_flag(&args, "--allow-local-replica");
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
+            // F-47: the locked `read_entries` above quarantines corrupt
+            // lines on every read. Every early exit below must persist the
+            // parsed entries (`write_entries`) before returning, stripping
+            // those preserved lines from outbox.jsonl once — otherwise each
+            // repeated flush writes another `*.corrupt.*` copy of the same
+            // lines indefinitely. Persist failures are reported but never
+            // change the fire-and-forget exit-0 contract.
             if let Err(e) = merge_spill(&data_dir, &mut entries, &_lock) {
                 eprintln!("flush: spill merge unavailable ({e:#}); entries stay pending");
+                if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                    eprintln!("flush: persist after spill merge failure failed ({pe:#}); quarantined lines may re-quarantine next flush");
+                }
                 return Ok(());
             }
             // F-52: deliver in seq order regardless of vec/file order
@@ -1435,6 +1492,9 @@ async fn main() -> Result<()> {
             entries.sort_by_key(|e| e.seq);
             if !entries.iter().any(|e| e.status == "pending") {
                 println!("flush: nothing pending");
+                if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                    eprintln!("flush: persist (nothing pending) failed ({pe:#}); quarantined lines may re-quarantine next flush");
+                }
                 return Ok(());
             }
             let agent = match build_agent(&url, &identity, allow_local_replica).await {
@@ -1442,6 +1502,9 @@ async fn main() -> Result<()> {
                 Err(e) => {
                     // Chain unreachable: degrade, never halt the caller.
                     eprintln!("flush: agent unavailable ({e:#}); entries stay pending");
+                    if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                        eprintln!("flush: persist (agent unavailable) failed ({pe:#}); quarantined lines may re-quarantine next flush");
+                    }
                     return Ok(());
                 }
             };
@@ -1451,6 +1514,9 @@ async fn main() -> Result<()> {
                 Ok(p) => p.to_text(),
                 Err(e) => {
                     eprintln!("flush: delivery identity unavailable ({e:#}); entries stay pending (no attempt burned)");
+                    if let Err(pe) = write_entries(&data_dir, &entries, &_lock) {
+                        eprintln!("flush: persist (identity unavailable) failed ({pe:#}); quarantined lines may re-quarantine next flush");
+                    }
                     return Ok(());
                 }
             };

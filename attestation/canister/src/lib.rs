@@ -773,14 +773,16 @@ fn valid_from_anchor(
         // recomputed chain to land exactly on the certified anchor
         // root — a tampered older entry paired with a tampered
         // successor cannot satisfy this (bounded to one window).
-        // F-41: no O(1) far-behind shortcut. A tampered deep entry
-        // (e.g. timestamp, outside the dedup key) paired with a
-        // recomputed successor is self-valid and links locally, so
-        // only walking every successor to the anchor root rejects
-        // it — the same walk as the within-window case below, at any
-        // distance. (Failing closed beyond one window instead would
-        // permanently reject legitimate deep dedup resubmissions and
-        // historical windows behind a tip anchor.)
+        // F-45: bound this walk to one `MAX_SCAN_PER_CALL` window like
+        // every other scan. The earlier unbounded walk (F-41) let one
+        // verify/attest call recompute O(log size) entries for a deep
+        // entry — repeatable by anyone who knows the public end root —
+        // trapping on long logs. Far-behind entries fail closed here;
+        // callers that need them use bounded successor-linkage checks
+        // (`chain_window`/`dedup_entry_trusted`) or chained windows.
+        if anchor_next - idx > MAX_SCAN_PER_CALL {
+            return false;
+        }
         let Some(mut root) = recomputed_entry_root(entry) else {
             return false;
         };
@@ -2707,7 +2709,10 @@ mod tests {
         let anchor_root = root_of(&chain[119]);
         let good: std::collections::HashMap<u64, Attestation> =
             chain.iter().map(|e| (e.log_index, e.clone())).collect();
-        assert!(valid_from_anchor(0, &chain[0], 120, anchor_root, |i| good.get(&i).cloned()));
+        // F-45: beyond one window behind the anchor fails closed (bounded
+        // walk); within one window the full successor walk still applies.
+        assert!(!valid_from_anchor(0, &chain[0], 120, anchor_root, |i| good.get(&i).cloned()));
+        assert!(valid_from_anchor(30, &chain[30], 120, anchor_root, |i| good.get(&i).cloned()));
         let bad0 = record_at(0, 999, genesis_root());
         let bad1 = record_at(1, chain[1].timestamp, root_of(&bad0));
         assert!(stored_entry_self_valid(0, &bad0) && stored_entry_self_valid(1, &bad1));
@@ -2825,15 +2830,19 @@ mod tests {
         let tip_root = prev;
         plant(&entries, tip_root, 251);
         store_checkpoint(251, tip_root);
-        // Historical windows chain to the tip on a healthy long log.
-        assert!(chain_window(0, 100, &entries[99].1.entry_hash));
+        // Historical windows within one window of the anchor/tip chain
+        // on a healthy long log; a window ending farther than one window
+        // behind the tip anchor fails closed (F-45: no unbounded
+        // successor walk to the anchor in one call).
+        assert!(!chain_window(0, 100, &entries[99].1.entry_hash));
         assert!(chain_window(100, 200, &entries[199].1.entry_hash));
         assert!(chain_window(200, 251, ""));
-        // Deep dedup resubmission returns the original index.
+        // Deep dedup (far behind the tip anchor) likewise fails closed
+        // instead of recomputing the whole suffix in one attest call.
         let key = dedup_key(&with_ci("deep"), &reviewer);
         DEDUP.with(|d| d.borrow_mut().insert(key.clone(), dedup_packed_value(0, 1)).expect("dedup"));
         REVIEWER_COUNTS.with(|m| m.borrow_mut().insert(reviewer.clone(), 251).expect("quota"));
-        assert_eq!(attest_with_caller(with_ci("deep"), &reviewer, 9999), 0);
+        assert_attest_panics(with_ci("deep"), &reviewer, "failed revalidation");
         assert_eq!(count(), 251);
         // A self-consistent tamper of the deep entry breaks the
         // successor link and must still trap on revalidation.
