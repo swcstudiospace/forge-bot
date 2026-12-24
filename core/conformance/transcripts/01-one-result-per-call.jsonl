@@ -1,0 +1,23 @@
+# SPEC 5.2 (1): every call has exactly one result row, in call order,
+# including calls that were denied, unknown, badly formed or failed.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"c1","name":"read","args":{"path":"a"}},{"id":"c2","name":"nope","args":{}},{"id":"c3","name":"send","args":{"to":"x"}},{"id":"c4","name":"write","args":{}},{"id":"c5","name":"shell","args":{"cmd":"ls"}},{"id":"c6","name":"write","args":{"path":"b"}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"c1","name":"read","args":{"path":"a"}},{"id":"c2","name":"nope","args":{}},{"id":"c3","name":"send","args":{"to":"x"}},{"id":"c4","name":"write","args":{}},{"id":"c5","name":"shell","args":{"cmd":"ls"}},{"id":"c6","name":"write","args":{"path":"b"}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"c1","name":"read","args":{"path":"a"}}]}}}
+{"in":{"type":"tool.result","body":{"id":"c1","ok":true,"content":"A"}}}
+{"out":{"type":"approval.request","body":{"id":"c5","name":"shell","args":{"cmd":"ls"}}}}
+{"in":{"type":"approval.answer","body":{"id":"c5","approved":false}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"c6","name":"write","args":{"path":"b"}}]}}}
+{"in":{"type":"tool.result","body":{"id":"c6","ok":false,"content":"no space"}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"c1","name":"read","status":"ok"},{"row":"result","id":"c2","name":"nope","status":"not_executed","why":"unknown_tool"},{"row":"result","id":"c3","name":"send","status":"not_executed","why":"denied"},{"row":"result","id":"c4","name":"write","status":"not_executed","why":"bad_arguments"},{"row":"result","id":"c5","name":"shell","status":"not_executed","why":"denied"},{"row":"result","id":"c6","name":"write","status":"failed"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

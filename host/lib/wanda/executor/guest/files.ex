@@ -1,0 +1,498 @@
+# Origin: wanda
+defmodule Wanda.Executor.Guest.Files do
+  @moduledoc """
+  The file tools. A result that shows lines of a file says which, with the file's tag and full
+  hash, and `Wanda.Executor.Guest.Shown` reads that back before the file is changed.
+  """
+
+  alias Wanda.{EditCheck, Guest}
+  alias Wanda.Executor.Guest.{Shown, Text}
+
+  # What one result of a read holds, and the largest file that is edited.
+  @read_bytes 262_144
+  @edit_bytes 1_048_576
+  @write_bytes 4_194_304
+  @read_lines 2_000
+  @most_lines 5_000
+  # Lines around a change that its result shows, and the most lines that it shows.
+  @around 3
+  @snippet_lines 400
+  @tag_size 16
+  @bom <<0xEF, 0xBB, 0xBF>>
+  @parts 256
+
+  def read(%{"path" => path} = args, opts) when is_binary(path) do
+    from = Map.get(args, "from", 1)
+    limit = Map.get(args, "limit", @read_lines)
+
+    with :ok <- whole_number(from, 1, 100_000_000, "from"),
+         :ok <- whole_number(limit, 1, @most_lines, "limit"),
+         fields = %{"from_line" => from, "max_lines" => limit, "limit" => @read_bytes},
+         {:ok, data, result} <- fetch(opts, path, fields),
+         :ok <- readable(data, result["cut"]) do
+      window = Text.split(data)
+
+      numbered =
+        window.lines
+        |> Enum.with_index(from)
+        |> Enum.map(fn {{line, _ending}, number} ->
+          # Only the first line of a file has a byte order mark to leave out.
+          line = if window.bom and number > 1 and number == from, do: @bom <> line, else: line
+          {text, whole} = Text.show(line)
+          {number, text, whole and not result["cut"]}
+        end)
+
+      to = from + length(numbered) - 1
+
+      content = %{
+        "path" => Shown.normalize(path),
+        "tag" => tag(result["hash"]),
+        "hash" => result["hash"],
+        "total_lines" => result["total_lines"],
+        "from" => from,
+        "content" => listing(numbered),
+        "shown" => runs(numbered),
+        "truncated" => to < result["total_lines"]
+      }
+
+      {:ok, content}
+    end
+  end
+
+  def read(_args, _opts), do: refused("read")
+
+  def list(args, opts) do
+    path = Map.get(args, "path", ".")
+    limit = Map.get(args, "limit", 1_000)
+
+    with :ok <- string(path, "path"),
+         :ok <- whole_number(limit, 1, 10_000, "limit"),
+         {:ok, result} <- request(opts, "list", %{"path" => path, "limit" => limit}) do
+      entries = Enum.map(result["entries"], &Map.take(&1, ["name", "kind", "size"]))
+      {:ok, %{"entries" => entries, "truncated" => result["truncated"]}}
+    end
+  end
+
+  def search(%{"pattern" => pattern} = args, opts) when is_binary(pattern) do
+    path = Map.get(args, "path", ".")
+    glob = Map.get(args, "glob", "")
+    ignore_case = Map.get(args, "ignore_case", false)
+    limit = Map.get(args, "limit", 100)
+
+    with :ok <- string(path, "path"),
+         :ok <- string(glob, "glob"),
+         :ok <- flag(ignore_case, "ignore_case"),
+         :ok <- whole_number(limit, 1, 1_000, "limit"),
+         fields = %{
+           "pattern" => pattern,
+           "path" => path,
+           "glob" => glob,
+           "ignore_case" => ignore_case,
+           "max_matches" => limit
+         },
+         {:ok, result} <- request(opts, "search", fields) do
+      {:ok,
+       %{
+         "files" => Enum.map(result["files"], &matched/1),
+         "truncated" => result["truncated"],
+         "skipped" => result["skipped"]
+       }}
+    end
+  end
+
+  def search(_args, _opts), do: refused("search")
+
+  defp matched(file) do
+    numbered =
+      Enum.map(file["matches"], fn %{"line" => number, "text" => text, "cut" => cut} ->
+        {number, text, not cut}
+      end)
+
+    %{
+      "path" => Shown.normalize(file["path"]),
+      "tag" => tag(file["hash"]),
+      "hash" => file["hash"],
+      "total_lines" => file["total_lines"],
+      "content" => listing(numbered),
+      "shown" => runs(numbered)
+    }
+  end
+
+  @doc "Writes a whole file: a new one, or one whose every line the model has been shown."
+  def write(%{"path" => path, "content" => new}, versions, opts)
+      when is_binary(path) and is_binary(new) do
+    with :ok <- fits(new) do
+      case request(opts, "stat", %{"path" => path}) do
+        {:error, "not_found: " <> _} -> put(opts, path, new, "absent")
+        {:ok, _there} -> write_over(opts, path, new, versions)
+        error -> error
+      end
+    end
+  end
+
+  def write(_args, _versions, _opts), do: refused("write")
+
+  defp write_over(opts, path, new, versions) do
+    # One line at most: the hash and the number of lines are of the whole file.
+    fields = %{"from_line" => 1, "max_lines" => 1, "limit" => 1}
+
+    with {:ok, _data, result} <- fetch(opts, path, fields),
+         {:ok, version} <- version(versions, result["hash"]),
+         :ok <- seen_whole(opts, result["total_lines"], version) do
+      put(opts, path, new, result["hash"])
+    end
+  end
+
+  defp seen_whole(_opts, 0, _version), do: :ok
+
+  defp seen_whole(opts, total, version) do
+    case EditCheck.check(core(opts), total, spans(version), [{0, total}]) do
+      :ok ->
+        :ok
+
+      {:refused, {"unseen_lines", _part, line}} ->
+        {:error,
+         "you were shown only part of this file (not line #{line + 1}); " <>
+           "read all of it before writing over it, or use edit. A line that is cut is never " <>
+           "shown whole"}
+
+      other ->
+        unchecked(other)
+    end
+  end
+
+  # What was written is the model's own, so all of its lines are known to it.
+  defp put(opts, path, data, expected) do
+    fields = %{"path" => path, "data_b64" => Base.encode64(data), "expect_hash" => expected}
+
+    with {:ok, %{"hash" => hash}} <- request(opts, "write", fields) do
+      total = length(Text.lines(data))
+
+      {:ok,
+       %{
+         "path" => Shown.normalize(path),
+         "tag" => tag(hash),
+         "hash" => hash,
+         "total_lines" => total,
+         "shown" => if(total > 0, do: [[1, total]], else: [])
+       }}
+    end
+  end
+
+  @doc "Changes lines by number (`tag` and `edits`), or one piece of text (`old` and `new`)."
+  def edit(%{"path" => path, "tag" => tag, "edits" => edits}, versions, opts)
+      when is_binary(path) and is_binary(tag) do
+    with {:ok, parts} <- parts(edits),
+         {:ok, version} <- tagged(versions, tag),
+         {:ok, data, result} <- whole(opts, path),
+         :ok <- unchanged(result["hash"], version.hash) do
+      text = Text.split(data)
+      spans = Enum.map(parts, fn {first, last, _lines} -> {first, last} end)
+
+      case EditCheck.check(core(opts), length(text.lines), spans(version), spans) do
+        :ok ->
+          {edited, changed} = Text.splice(text, parts)
+          save(opts, path, Text.join(edited), result["hash"], changed)
+
+        {:refused, refusal} ->
+          {:error, why(refusal, length(text.lines))}
+
+        other ->
+          unchecked(other)
+      end
+    end
+  end
+
+  def edit(%{"path" => path, "old" => "", "new" => new}, _versions, opts)
+      when is_binary(path) and is_binary(new) do
+    with :ok <- fits(new), do: put(opts, path, new, "absent")
+  end
+
+  def edit(%{"path" => path, "old" => old, "new" => new}, versions, opts)
+      when is_binary(path) and is_binary(old) and is_binary(new) do
+    with :ok <- any(versions),
+         {:ok, data, result} <- whole(opts, path),
+         {:ok, version} <- version(versions, result["hash"]),
+         {:ok, first, last, edited, added} <- replace(data, old, new) do
+      total = length(Text.split(data).lines)
+
+      case EditCheck.check(core(opts), total, spans(version), [{first, last}]) do
+        :ok ->
+          save(opts, path, edited, result["hash"], [{first, added}])
+
+        {:refused, {"unseen_lines", _part, line}} ->
+          {:error, "line #{line + 1} was not shown to you; read it before editing it"}
+
+        other ->
+          unchecked(other)
+      end
+    end
+  end
+
+  def edit(_args, _versions, _opts),
+    do: {:error, "edit takes a path, and either tag and edits or old and new"}
+
+  # The lines that the text `old` covers, the new content, and how many lines took their place.
+  defp replace(data, old, new) do
+    case :binary.match(data, old) do
+      :nomatch -> replace_lines(data, old, new)
+      {at, length} -> replace_bytes(data, old, new, at, length)
+    end
+  end
+
+  defp replace_bytes(data, old, new, at, length) do
+    # From one byte on, so that a second match that overlaps the first is seen.
+    rest = [scope: {at + 1, byte_size(data) - at - 1}]
+
+    if :binary.match(data, old, rest) == :nomatch do
+      before = binary_part(data, 0, at)
+      after_old = binary_part(data, at + length, byte_size(data) - at - length)
+      first = newlines(before)
+      new = ended_as(data, first, new)
+      start = before <> new
+      # A line end that goes, with text left before it, joins the line after it to the change.
+      joins =
+        String.ends_with?(old, "\n") and after_old != "" and start != "" and
+          not String.ends_with?(start, "\n")
+
+      covered = newlines(binary_part(old, 0, length - 1)) + 1
+      last = first + covered + if(joins, do: 1, else: 0)
+      added = max(length(Text.lines(new)), 1) + if(joins, do: 1, else: 0)
+      {:ok, first, last, start <> after_old, added}
+    else
+      {:error, "old is in the file more than once"}
+    end
+  end
+
+  # New text takes the line ends of the line that it goes into.
+  defp ended_as(data, line, new) do
+    case Enum.at(Text.split(data).lines, line) do
+      {_content, "\r\n"} ->
+        new |> String.replace("\r\n", "\n") |> String.replace("\n", "\r\n")
+
+      _other ->
+        new
+    end
+  end
+
+  # Forgiving: the same lines, whatever the white space at their ends or one shift of indentation.
+  defp replace_lines(data, old, new) do
+    text = Text.split(data)
+
+    case Text.find(Enum.map(text.lines, &elem(&1, 0)), old) do
+      {:ok, at, count, fit} ->
+        with {:ok, lines} <- fitted(Text.lines(new), fit) do
+          {edited, [{_first, added}]} = Text.splice(text, [{at, at + count, lines}])
+          {:ok, at, at + count, Text.join(edited), added}
+        end
+
+      {:error, :ambiguous} ->
+        {:error, "old is in the file more than once"}
+
+      {:error, :not_found} ->
+        {:error, "old is not in the file"}
+
+      {:error, :too_costly} ->
+        {:error,
+         "old is made of lines that are in too many places to look for; edit these lines by " <>
+           "number, or give old with a line that is rarer"}
+    end
+  end
+
+  defp fitted(lines, fit) do
+    Enum.reduce_while(Enum.reverse(lines), {:ok, []}, fn line, {:ok, done} ->
+      case fit.(String.replace_suffix(line, "\r", "")) do
+        {:ok, line} -> {:cont, {:ok, [line | done]}}
+        :error -> {:halt, {:error, "new is indented less than the lines that old matched"}}
+      end
+    end)
+  end
+
+  defp newlines(data), do: length(:binary.matches(data, "\n"))
+
+  # The parts of an edit as spans counted from 0, each with its new lines, in the file's order.
+  defp parts(edits) when is_list(edits) and length(edits) in 1..@parts do
+    Enum.reduce_while(edits, {:ok, []}, fn edit, {:ok, parts} ->
+      case part(edit) do
+        {:ok, part} -> {:cont, {:ok, [part | parts]}}
+        :error -> {:halt, {:error, part_shape()}}
+      end
+    end)
+    |> case do
+      {:ok, parts} -> {:ok, Enum.sort_by(parts, fn {first, last, _lines} -> {first, last} end)}
+      error -> error
+    end
+  end
+
+  defp parts(_edits), do: {:error, "edits is a list of 1 to #{@parts} changes"}
+
+  defp part(%{"from" => from, "to" => to, "lines" => lines} = edit)
+       when map_size(edit) == 3 and is_integer(from) and is_integer(to) and from >= 1 and
+              to >= from do
+    with :ok <- new_lines(lines), do: {:ok, {from - 1, to, lines}}
+  end
+
+  defp part(%{"after" => line, "lines" => [_ | _] = lines} = edit)
+       when map_size(edit) == 2 and is_integer(line) and line >= 0 do
+    with :ok <- new_lines(lines), do: {:ok, {line, line, lines}}
+  end
+
+  defp part(_edit), do: :error
+
+  defp new_lines(lines) when is_list(lines) do
+    if Enum.all?(lines, &(is_binary(&1) and not String.contains?(&1, "\n"))),
+      do: :ok,
+      else: :error
+  end
+
+  defp new_lines(_lines), do: :error
+
+  defp part_shape,
+    do:
+      ~s(each change is {"from", "to", "lines"} to replace lines, ) <>
+        ~s(or {"after", "lines"} to add them; lines is a list of lines without newlines)
+
+  # Writes the new content and shows the lines around each change with their new numbers.
+  defp save(opts, path, data, expected, changed) do
+    with :ok <- fits(data),
+         {:ok, written} <- put(opts, path, data, expected) do
+      lines = data |> Text.split() |> Map.fetch!(:lines) |> Enum.map(&elem(&1, 0))
+      total = length(lines)
+
+      numbers =
+        changed
+        |> Enum.map(fn {first, count} ->
+          {max(first + 1 - @around, 1), min(first + count + @around, total)}
+        end)
+        |> Enum.filter(fn {first, last} -> first <= last end)
+        |> Shown.merge()
+        |> Enum.flat_map(fn {first, last} -> Enum.to_list(first..last) end)
+        |> Enum.take(@snippet_lines)
+
+      numbered = pick(lines, numbers)
+
+      {:ok,
+       Map.merge(written, %{
+         "total_lines" => total,
+         "content" => listing(numbered),
+         "shown" => runs(numbered)
+       })}
+    end
+  end
+
+  # The lines with the numbers asked for, which are in order.
+  defp pick(lines, numbers) do
+    {picked, _rest, _at} =
+      Enum.reduce(numbers, {[], lines, 1}, fn number, {picked, rest, at} ->
+        [line | rest] = Enum.drop(rest, number - at)
+        {text, whole} = Text.show(line)
+        {[{number, text, whole} | picked], rest, number + 1}
+      end)
+
+    Enum.reverse(picked)
+  end
+
+  defp listing(numbered),
+    do: Enum.map_join(numbered, fn {number, text, _whole} -> "#{number}:#{text}\n" end)
+
+  # The runs of the lines that are shown whole.
+  defp runs(numbered) do
+    ranges = for {number, _text, true} <- numbered, do: {number, number}
+    Enum.map(Shown.merge(ranges), fn {first, last} -> [first, last] end)
+  end
+
+  defp spans(%{ranges: ranges}), do: Enum.map(ranges, fn {first, last} -> {first - 1, last} end)
+
+  defp tag(hash), do: binary_part(hash, 0, @tag_size)
+
+  defp tagged(versions, tag) do
+    case versions do
+      %{^tag => version} ->
+        {:ok, version}
+
+      _none ->
+        {:error, "you were not shown a version of this file with that tag; read it again"}
+    end
+  end
+
+  defp version(versions, hash) do
+    case Map.get(versions, tag(hash)) do
+      %{hash: ^hash} = version -> {:ok, version}
+      _none when map_size(versions) == 0 -> {:error, "read the file before changing it"}
+      _other -> {:error, "the file has changed since it was read; read it again"}
+    end
+  end
+
+  defp any(versions) when map_size(versions) == 0,
+    do: {:error, "read the file before changing it"}
+
+  defp any(_versions), do: :ok
+
+  defp unchanged(hash, hash), do: :ok
+
+  defp unchanged(_now, _then),
+    do: {:error, "the file has changed since it was read; read it again"}
+
+  defp why({"unseen_lines", _part, line}, _total),
+    do: "line #{line + 1} was not shown to you; read it before editing it"
+
+  defp why({"out_of_range", _part, _line}, total), do: "the file has #{total} lines"
+  defp why({"overlap", _part, line}, _total), do: "two changes overlap at line #{line + 1}"
+  defp why({reason, _part, _line}, _total), do: "the edit was refused: #{reason}"
+
+  defp unchecked(_failure), do: {:error, "the edit could not be checked, so nothing was changed"}
+
+  defp whole(opts, path) do
+    with {:ok, data, result} <- fetch(opts, path, %{"limit" => @edit_bytes}),
+         true <- result["eof"] || {:error, "the file is too large to edit"},
+         :ok <- readable(data, false) do
+      {:ok, data, result}
+    end
+  end
+
+  defp fetch(opts, path, fields) do
+    case request(opts, "read", Map.put(fields, "path", path)) do
+      {:ok, %{"data_b64" => data} = result} ->
+        case Base.decode64(data) do
+          {:ok, data} -> {:ok, data, result}
+          :error -> {:error, "internal: an answer that cannot be read"}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp request(opts, op, fields) do
+    case Guest.request(Keyword.fetch!(opts, :guest), op, fields) do
+      {:ok, result} -> {:ok, result}
+      {:error, code, message} -> {:error, "#{code}: #{message}"}
+    end
+  end
+
+  defp core(opts), do: Keyword.fetch!(opts, :core)
+
+  defp readable(data, cut) do
+    if Text.text?(data, cut) and not String.contains?(data, <<0>>),
+      do: :ok,
+      else: {:error, "the file is not text"}
+  end
+
+  defp fits(data) when byte_size(data) <= @write_bytes, do: :ok
+  defp fits(_data), do: {:error, "the content is too large"}
+
+  defp whole_number(value, low, high, _name)
+       when is_integer(value) and value >= low and value <= high,
+       do: :ok
+
+  defp whole_number(_value, low, high, name),
+    do: {:error, "#{name} is a whole number from #{low} to #{high}"}
+
+  defp string(value, _name) when is_binary(value), do: :ok
+  defp string(_value, name), do: {:error, "#{name} is a text"}
+
+  defp flag(value, _name) when is_boolean(value), do: :ok
+  defp flag(_value, name), do: {:error, "#{name} is true or false"}
+
+  defp refused(name), do: {:error, "the arguments of #{name} are not as it takes them"}
+end

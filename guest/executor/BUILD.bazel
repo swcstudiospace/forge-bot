@@ -1,0 +1,40 @@
+# Origin: wanda
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "executor",
+    srcs = [
+        "exec.go",
+        "frame.go",
+        "fs.go",
+        "jobs.go",
+        "search.go",
+        "server.go",
+    ],
+    importpath = "github.com/swcstudiospace/forge-bot/guest/executor",
+    visibility = ["//guest:__subpackages__"],
+)
+
+go_test(
+    name = "executor_test",
+    size = "small",
+    srcs = [
+        "format_test.go",
+        "server_test.go",
+        "tools_test.go",
+    ],
+    data = glob(["*.go"]) + ["//guest:main.go"],
+    embed = [":executor"],
+)
+
+# The tests of behaviour again, under the race detector. It slows them, hence the larger size.
+go_test(
+    name = "executor_race_test",
+    size = "medium",
+    srcs = [
+        "server_test.go",
+        "tools_test.go",
+    ],
+    embed = [":executor"],
+    race = "on",
+)

@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 //! A frame's envelope: `{"v":1,"seq":N,"type":"…","run_id":"…","body":{…}}`.
 
@@ -17,6 +17,8 @@ pub struct Envelope<'a> {
     pub kind: &'a [u8],
     /// The `run_id` as written, without its quotes, so it can be copied into an answer.
     pub run_id: &'a [u8],
+    /// The number of the node that the `body` object is.
+    pub body: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -33,7 +35,7 @@ struct Fields<'a> {
     seq: Option<u64>,
     kind: Option<&'a [u8]>,
     run_id: Option<&'a [u8]>,
-    body: bool,
+    body: Option<usize>,
     bad: bool,
 }
 
@@ -47,19 +49,21 @@ pub fn read<'a>(payload: &'a [u8], nodes: &[Node]) -> Result<Envelope<'a>, Rejec
         }
         None => return Err(Reject::Shape),
     }
-    let mut fields = Fields { version: None, seq: None, kind: None, run_id: None, body: false, bad: false };
+    let mut fields = Fields { version: None, seq: None, kind: None, run_id: None, body: None, bad: false };
     let mut key: Option<Node> = None;
     // The object's own keys and values are the nodes one deep, and they alternate.
+    let mut at: usize = 0;
     for &node in nodes {
         if node.depth == 1 {
             match key {
                 None => key = Some(node),
                 Some(name) => {
-                    fields.take(payload, name, node);
+                    fields.take(payload, name, node, at);
                     key = None;
                 }
             }
         }
+        at = at.saturating_add(1);
     }
     fields.finish()
 }
@@ -69,7 +73,7 @@ fn span<'a>(payload: &'a [u8], node: Node) -> Option<&'a [u8]> {
 }
 
 /// A whole number from 0 to `u64::MAX`, written without a sign, a point or an exponent.
-fn unsigned(payload: &[u8], node: Node) -> Option<u64> {
+pub(crate) fn unsigned(payload: &[u8], node: Node) -> Option<u64> {
     if !matches!(node.kind, Kind::Number) {
         return None;
     }
@@ -93,7 +97,7 @@ fn string<'a>(payload: &'a [u8], node: Node) -> Option<&'a [u8]> {
 
 impl<'a> Fields<'a> {
     /// Records one field. An unknown, repeated or mistyped one marks the envelope as bad.
-    fn take(&mut self, payload: &'a [u8], name: Node, value: Node) {
+    fn take(&mut self, payload: &'a [u8], name: Node, value: Node, at: usize) {
         if name.escaped {
             self.bad = true;
             return;
@@ -116,10 +120,10 @@ impl<'a> Fields<'a> {
                 _ => self.bad = true,
             },
             Some(b"body") => {
-                if self.body || !matches!(value.kind, Kind::Object) {
+                if self.body.is_some() || !matches!(value.kind, Kind::Object) {
                     self.bad = true;
                 }
-                self.body = true;
+                self.body = Some(at);
             }
             _ => self.bad = true,
         }
@@ -136,8 +140,10 @@ impl<'a> Fields<'a> {
             }
             None => return Err(Reject::Shape),
         }
-        match (seq, kind, run_id) {
-            (Some(seq), Some(kind), Some(run_id)) if body && !bad => Ok(Envelope { seq, kind, run_id }),
+        match (seq, kind, run_id, body) {
+            (Some(seq), Some(kind), Some(run_id), Some(body)) if !bad => {
+                Ok(Envelope { seq, kind, run_id, body })
+            }
             _ => Err(Reject::Shape),
         }
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Origin: forge
+# Origin: wanda
 # Runs every test on this host: `bazel test //...` where the processor has AVX2. Without it, Rattle's
 # test script starts harness executables that the processor cannot run, so those run under QEMU.
 set -euo pipefail

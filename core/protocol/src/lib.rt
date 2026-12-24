@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 //! The core protocol (docs/PROTOCOL.md): a JSON parser, the frame envelope, and what the core
 //! answers to each frame. Nothing here does IO.
@@ -6,6 +6,8 @@
 #![targets("x86_64-linux")]
 #![total]
 
+pub mod body;
+pub mod effect;
 pub mod envelope;
 pub mod json;
 pub mod session;

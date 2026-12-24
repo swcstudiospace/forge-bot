@@ -1,0 +1,129 @@
+// Origin: wanda
+
+//! The shape of a turn. The conformance transcripts in core/conformance check each invariant of
+//! docs/SPEC.md section 5.2 against the whole core.
+
+use crate::machine::Machine;
+use crate::policy::resolve;
+use crate::types::{Class, Config, Decision, Effect, Event, Input, Lane, Mode, Source};
+
+fn open(max_model_calls: u32) -> Event {
+    let config = Config {
+        tools: Vec::new(),
+        before_model: false,
+        before_tool: false,
+        before_stop: false,
+        max_model_calls,
+        mode: Mode::Work,
+    };
+    Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: false }
+}
+
+fn steering() -> Event {
+    let mut id = Vec::new();
+    id.extend_from_slice(b"i1");
+    Event::Input(Input { id, lane: Lane::Steering, source: Source::Operator })
+}
+
+#[test]
+fn an_input_is_journalled_before_the_model_is_asked()
+    panics_only_if { ⊤ }
+{
+    let mut machine = Machine::new();
+    assert!(machine.step(open(4)).is_empty());
+    let admitted = machine.step(steering());
+    assert!(matches!(admitted.first(), Some(Effect::Journal { .. })));
+    assert!(admitted.len() == 1);
+    let asked = machine.step(Event::JournalAck { n: 0 });
+    assert!(matches!(asked.first(), Some(Effect::ModelRequest { .. })));
+}
+
+#[test]
+fn an_event_before_open_is_refused()
+    panics_only_if { ⊤ }
+{
+    let mut machine = Machine::new();
+    let effects = machine.step(Event::Cancel);
+    assert!(matches!(effects.first(), Some(Effect::Refused(_))));
+}
+
+#[test]
+fn nothing_follows_the_end()
+    panics_only_if { ⊤ }
+{
+    let mut machine = Machine::new();
+    assert!(machine.step(open(4)).is_empty());
+    let ended = machine.step(Event::Cancel);
+    assert!(matches!(ended.first(), Some(Effect::TurnEnd { .. })));
+    let later = machine.step(steering());
+    assert!(matches!(later.first(), Some(Effect::Refused(_))));
+}
+
+#[test]
+fn a_resumed_turn_asks_the_model_at_once()
+    panics_only_if { ⊤ }
+{
+    let config = Config {
+        tools: Vec::new(),
+        before_model: false,
+        before_tool: false,
+        before_stop: false,
+        max_model_calls: 4,
+        mode: Mode::Work,
+    };
+    let mut machine = Machine::new();
+    let effects = machine
+        .step(Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: true });
+    assert!(matches!(effects.first(), Some(Effect::ModelRequest { .. })));
+}
+
+/// Every class, under every declaration, in one mode: each verdict is checked against SPEC 7.
+fn verdicts_hold(class: Class, mode: Mode)
+    panics_only_if { ⊤ }
+{
+    for choice in 0u8..4u8 {
+        let declared = match choice {
+            0 => None,
+            1 => Some(Decision::Allow),
+            2 => Some(Decision::Ask),
+            _ => Some(Decision::Deny),
+        };
+        let verdict = resolve(class, declared, mode);
+        let reads = matches!(class, Class::Read);
+        if matches!(mode, Mode::Plan) && !reads {
+            assert!(matches!(verdict, Decision::Deny));
+        } else {
+            if matches!(class, Class::External) {
+                assert!(!matches!(verdict, Decision::Allow));
+            }
+            if matches!(declared, Some(Decision::Deny)) {
+                assert!(matches!(verdict, Decision::Deny));
+            }
+            if matches!(declared, Some(Decision::Ask)) {
+                assert!(matches!(verdict, Decision::Ask));
+            }
+            if matches!(declared, None) {
+                match class {
+                    Class::Read => assert!(matches!(verdict, Decision::Allow)),
+                    Class::Write => assert!(matches!(verdict, Decision::Ask)),
+                    Class::Execute => assert!(matches!(verdict, Decision::Ask)),
+                    Class::External => assert!(matches!(verdict, Decision::Deny)),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_verdict_follows_the_policy()
+    panics_only_if { ⊤ }
+{
+    verdicts_hold(Class::Read, Mode::Work);
+    verdicts_hold(Class::Write, Mode::Work);
+    verdicts_hold(Class::Execute, Mode::Work);
+    verdicts_hold(Class::External, Mode::Work);
+    verdicts_hold(Class::Read, Mode::Plan);
+    verdicts_hold(Class::Write, Mode::Plan);
+    verdicts_hold(Class::Execute, Mode::Plan);
+    verdicts_hold(Class::External, Mode::Plan);
+}

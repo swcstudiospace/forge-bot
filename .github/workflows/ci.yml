@@ -52,7 +52,7 @@ jobs:
     # It runs the pull request's own code: each job gets a new VM that is deleted afterwards, the job
     # token can only read, and an outside contributor's run waits for a maintainer's approval.
     runs-on: ubuntu-latest
-    # A fresh runner also proves Rattle's own libraries, which takes far longer than Forge's tests.
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

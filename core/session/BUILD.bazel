@@ -1,0 +1,57 @@
+# Origin: wanda
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+# Whole turns through the host and the real core, killed at each commit (docs/SPEC.md section 8).
+# It is under core/ because it needs a Rattle compiler.
+elixir_test(
+    name = "session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:wanda_core"],
+    tests = ["test/session_test.exs"],
+)
+
+# One session from a prompt to a result, with its tools in the guest executor (Phase 7).
+# The coding tools against a guest and the core that decides edits (Phase 8).
+elixir_test(
+    name = "coding_tools_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = [
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
+    ],
+    tests = ["test/coding_tools_test.exs"],
+)
+
+elixir_test(
+    name = "guest_session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = [
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
+    ],
+    tests = ["test/guest_session_test.exs"],
+)
+
+# The policy, plan mode and questions, through the host and the core (Phase 9).
+elixir_test(
+    name = "policy_session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:wanda_core"],
+    tests = ["test/policy_session_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = [
+        "test/coding_tools_test.exs",
+        "test/guest_session_test.exs",
+        "test/policy_session_test.exs",
+        "test/session_test.exs",
+    ],
+    tests = ["//toolchain:format_check.exs"],
+)

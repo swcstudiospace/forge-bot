@@ -1,0 +1,14 @@
+# SPEC 5.2 (10): a message leaves its queue only when it is admitted. What was not
+# admitted is named when the turn ends. A later firing replaces the queued one.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"input","body":{"id":"f1","lane":"follow_up","source":"operator","content":"text of f1"}}}
+{"in":{"type":"input","body":{"id":"s1","lane":"steering","source":"operator","content":"text of s1"}}}
+{"in":{"type":"input","body":{"id":"f1","lane":"follow_up","source":"operator","content":"text of f1"}}}
+{"in":{"type":"cancel","body":{}}}
+{"out":{"type":"turn.end","body":{"reason":"interrupted","completed":false,"unadmitted":["s1","f1"]}}}
+{"in":{"type":"input","body":{"id":"late","lane":"steering","source":"operator","content":"text of late"}}}
+{"out":{"type":"error","body":{"reason":"turn_over"}}}

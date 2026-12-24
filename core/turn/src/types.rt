@@ -1,0 +1,206 @@
+// Origin: wanda
+
+//! What goes into the turn loop and what comes out of it.
+
+#[derive(Clone, Copy)]
+pub enum Lane {
+    Steering,
+    Aside,
+    FollowUp,
+    Continuation,
+}
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Operator,
+    Runtime,
+}
+
+/// What a tool can change.
+#[derive(Clone, Copy)]
+pub enum Class {
+    Read,
+    Write,
+    Execute,
+    External,
+}
+
+/// Whether calls that change something may run at all.
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Work,
+    /// Only what reads runs.
+    Plan,
+}
+
+/// What the policy says about a call.
+#[derive(Clone, Copy)]
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Clone, Drop)]
+pub struct Tool {
+    pub name: Vec<u8>,
+    pub class: Class,
+    /// What the host declared, if it did. `policy::resolve` says what it comes to.
+    pub decision: Option<Decision>,
+    /// Its wait may be ended by steering, if it also only reads.
+    pub interruptible: bool,
+    /// Once it has run and succeeded, the turn ends. It never runs beside the calls after it.
+    pub ends_turn: bool,
+    /// The names that its arguments must have.
+    pub required: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Config {
+    pub tools: Vec<Tool>,
+    pub before_model: bool,
+    pub before_tool: bool,
+    pub before_stop: bool,
+    /// The most requests to the model in one turn.
+    pub max_model_calls: u32,
+    pub mode: Mode,
+}
+
+/// The arguments of a call: the JSON as the model or a hook wrote it, and the names in it if it is
+/// an object. What is journalled, approved and executed is this same JSON.
+#[derive(Clone, Drop)]
+pub struct Args {
+    pub json: Vec<u8>,
+    pub keys: Option<Vec<Vec<u8>>>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Call {
+    pub id: Vec<u8>,
+    pub name: Vec<u8>,
+    pub args: Args,
+}
+
+/// A call that an earlier process journalled and left without a result.
+#[derive(Drop)]
+pub struct Unfinished {
+    pub id: Vec<u8>,
+    pub name: Vec<u8>,
+    pub started: bool,
+    /// Whether it succeeded, when the host recorded that before the process ended.
+    pub ok: Option<bool>,
+}
+
+/// Something queued for the turn. The host keeps its content.
+#[derive(Drop)]
+pub struct Input {
+    pub id: Vec<u8>,
+    pub lane: Lane,
+    pub source: Source,
+}
+
+#[derive(Drop)]
+pub enum Event {
+    /// `queued` is what the host still holds for the session, and `resume` says that the model
+    /// has not yet answered the last rows.
+    Open { config: Config, unfinished: Vec<Unfinished>, queued: Vec<Input>, resume: bool },
+    Input(Input),
+    ModelDelta,
+    ModelDone { cut: bool, empty_text: bool, calls: Vec<Call> },
+    ModelError,
+    ToolResult { id: Vec<u8>, ok: bool },
+    JournalAck { n: u64 },
+    Approval { id: Vec<u8>, approved: bool },
+    HookResult { stop: bool, args: Option<Args> },
+    /// The operator changed the mode. It holds for every call that has not started.
+    Mode { mode: Mode },
+    Cancel,
+}
+
+/// Why a turn ended. The set is closed. Only `TextResponse` counts as completed.
+#[derive(Clone, Copy)]
+pub enum Reason {
+    TextResponse,
+    Interrupted,
+    StoppedByHook,
+    BudgetExhausted,
+    IterationLimit,
+    OutputLimit,
+    IncompleteResponse,
+    PolicyRefused,
+    ApprovalRefused,
+    ProviderFailed,
+    GoalCompleted,
+    GoalPaused,
+    GoalBudgetExhausted,
+    GoalStale,
+}
+
+/// Why a call did not run.
+#[derive(Clone, Copy)]
+pub enum Why {
+    Denied,
+    UnknownTool,
+    BadArguments,
+    Cancelled,
+    Skipped,
+    ReplyCut,
+    Repeated,
+}
+
+/// How a call ended.
+#[derive(Clone, Copy)]
+pub enum Status {
+    Ok,
+    Failed,
+    NotExecuted(Why),
+    /// It started and was cut.
+    MayHaveHadEffects,
+    /// It started in a process that is gone. It is never run again by itself.
+    Unknown,
+}
+
+/// One journal row.
+#[derive(Drop)]
+pub enum Row {
+    Input { id: Vec<u8>, lane: Lane, source: Source },
+    Assistant { calls: Vec<Call> },
+    Result { id: Vec<u8>, name: Vec<u8>, status: Status },
+    /// Closes a turn that would otherwise end on a result.
+    Note { reason: Reason },
+}
+
+#[derive(Drop)]
+pub enum Point {
+    BeforeModel,
+    BeforeTool(Call),
+    Stop,
+}
+
+/// Why an event was refused. The turn goes on as it was.
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    NotOpen,
+    AlreadyOpen,
+    TurnOver,
+    Unexpected,
+    UnknownCall,
+    WrongAck,
+    QueueFull,
+}
+
+#[derive(Drop)]
+pub enum Effect {
+    ModelRequest { number: u32, nudge: bool },
+    ToolExecute { calls: Vec<Call> },
+    ToolInterrupt { id: Vec<u8> },
+    ApprovalRequest { call: Call },
+    HookInvoke { point: Point },
+    /// The host answers with `JournalAck` once the rows are durable. Nothing that depends on them is
+    /// asked for before that.
+    Journal { n: u64, rows: Vec<Row> },
+    /// Pass the delta of this event on. Nothing waits for it.
+    EmitDelta,
+    TurnEnd { reason: Reason, unadmitted: Vec<Vec<u8>> },
+    Refused(Refusal),
+}

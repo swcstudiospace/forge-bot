@@ -1,0 +1,26 @@
+# Origin: wanda
+load("@rules_go//go:def.bzl", "go_binary", "nogo")
+
+# The analyzers that MODULE.bazel registers for the build.
+nogo(
+    name = "vet",
+    vet = True,
+    visibility = ["//visibility:public"],
+)
+
+# For the format check.
+exports_files(
+    ["main.go"],
+    visibility = ["//guest/executor:__pkg__"],
+)
+
+# Linked statically, so that it runs in a guest that holds nothing else.
+go_binary(
+    name = "wanda-executor",
+    srcs = ["main.go"],
+    out = "wanda-executor",
+    pure = "on",
+    static = "on",
+    visibility = ["//visibility:public"],
+    deps = ["//guest/executor"],
+)

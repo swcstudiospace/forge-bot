@@ -1,5 +1,5 @@
-# Origin: forge
-defmodule Forge.Conformance do
+# Origin: wanda
+defmodule Wanda.Conformance do
   @moduledoc """
   Replays a transcript against a core: events in, effects out (SPEC section 4).
 

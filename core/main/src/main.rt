@@ -1,11 +1,11 @@
-// Origin: forge
+// Origin: wanda
 
 //! The core process. It reads a frame, asks the protocol what to answer and writes that. It exits
 //! with a status that says why it stopped (docs/PROTOCOL.md).
 
 #![targets("x86_64-linux")]
 
-use forge_protocol::session::{Answer, MAX_FRAME, Reason, Session};
+use wanda_protocol::session::{Answer, MAX_FRAME, Reason, Session};
 use std::io::{self, Errno};
 
 const INPUT: u32 = 0;
@@ -85,9 +85,11 @@ fn main() -> u8 {
                     return EXIT_OUTPUT;
                 }
             }
-            Answer::Reply(frame) => {
-                if !send(&frame) {
-                    return EXIT_OUTPUT;
+            Answer::Reply(frames) => {
+                for frame in frames {
+                    if !send(&frame) {
+                        return EXIT_OUTPUT;
+                    }
                 }
             }
             Answer::Fatal(frame) => {

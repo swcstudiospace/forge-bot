@@ -1,0 +1,17 @@
+# SPEC 5.2 (2): a call that started and was cut may have had effects; one that
+# never started was not executed. Neither is "failed".
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"w1","name":"write","args":{"path":"a"}},{"id":"w2","name":"write","args":{"path":"b"}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"w1","name":"write","args":{"path":"a"}},{"id":"w2","name":"write","args":{"path":"b"}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"w1","name":"write","args":{"path":"a"}}]}}}
+{"in":{"type":"cancel","body":{}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"w1","name":"write","status":"may_have_had_effects"},{"row":"result","id":"w2","name":"write","status":"not_executed","why":"cancelled"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"note","reason":"interrupted"}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"turn.end","body":{"reason":"interrupted","completed":false,"unadmitted":[]}}}

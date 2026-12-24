@@ -1,4 +1,4 @@
-# Every upstream source that Forge may take from, at the commit it takes it from (FND-03).
+# Every upstream source that Wanda may take from, at the commit it takes it from (FND-03).
 # `use = "code"`: files may be ported, with their origin recorded in the file and in NOTICE.
 # `use = "ideas"`: behaviour may be re-implemented in our own words; no file is ported.
 

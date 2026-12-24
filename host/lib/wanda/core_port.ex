@@ -1,5 +1,5 @@
-# Origin: forge
-defmodule Forge.CorePort do
+# Origin: wanda
+defmodule Wanda.CorePort do
   @moduledoc """
   The host's end of the pipe to one core process (SPEC section 4).
 

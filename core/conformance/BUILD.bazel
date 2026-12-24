@@ -1,0 +1,19 @@
+# Origin: wanda
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+# The turn loop's invariants (docs/SPEC.md section 5.2) against the real core. It is under core/
+# because it needs a Rattle compiler.
+elixir_test(
+    name = "conformance_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:wanda_core"] + glob(["transcripts/*.jsonl"]),
+    tests = ["test/conformance_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = ["test/conformance_test.exs"],
+    tests = ["//toolchain:format_check.exs"],
+)

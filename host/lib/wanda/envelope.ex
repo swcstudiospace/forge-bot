@@ -1,5 +1,5 @@
-# Origin: forge
-defmodule Forge.Envelope do
+# Origin: wanda
+defmodule Wanda.Envelope do
   @moduledoc """
   The envelope of a frame: `v`, `seq`, `type`, `run_id` and `body` (docs/PROTOCOL.md).
   """
@@ -24,7 +24,7 @@ defmodule Forge.Envelope do
       frame =
         ~s({"v":#{@version},"seq":#{seq},"type":#{type_json},"run_id":#{run_id_json},"body":#{body_json}})
 
-      if byte_size(frame) <= Forge.CorePort.max_frame(),
+      if byte_size(frame) <= Wanda.CorePort.max_frame(),
         do: {:ok, frame},
         else: {:error, :frame_too_large}
     else

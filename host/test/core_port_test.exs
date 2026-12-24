@@ -1,8 +1,8 @@
-# Origin: forge
-defmodule Forge.CorePortTest do
+# Origin: wanda
+defmodule Wanda.CorePortTest do
   use ExUnit.Case, async: true
 
-  alias Forge.{CorePort, Envelope}
+  alias Wanda.{CorePort, Envelope}
 
   # `cat` writes back the bytes it reads, so it answers every frame with the same frame. It stands
   # in for a core, which CI cannot build. core/echo tests the real one.
@@ -37,15 +37,15 @@ defmodule Forge.CorePortTest do
   end
 
   test "the core is given an empty environment" do
-    System.put_env("FORGE_TEST_SECRET", "not for the core")
+    System.put_env("WANDA_TEST_SECRET", "not for the core")
     # The shell's own answer is framed by hand: a length of 2 and then two bytes.
-    script = ~s(printf '\\000\\000\\000\\002%s' "${FORGE_TEST_SECRET:-no}")
+    script = ~s(printf '\\000\\000\\000\\002%s' "${WANDA_TEST_SECRET:-no}")
     {:ok, port} = CorePort.open(System.find_executable("sh"), ["-c", script])
     assert CorePort.receive_frame(port) == {:ok, "no"}
   end
 
   test "a program that cannot be started is an error" do
-    assert {:error, _reason} = CorePort.open("/nonexistent/forge_core")
+    assert {:error, _reason} = CorePort.open("/nonexistent/wanda_core")
   end
 
   test "an envelope survives a round trip" do

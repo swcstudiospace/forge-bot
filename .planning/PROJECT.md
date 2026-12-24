@@ -1,12 +1,12 @@
-# Forge
+# Wanda
 
 ## What This Is
 
-Forge is one bot that rebuilds Omega Prime from the ground up and merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. It is written in Rattle, Erlang/OTP and Elixir, built with Bazel, runs tool calls on a machine of its own, and takes work from the Omega Prime Space and KanbanOS. It is for its owner, who runs it as the first bot of the Autonogrammer Ecosystem.
+Wanda is one bot that rebuilds Omega Prime from the ground up and merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. It is written in Rattle, Erlang/OTP and Elixir, built with Bazel, runs tool calls on a machine of its own, and takes work from the Omega Prime Space and KanbanOS. It is for its owner, who runs it as the first bot of the Autonogrammer Ecosystem.
 
 ## Core Value
 
-A session given to Forge is carried through to the end, with its tools on Forge's own machine, and survives any crash or restart without losing or repeating work.
+A session given to Wanda is carried through to the end, with its tools on Wanda's own machine, and survives any crash or restart without losing or repeating work.
 
 ## Requirements
 
@@ -20,10 +20,10 @@ See [REQUIREMENTS.md](REQUIREMENTS.md).
 
 ### Out of Scope
 
-- Model provider implementations: Forge asks a Session Provider for work.
+- Model provider implementations: Wanda asks a Session Provider for work.
 - Terminal or web product UI beyond a small status page: the Space and KanbanOS are the interfaces.
 - Chat channels (Telegram, Discord, X): not agent logic.
-- KanbanOS itself: it sits above Forge.
+- KanbanOS itself: it sits above Wanda.
 - Copying Evot code: it has no licence file.
 
 ## Context
@@ -48,11 +48,11 @@ See [REQUIREMENTS.md](REQUIREMENTS.md).
 |---|---|---|
 | Rattle core is pure and one process per run; OTP owns sessions, supervision, timers and the journal | Rattle cannot start processes, has no TLS or JSON, and aborts on panic | Proposed |
 | Core talks to the host over an Erlang port, not a NIF | A NIF fault kills the BEAM | Proposed |
-| Forge drives the loop; Muse answers one step at a time, with "Muse drives" as fallback | Keeps the merged agent logic in Forge | Pending Phase 2 |
+| Wanda drives the loop; Muse answers one step at a time, with "Muse drives" as fallback | Keeps the merged agent logic in Wanda | Pending Phase 2 |
 | Plugins attach to the host, out of process | None of the five can load into Rattle; all have process or socket entry points | Proposed |
-| Public repository `swcstudiospace/forge-bot` | Separates Forge's numbering and gates from Omega Prime; the owner keeps repositories public | Decided |
+| Public repository `swcstudiospace/forge-bot` | Separates Wanda's numbering and gates from Omega Prime; the owner keeps repositories public | Decided |
 | Source reviews stay out of the repository | They describe weak points of running systems | Proposed |
-| AGPL-3.0 | Forge ports Omega Prime code | Proposed |
+| AGPL-3.0 | Wanda ports Omega Prime code | Proposed |
 | Use the whole HashiCorp set, including Vagrant, Boundary and Waypoint | Owner's choice; the last two are unmaintained, so never the only path | Decided |
 | Build the walking skeleton and both risk spikes first | The two unproven links (Muse round trip, Asterinas guest) can change the design | Proposed |
 

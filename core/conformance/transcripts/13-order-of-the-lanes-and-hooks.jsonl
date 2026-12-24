@@ -1,0 +1,31 @@
+# SPEC 5.1: the model hook runs before each request; follow-ups come when the turn
+# would stop, and continuations after them.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8,"hooks":["before_model"]}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"input","body":{"id":"g1","lane":"continuation","source":"runtime","content":"text of g1"}}}
+{"in":{"type":"input","body":{"id":"f1","lane":"follow_up","source":"operator","content":"text of f1"}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"hook.invoke","body":{"point":"before_model"}}}
+{"in":{"type":"hook.result","body":{"stop":false}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"input","id":"f1","lane":"follow_up","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"hook.invoke","body":{"point":"before_model"}}}
+{"in":{"type":"hook.result","body":{"stop":false}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"journal.append","body":{"n":4,"rows":[{"row":"input","id":"g1","lane":"continuation","source":"runtime"}]}}}
+{"in":{"type":"journal.ack","body":{"n":4}}}
+{"out":{"type":"hook.invoke","body":{"point":"before_model"}}}
+{"in":{"type":"hook.result","body":{"stop":false}}}
+{"out":{"type":"model.request","body":{"call":3,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":5,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":5}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

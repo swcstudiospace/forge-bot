@@ -1,13 +1,17 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 filegroup(
     name = "lib",
-    srcs = [
-        "lib/forge/core_port.ex",
-        "lib/forge/envelope.ex",
-    ],
+    srcs = glob(["lib/**/*.ex"]),
     visibility = ["//visibility:public"],
+)
+
+elixir_test(
+    name = "coding_text_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/coding_text_test.exs"],
 )
 
 elixir_test(
@@ -15,6 +19,42 @@ elixir_test(
     size = "small",
     srcs = [":lib"],
     tests = ["test/core_port_test.exs"],
+)
+
+elixir_test(
+    name = "guest_test",
+    size = "small",
+    srcs = [":lib"],
+    data = ["//guest:wanda-executor"],
+    tests = ["test/guest_test.exs"],
+)
+
+elixir_test(
+    name = "journal_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/journal_test.exs"],
+)
+
+elixir_test(
+    name = "lease_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/lease_test.exs"],
+)
+
+elixir_test(
+    name = "policy_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/policy_test.exs"],
+)
+
+elixir_test(
+    name = "projection_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/projection_test.exs"],
 )
 
 elixir_test(

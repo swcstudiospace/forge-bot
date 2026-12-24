@@ -1,0 +1,15 @@
+# Origin: wanda
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Whether an edit may be applied: line numbers in, a verdict out, no IO. Building it proves that no
+# function in it panics or runs forever.
+rattle_library(
+    name = "wanda_edit",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "wanda_edit_test",
+    crate = ":wanda_edit",
+)

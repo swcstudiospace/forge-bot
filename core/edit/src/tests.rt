@@ -1,0 +1,110 @@
+// Origin: wanda
+
+use crate::{Span, Verdict, Why, check};
+
+fn spans(pairs: &[(u64, u64)]) -> Vec<Span> {
+    let mut out = Vec::new();
+    for &(start, end) in pairs {
+        out.push(Span { start, end });
+    }
+    out
+}
+
+fn verdict(total: u64, shown: &[(u64, u64)], edits: &[(u64, u64)]) -> (u8, usize, u64) {
+    match check(total, &spans(shown), &spans(edits)) {
+        Verdict::Accepted => (0, 0, 0),
+        Verdict::Refused { why, edit, line } => {
+            let code = match why {
+                Why::NoEdits => 1,
+                Why::TooMany => 2,
+                Why::OutOfRange => 3,
+                Why::Unseen => 4,
+                Why::Overlap => 5,
+            };
+            (code, edit, line)
+        }
+    }
+}
+
+#[test]
+fn accepts_what_was_shown()
+    panics_only_if { ⊤ }
+{
+    assert!(verdict(10, &[(0, 10)], &[(0, 10)]) == (0, 0, 0));
+    assert!(verdict(10, &[(2, 6)], &[(2, 3), (3, 3), (4, 6)]) == (0, 0, 0));
+    // Before the first line, after the last and into an empty file.
+    assert!(verdict(3, &[(0, 1)], &[(0, 0)]) == (0, 0, 0));
+    assert!(verdict(3, &[(2, 3)], &[(3, 3)]) == (0, 0, 0));
+    assert!(verdict(0, &[], &[(0, 0)]) == (0, 0, 0));
+}
+
+#[test]
+fn refuses_lines_that_were_not_shown()
+    panics_only_if { ⊤ }
+{
+    assert!(verdict(10, &[], &[(0, 1)]) == (4, 0, 0));
+    assert!(verdict(10, &[(0, 4)], &[(2, 6)]) == (4, 0, 4));
+    assert!(verdict(10, &[(0, 4), (5, 10)], &[(3, 6)]) == (4, 0, 4));
+    assert!(verdict(10, &[(0, 4)], &[(0, 1), (7, 7)]) == (4, 1, 6));
+    assert!(verdict(10, &[(1, 10)], &[(0, 0)]) == (4, 0, 0));
+}
+
+#[test]
+fn refuses_what_is_not_a_plan()
+    panics_only_if { ⊤ }
+{
+    assert!(verdict(10, &[(0, 10)], &[]) == (1, 0, 0));
+    assert!(verdict(10, &[(0, 10)], &[(4, 3)]) == (3, 0, 4));
+    assert!(verdict(10, &[(0, 10)], &[(9, 11)]) == (3, 0, 9));
+    assert!(verdict(10, &[(0, 10)], &[(11, 11)]) == (3, 0, 11));
+    // Overlapping, out of order, inside a replaced run and twice at one place.
+    assert!(verdict(10, &[(0, 10)], &[(1, 4), (3, 5)]) == (5, 1, 3));
+    assert!(verdict(10, &[(0, 10)], &[(5, 6), (1, 2)]) == (5, 1, 1));
+    assert!(verdict(10, &[(0, 10)], &[(1, 4), (2, 2)]) == (5, 1, 2));
+    assert!(verdict(10, &[(0, 10)], &[(2, 2), (2, 2)]) == (5, 1, 2));
+}
+
+/// Every edit of one part over every set of shown lines of a short file, against what the words say.
+#[test]
+fn agrees_with_a_line_by_line_check()
+    panics_only_if { ⊤ }
+{
+    const TOTAL: u64 = 6;
+    for mask in 0u32..64 {
+        let mut shown = Vec::new();
+        for line in 0..TOTAL {
+            if seen(mask, line) && (line == 0 || !seen(mask, line.saturating_sub(1))) {
+                let mut end = line;
+                for at in line..TOTAL {
+                    if at == end && seen(mask, at) {
+                        end = at.saturating_add(1);
+                    }
+                }
+                shown.push(Span { start: line, end });
+            }
+        }
+        for start in 0..=TOTAL {
+            for end in start..=TOTAL {
+                let mut expected = true;
+                if start == end {
+                    expected = seen(mask, start.saturating_sub(1));
+                } else {
+                    for at in start..end {
+                        expected = expected && seen(mask, at);
+                    }
+                }
+                let mut edits = Vec::new();
+                edits.push(Span { start, end });
+                let accepted = match check(TOTAL, &shown, &edits) {
+                    Verdict::Accepted => true,
+                    Verdict::Refused { .. } => false,
+                };
+                assert!(accepted == expected);
+            }
+        }
+    }
+}
+
+fn seen(mask: u32, line: u64) -> bool {
+    line < 6 && mask & (1u32 << (line as u32)) != 0
+}
