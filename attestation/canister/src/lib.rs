@@ -816,10 +816,11 @@ fn advance_checkpoint(up_to: u64) {
 /// further window until the anchor passes `up_to` or stops making
 /// progress (broken/missing entry); callers fail closed meanwhile.
 fn advance_checkpoint_toward(up_to: u64) {
-    let (next, _) = checkpoint_anchor();
-    if next > up_to {
-        return;
-    }
+    // F-7 (round-2): never early-return on `next > up_to` — a corrupt
+    // anchor that overshoots the tip (or equals tip+1 with a bad root)
+    // must still reach `advance_checkpoint`, which discards it to
+    // genesis and re-walks. A valid anchor there is a no-op (its loop
+    // body never runs and nothing is re-stored), so always delegate.
     advance_checkpoint(up_to);
 }
 
@@ -3143,6 +3144,37 @@ mod tests {
         assert_eq!(found.as_ref().map(|(i, _)| *i), Some(150));
         assert!(root_cell_ok());
         assert_eq!(current_root(), tip_root);
+    }
+
+    #[test]
+    fn overshooting_corrupt_anchor_is_discarded_by_toward() {
+        // F-7 (round-2): anchors at/past tip+1 must not early-return in
+        // `advance_checkpoint_toward`; the corrupt cell is discarded and
+        // re-walked from genesis instead of failing closed forever.
+        reset_test_state();
+        let mut entries: Vec<(u64, Attestation)> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=150u64 {
+            let e = record_ci(i, 100 + i, prev, &format!("long-{i}"));
+            prev = root_of(&e);
+            entries.push((i, e));
+        }
+        let tip_root = prev;
+        for bad_next in [151u64, 200] {
+            plant(&entries, tip_root, 151);
+            store_checkpoint(bad_next, [9u8; 32]);
+            for _ in 0..10 {
+                if checkpoint_anchor() == (151, tip_root) { break; }
+                advance_checkpoint_toward(150);
+            }
+            assert_eq!(checkpoint_anchor(), (151, tip_root), "bad_next={bad_next} must be repaired");
+            assert!(is_valid_stored_entry(150, &entries[150].1));
+        }
+        // A valid anchor past `up_to` is untouched (no genesis restart).
+        plant(&entries, tip_root, 151);
+        store_checkpoint(151, tip_root);
+        advance_checkpoint_toward(150);
+        assert_eq!(checkpoint_anchor(), (151, tip_root), "valid tip anchor must be a no-op");
     }
 
     #[test]

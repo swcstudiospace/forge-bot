@@ -26,6 +26,15 @@
 > remains **NOT receipted** and this PR remains merge-blocked as
 > Phase-0/W1 proof until the fresh-install re-drill at reviewed HEAD
 > is executed and receipted here.
+>
+> **Round-7 (F-6):** still NOT executed or receipted at reviewed HEAD
+> `edfee9b8550f9aa7cc3268fbb90fc3021d1946c1` in the round-7 review-fix
+> session (no replica run available there). The drill transcript below
+> predates the allowlist gate and init-caller seeding, so install ->
+> `set_reviewer_allowed` -> submit -> flush -> verify — including init
+> caller derivation and fail-closed bootstrap on a real replica —
+> remains unproven at HEAD. Do not merge as W1/Phase-0 proof until that
+> fresh-install re-drill is run and receipted here.
 
 Date: 2026-12-24 (Australia/Sydney). Host: Texas (baremetal-jxyc).
 Repo: Forge, branch `feat/forge-icp-attestation-spike`, dir `attestation/`.

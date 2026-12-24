@@ -909,6 +909,14 @@ fn terminate_partial_final_line(f: &mut std::fs::File) -> Result<()> {
     Ok(())
 }
 
+/// F-9 (round-2): fsync the parent directory so a newly created
+/// spill/shard directory entry itself survives power loss (as
+/// `write_entries`/`restore_claim_locked` already do after rename).
+fn sync_data_dir(data_dir: &Path) -> Result<()> {
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
+}
+
 fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     // Serialize before opening, then hold the spill lock across
     // open+write so a concurrent rename-claim cannot strand this FD (F-60).
@@ -916,6 +924,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     match acquire_spill_lock(data_dir) {
         Ok(_lock) => {
             _lock.assert_held()?;
+            let created = !spill_path(data_dir).exists();
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
                 .create(true)
@@ -925,6 +934,9 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
             terminate_partial_final_line(&mut f)?;
             f.write_all(line.as_bytes())?;
             f.sync_all()?;
+            if created {
+                sync_data_dir(data_dir)?;
+            }
             // F-26: re-assert after the write (as `write_entries` does): if the
             // process was suspended past the stale lease and the lock/spill was
             // reclaimed+merged, this append landed on a claimed inode and must
@@ -956,6 +968,7 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
                 f.sync_all()?;
                 drop(f);
                 std::fs::rename(&staging, &shard)?;
+                sync_data_dir(data_dir)?;
                 Ok(())
             })();
             fallback.with_context(|| {
@@ -1046,13 +1059,34 @@ fn restore_claim(data_dir: &Path, claim: &Path) -> Result<()> {
 /// to file mtime for tokens without one — NOT lexicographically, which
 /// sorts primarily by pid (and unpadded counter) and would fold shards
 /// from different submitter processes in the wrong submission order.
+/// F-8 (round-2): a crash between the fallback staging sync and its
+/// rename strands the only copy in `outbox-spill.staging.*`, so recovery
+/// must recognize staging files alongside claims. A staging file is
+/// complete (safe to fold) only once newline-terminated; an
+/// empty/unterminated one is an in-flight write and is left alone.
+fn is_staging_file(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("outbox-spill.staging."))
+        .unwrap_or(false)
+}
+
+fn staging_complete(p: &Path) -> bool {
+    std::fs::read(p)
+        .map(|b| !b.is_empty() && b.ends_with(b"\n"))
+        .unwrap_or(false)
+}
+
 fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
     fn claim_order_key(p: &Path) -> (u128, u64, std::ffi::OsString) {
         let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
         let token = p
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("outbox-spill.claim."))
+            .and_then(|n| {
+                n.strip_prefix("outbox-spill.claim.")
+                    .or_else(|| n.strip_prefix("outbox-spill.staging."))
+            })
             .unwrap_or("");
         let mut parts = token.split('-');
         let nanos: Option<u128> = match (parts.next(), parts.next()) {
@@ -1083,7 +1117,10 @@ fn orphan_claim_files(data_dir: &Path) -> Vec<PathBuf> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("outbox-spill.claim."))
+                    .map(|n| {
+                        n.starts_with("outbox-spill.claim.")
+                            || n.starts_with("outbox-spill.staging.")
+                    })
                     .unwrap_or(false)
             })
             .collect(),
@@ -1135,6 +1172,9 @@ fn orphan_claim_entries(
     }
     let mut out = Vec::new();
     for claim in orphan_claim_files(data_dir) {
+        if is_staging_file(&claim) && !staging_complete(&claim) {
+            continue;
+        }
         for e in read_claim_entries(data_dir, &claim, write_quarantine)? {
             let k = key_of(&e);
             match known.get_mut(&k) {
@@ -1197,7 +1237,9 @@ fn sweep_orphan_claims(
         // (concurrent submitter) is left for the next sweep, where
         // multiset dedup absorbs any already-merged entries.
         if let Some(fp) = fp {
-            if claim_unchanged(claim, fp) {
+            if claim_unchanged(claim, fp)
+                && !(is_staging_file(claim) && !staging_complete(claim))
+            {
                 let _ = std::fs::remove_file(claim);
             }
         }
@@ -1251,6 +1293,27 @@ fn merge_spill(data_dir: &Path, entries: &mut Vec<OutboxEntry>, lock: &OutboxLoc
     }
     let _ = std::fs::remove_file(&claim);
     Ok(())
+}
+
+/// F-10 (round-2): on merge error, persist the parsed entries first
+/// (stripping lines `read_entries` already quarantined, as flush F-47
+/// does) before propagating, so repeated submit/reset attempts do not
+/// write another `*.corrupt.*` copy each time. Persist failures are
+/// reported but never mask the original merge error.
+fn merge_spill_persisting_on_error(
+    data_dir: &Path,
+    entries: &mut Vec<OutboxEntry>,
+    lock: &OutboxLock,
+) -> Result<()> {
+    match merge_spill(data_dir, entries, lock) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Err(pe) = write_entries(data_dir, entries, lock) {
+                eprintln!("merge_spill failed ({e:#}); persist after failure failed ({pe:#}); quarantined lines may re-quarantine next attempt");
+            }
+            Err(e)
+        }
+    }
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
@@ -1559,7 +1622,7 @@ async fn main() -> Result<()> {
                     // F-58: merge any pending spill under this lock before
                     // assigning seq, so this entry can never queue ahead
                     // of an earlier spilled entry.
-                    merge_spill(&data_dir, &mut entries, &_lock)?;
+                    merge_spill_persisting_on_error(&data_dir, &mut entries, &_lock)?;
                     let seq = entries.iter().map(|e| e.seq).max().map(|m| m.saturating_add(1)).unwrap_or(0);
                     entries.push(OutboxEntry { seq, ..entry });
                     write_entries(&data_dir, &entries, &_lock)?;
@@ -1913,7 +1976,7 @@ async fn main() -> Result<()> {
             let seq: Option<u64> = opt_arg(&args, "--seq").map(|s| s.parse()).transpose()?;
             let _lock = acquire_lock(&data_dir)?;
             let mut entries = read_entries(&data_dir)?;
-            merge_spill(&data_dir, &mut entries, &_lock)?;
+            merge_spill_persisting_on_error(&data_dir, &mut entries, &_lock)?;
             let mut n = 0usize;
             for e in entries.iter_mut() {
                 if seq.map(|s| s == e.seq).unwrap_or(true) && reset_entry(e) {
@@ -2395,6 +2458,50 @@ mod tests {
         assert!(restore_claim_locked(&claim, &spill).is_err());
         assert!(claim.exists());
         assert!(spill.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stranded_complete_staging_recovered_incomplete_left() {
+        // F-8 (round-2): crash between staging sync and rename must not
+        // strand the entry; an unterminated staging file is in-flight.
+        let dir = temp_data_dir("stagingrecover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        std::fs::write(dir.join("outbox-spill.staging.999"), &line).unwrap();
+        std::fs::write(dir.join("outbox-spill.staging.1000"), "{}").unwrap();
+        assert_eq!(orphan_claim_entries(&dir, &[], false).unwrap().len(), 1, "pending must count stranded staging");
+        let lock = acquire_lock(&dir).unwrap();
+        let mut entries = Vec::new();
+        merge_spill(&dir, &mut entries, &lock).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!dir.join("outbox-spill.staging.999").exists(), "folded staging must be consumed");
+        assert!(dir.join("outbox-spill.staging.1000").exists(), "incomplete staging must be left alone");
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_error_persists_entries_stripping_quarantined_lines() {
+        // F-10 (round-2): submit/reset path must persist parsed entries
+        // on merge error so quarantined lines are stripped once.
+        let dir = temp_data_dir("mergepersist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = OutboxEntry { seq: 0, status: "pending".to_string(), verdict: sample(), log_index: None, attempts: 0 };
+        let good_line = serde_json::to_string(&good).unwrap();
+        std::fs::write(dir.join("outbox.jsonl"), format!("{good_line}\nnot-json\n")).unwrap();
+        std::fs::create_dir(dir.join("outbox-spill.claim.999")).unwrap();
+        let lock = acquire_lock(&dir).unwrap();
+        for _ in 0..2 {
+            let mut entries = read_entries(&dir).unwrap();
+            assert!(merge_spill_persisting_on_error(&dir, &mut entries, &lock).is_err());
+        }
+        let corrupt: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().map(|n| n.contains(".corrupt.")).unwrap_or(false)).collect();
+        assert_eq!(corrupt.len(), 1, "quarantined lines must be stripped once: {corrupt:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("outbox.jsonl")).unwrap(), format!("{good_line}\n"));
+        drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
