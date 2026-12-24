@@ -67,6 +67,8 @@ agree, and `test-deploy-parsers.sh` re-derives it.
    sole controller.
 3. Coordinator's `icp-cli` is **exactly 1.11.0** (the pinned build);
    `deploy-mainnet.sh` exits 4 otherwise (after the balance check and build).
+   It must be the official x86_64-linux release binary: the script checks its
+   SHA-256 before running it and exits 4 on a mismatch.
 4. Coordinator sets **`ICP_CONTROLLER_SOLE_VERIFIED=1`** after verifying
    in icp-cli 1.11.0's docs/source that `--controller` is the SOLE
    controller (replacing, not supplementing, the Forge caller);

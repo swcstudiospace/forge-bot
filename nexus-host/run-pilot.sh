@@ -147,6 +147,12 @@ esac
 if [ -d "$LOG" ]; then
   echo "ERROR: FORGE_NEXUS_LOG=$LOG is an existing directory, not a log file path" >&2; exit 1
 fi
+# tee truncates the log, so only overwrite a file an earlier run wrote: path rules cannot
+# tell a log from any other file under $HOME (an API key, a note).
+LOG_HEADER="=== wipe + bootstrap ==="
+if [ -s "$LOG" ] && [ "$(head -n 1 "$LOG")" != "$LOG_HEADER" ]; then
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG exists and is not a pilot run log; choose another path or remove it" >&2; exit 1
+fi
 # $HOME subtrees need more than "under $HOME": a mistyped
 # FORGE_NEXUS_DB=$HOME/.ssh (or $HOME/.cargo, $HOME/.config/...) would
 # pass every guard above and be rm -rf'd. Under $HOME require at
@@ -282,7 +288,7 @@ EOF
 }
 
 run_pilot_body() {
-echo "=== wipe + bootstrap ==="
+echo "$LOG_HEADER"
 mkdir -p "$D"
 # The pilot server holds an OS lock on this file while it runs (and forge-nexus-host
 # takes the same one), so holding it across the wipe keeps both out.

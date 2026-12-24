@@ -8,10 +8,9 @@
 //!   bootstrap --db <path>
 //!       Install + activate the bundled schema packages, create the estate
 //!       principals (D5: forge, cosmo, ove) and grant each assert + recall
-//!       actions in the default space. Principals are ensured
-//!       (idempotent); grant creation is NOT idempotent — re-running
-//!       against an existing DB fails closed at grant creation, because
-//!       no ensure/read API can verify an existing grant's actions.
+//!       actions in the default space. Safe to re-run: principals are
+//!       ensured, and a principal whose active grant already covers
+//!       those actions gets no second one.
 //!   bind --db <path> --principal <forge|cosmo|ove> --actor <concept-id>
 //!       Bind a principal to its semantic actor Concept.
 //!   probe --db <path> --as <system|forge|cosmo|ove> --file <stmt.kip> [--params <p.json>]
@@ -19,7 +18,6 @@
 //!       response status + first result as JSON. Exits non-zero unless
 //!       the response status is Succeeded.
 
-use anyhow::{bail, Context, Result};
 use anda_cognitive_nexus::governance::store::{ActorBindingDraft, GrantDraft, PrincipalDraft};
 use anda_cognitive_nexus::governance::{AuthContext, SYSTEM_PRINCIPAL};
 use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
@@ -29,6 +27,7 @@ use anda_db::database::{AndaDB, DBConfig};
 use anda_db::storage::StorageConfig;
 use anda_kip::Executor as _;
 use anda_object_store::MetaStoreBuilder;
+use anyhow::{bail, Context, Result};
 use object_store::local::LocalFileSystem;
 use std::sync::Arc;
 
@@ -61,12 +60,9 @@ fn pilot_actor(short: &str) -> Option<&'static str> {
 /// Parse a --params file: it must be a JSON object. Any other valid
 /// JSON value is an error at load time, never silently dropped (which
 /// would run the statement with unresolved :parameters).
-fn parse_params(
-    raw: &str,
-    path: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw).with_context(|| format!("--params file {path} is not valid JSON"))?;
+fn parse_params(raw: &str, path: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .with_context(|| format!("--params file {path} is not valid JSON"))?;
     match value {
         serde_json::Value::Object(map) => Ok(map),
         other => bail!(
@@ -111,7 +107,12 @@ fn acquire_host_writer_lock(db_path: &str) -> Result<std::fs::File> {
 /// requested pair whole — substring matching would let C-1 match
 /// C-10 and a requested principal match a longer principal
 /// containing it as a prefix.
-fn binding_matches(returned_principal: &str, returned_actor: &str, want_principal: &str, want_actor: &str) -> bool {
+fn binding_matches(
+    returned_principal: &str,
+    returned_actor: &str,
+    want_principal: &str,
+    want_actor: &str,
+) -> bool {
     returned_principal == want_principal && returned_actor == want_actor
 }
 
@@ -119,7 +120,10 @@ fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     if allowed.contains(&short) {
         Ok(())
     } else {
-        bail!("{flag} must be one of {} (got {short:?})", allowed.join("|"))
+        bail!(
+            "{flag} must be one of {} (got {short:?})",
+            allowed.join("|")
+        )
     }
 }
 
@@ -157,7 +161,69 @@ async fn connect(db_path: &str) -> Result<(std::fs::File, CognitiveNexus)> {
     Ok((lock_guard, CognitiveNexus::connect(Arc::new(db)).await?))
 }
 
-const KNOWN_FLAGS: &[&str] = &["--db", "--as", "--principal", "--actor", "--file", "--params"];
+async fn bootstrap(nexus: &CognitiveNexus) -> Result<()> {
+    nexus
+        .install_and_activate(
+            &[("bundled", COGNITIVE_MEMORY), ("bundled", GENERAL_DOMAIN)],
+            DEFAULT_SPACE,
+        )
+        .await?;
+    println!("schema packages installed+activated in space {DEFAULT_SPACE}");
+    for (short, class, label) in [
+        ("forge", "agent", "Forge (Duet review leg)"),
+        ("cosmo", "agent", "Cosmo (Super Intelligence)"),
+        ("ove", "human", "Ove (owner)"),
+    ] {
+        let pid = principal_id(short);
+        nexus
+            .governance()
+            .ensure_principal(PrincipalDraft {
+                principal_id: pid.clone(),
+                principal_class: class.to_string(),
+                display_name: label.to_string(),
+                ..Default::default()
+            })
+            .await?;
+        println!("principal ensured: {pid} ({class})");
+        // create_grant always adds a row, so look first or a re-run duplicates grants.
+        let active = nexus
+            .governance()
+            .grants_for(DEFAULT_SPACE, &pid, &[])
+            .await?;
+        if active.iter().any(|grant| {
+            PILOT_ACTIONS
+                .iter()
+                .all(|action| grant.actions.iter().any(|have| have == action))
+        }) {
+            println!("grant already active for {pid}");
+            continue;
+        }
+        nexus
+            .governance()
+            .create_grant(
+                GrantDraft {
+                    space_id: DEFAULT_SPACE.to_string(),
+                    grantee_principal: pid.clone(),
+                    actions: PILOT_ACTIONS.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+                SYSTEM_PRINCIPAL,
+            )
+            .await
+            .with_context(|| format!("grant creation failed for {pid}"))?;
+        println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len());
+    }
+    Ok(())
+}
+
+const KNOWN_FLAGS: &[&str] = &[
+    "--db",
+    "--as",
+    "--principal",
+    "--actor",
+    "--file",
+    "--params",
+];
 
 /// Sequential flag scan: `--name value` and `--name=value` forms.
 /// Tokens consumed as another known flag's value are skipped, so a
@@ -178,14 +244,20 @@ fn validate_args(args: &[String]) -> Result<()> {
                 bail!("missing value for {tok} (next token {v:?} looks like a flag)");
             }
             i += 2;
-        } else if KNOWN_FLAGS.iter().any(|k| tok.starts_with(&format!("{k}="))) {
+        } else if KNOWN_FLAGS
+            .iter()
+            .any(|k| tok.starts_with(&format!("{k}=")))
+        {
             let v = tok.splitn(2, '=').nth(1).unwrap_or("");
             if v.is_empty() || v.starts_with("--") {
                 bail!("missing value for {tok:?} (empty or flag-like value)");
             }
             i += 1;
         } else if tok.starts_with('-') {
-            bail!("unknown flag {tok:?}; known flags are {}", KNOWN_FLAGS.join(", "));
+            bail!(
+                "unknown flag {tok:?}; known flags are {}",
+                KNOWN_FLAGS.join(", ")
+            );
         } else if i == 0 {
             i += 1; // command name (bootstrap|bind|probe)
         } else {
@@ -267,7 +339,9 @@ fn validate_statement_actor(as_who: &str, statement: &str) -> Result<()> {
         }
         for (pos, _) in upper.match_indices(foreign) {
             let end = pos + foreign.len();
-            if (pos == 0 || !is_word(bytes[pos - 1])) && (end >= bytes.len() || !is_word(bytes[end])) {
+            if (pos == 0 || !is_word(bytes[pos - 1]))
+                && (end >= bytes.len() || !is_word(bytes[end]))
+            {
                 bail!("statement names foreign actor {foreign} which does not match the pilot binding for --as {as_who} ({expected}); refusing to assert as another principal's actor");
             }
         }
@@ -308,47 +382,7 @@ async fn main() -> Result<()> {
         "bootstrap" => {
             let db = arg(&args, "--db")?;
             let (_host_lock, nexus) = connect(&db).await?;
-            nexus
-                .install_and_activate(
-                    &[("bundled", COGNITIVE_MEMORY), ("bundled", GENERAL_DOMAIN)],
-                    DEFAULT_SPACE,
-                )
-                .await?;
-            println!("schema packages installed+activated in space {DEFAULT_SPACE}");
-            for (short, class, label) in [
-                ("forge", "agent", "Forge (Duet review leg)"),
-                ("cosmo", "agent", "Cosmo (Super Intelligence)"),
-                ("ove", "human", "Ove (owner)"),
-            ] {
-                let pid = principal_id(short);
-                nexus
-                    .governance()
-                    .ensure_principal(PrincipalDraft {
-                        principal_id: pid.clone(),
-                        principal_class: class.to_string(),
-                        display_name: label.to_string(),
-                        ..Default::default()
-                    })
-                    .await?;
-                println!("principal ensured: {pid} ({class})");
-                // There is no ensure or read API for grants, so bootstrap needs a
-                // fresh DB (run-pilot.sh wipes it) and any grant error fails the run.
-                nexus
-                    .governance()
-                    .create_grant(
-                        GrantDraft {
-                            space_id: DEFAULT_SPACE.to_string(),
-                            grantee_principal: pid.clone(),
-                            actions: PILOT_ACTIONS.iter().map(|s| s.to_string()).collect(),
-                            ..Default::default()
-                        },
-                        SYSTEM_PRINCIPAL,
-                    )
-                    .await
-                    .with_context(|| format!("grant creation failed for {pid}"))?;
-                println!("grant created for {pid}: {} actions", PILOT_ACTIONS.len());
-            }
-            Ok(())
+            bootstrap(&nexus).await
         }
         "bind" => {
             let db = arg(&args, "--db")?;
@@ -383,8 +417,16 @@ async fn main() -> Result<()> {
             // Debug substrings — C-1 must not match C-10, nor a
             // requested principal a longer principal containing it).
             // `actor_ref` is the id as given; `actor_key` is a normalised endpoint key.
-            if !binding_matches(&binding.principal_id, &binding.actor_ref, &principal_id(&short), &actor) {
-                bail!("created binding does not match requested {} -> actor {actor}: {binding:?}", principal_id(&short));
+            if !binding_matches(
+                &binding.principal_id,
+                &binding.actor_ref,
+                &principal_id(&short),
+                &actor,
+            ) {
+                bail!(
+                    "created binding does not match requested {} -> actor {actor}: {binding:?}",
+                    principal_id(&short)
+                );
             }
             println!(
                 "binding created: {} -> actor {} (binding id {})",
@@ -437,7 +479,11 @@ async fn main() -> Result<()> {
             // rename/removal of Succeeded is a compile error here, and
             // any new status variant falls through to failure.
             if !matches!(response.status, anda_kip::TopLevelStatus::Succeeded) {
-                bail!("probe failed with status {:?}: {:#?}", response.status, response.results);
+                bail!(
+                    "probe failed with status {:?}: {:#?}",
+                    response.status,
+                    response.results
+                );
             }
             Ok(())
         }
@@ -451,8 +497,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_host_writer_lock, arg, optional_arg, parse_params, validate_params_actor,
-        validate_principal, validate_statement_actor,
+        acquire_host_writer_lock, arg, bootstrap, connect, optional_arg, parse_params,
+        principal_id, validate_params_actor, validate_principal, validate_statement_actor,
+        DEFAULT_SPACE,
     };
 
     #[test]
@@ -475,7 +522,10 @@ mod tests {
         assert_eq!(arg(&v(&["--db=d"]), "--db").unwrap(), "d");
         assert!(arg(&v(&["--db="]), "--db").is_err());
         assert!(arg(&v(&["--file", "--db", "x"],), "--db").is_err());
-        assert_eq!(arg(&v(&["--db", "x", "--file=f.kip"]), "--file").unwrap(), "f.kip");
+        assert_eq!(
+            arg(&v(&["--db", "x", "--file=f.kip"]), "--file").unwrap(),
+            "f.kip"
+        );
         // F-82: duplicates, `=`-form flag-like values, and a trailing
         // valueless known flag are errors, never first-wins/absent.
         assert!(arg(&v(&["--db", "good", "--db", "evil"]), "--db").is_err());
@@ -487,14 +537,21 @@ mod tests {
         assert!(arg(&v(&["probe", "--db", "d", "--dbb", "x"]), "--db").is_err());
         assert!(arg(&v(&["probe", "--db", "d", "--paramsx=p.json"]), "--db").is_err());
         assert!(arg(&v(&["probe", "--db", "d", "stray"]), "--db").is_err());
-        assert_eq!(arg(&v(&["probe", "--db=d", "--as", "forge"]), "--as").unwrap(), "forge");
+        assert_eq!(
+            arg(&v(&["probe", "--db=d", "--as", "forge"]), "--as").unwrap(),
+            "forge"
+        );
         assert_eq!(arg(&v(&["probe", "--db", "d"]), "--db").unwrap(), "d");
     }
 
     #[test]
     fn statement_actor_literal_must_match_as_principal() {
-        assert!(validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: :actor}").is_ok());
-        assert!(validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: \"C-2\"}").is_err());
+        assert!(
+            validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: :actor}").is_ok()
+        );
+        assert!(
+            validate_statement_actor("forge", "ASSERT ?a (?s, \"p\", ?o) {by: \"C-2\"}").is_err()
+        );
         assert!(validate_statement_actor("cosmo", "x \"C-2\" y").is_ok());
         assert!(validate_statement_actor("system", "x \"C-2\" y").is_ok());
         assert!(validate_statement_actor("forge", "x C-10 y").is_ok());
@@ -503,7 +560,8 @@ mod tests {
 
     #[test]
     fn params_actor_must_match_as_principal_binding() {
-        let p = |id: &str| parse_params(&format!(r#"{{"actor":{{"id":"{id}"}}}}"#), "p.json").unwrap();
+        let p =
+            |id: &str| parse_params(&format!(r#"{{"actor":{{"id":"{id}"}}}}"#), "p.json").unwrap();
         assert!(validate_params_actor("forge", &p("C-1")).is_ok());
         assert!(validate_params_actor("forge", &p("C-2")).is_err());
         assert!(validate_params_actor("ove", &p("C-3")).is_ok());
@@ -515,7 +573,10 @@ mod tests {
         assert!(validate_params_actor("forge", &q(r#"{"who":{"id":"C-2"}}"#)).is_err());
         assert!(validate_params_actor("forge", &q(r#"{"actor_ref":"C-3"}"#)).is_err());
         assert!(validate_params_actor("cosmo", &q(r#"{"wrap":[{"id":"C-1"}]}"#)).is_err());
-        assert!(validate_params_actor("forge", &q(r#"{"who":{"id":"C-1"},"cls":{"id":"C-4"}}"#)).is_ok());
+        assert!(
+            validate_params_actor("forge", &q(r#"{"who":{"id":"C-1"},"cls":{"id":"C-4"}}"#))
+                .is_ok()
+        );
         assert!(validate_params_actor("forge", &q(r#"{"actor":"C-1"}"#)).is_err());
         assert!(validate_params_actor("forge", &q(r#"{"who":" c-2 "}"#)).is_err());
     }
@@ -527,7 +588,10 @@ mod tests {
             assert!(validate_principal(ok, &bind_allowed, "--principal").is_ok());
         }
         for bad in ["system", "Forge", "eve", "kip:principal:forge", ""] {
-            assert!(validate_principal(bad, &bind_allowed, "--principal").is_err(), "{bad}");
+            assert!(
+                validate_principal(bad, &bind_allowed, "--principal").is_err(),
+                "{bad}"
+            );
         }
         let probe_allowed = ["system", "forge", "cosmo", "ove"];
         assert!(validate_principal("system", &probe_allowed, "--as").is_ok());
@@ -569,6 +633,25 @@ mod tests {
         assert!(server.try_lock().is_err());
         drop(guard);
         assert!(server.try_lock().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rerun_adds_no_second_grant() {
+        let dir = temp_lock_dir("bootstrap");
+        {
+            let (_lock, nexus) = connect(dir.to_str().unwrap()).await.unwrap();
+            bootstrap(&nexus).await.unwrap();
+            bootstrap(&nexus).await.unwrap();
+            for short in ["forge", "cosmo", "ove"] {
+                let grants = nexus
+                    .governance()
+                    .grants_for(DEFAULT_SPACE, &principal_id(short), &[])
+                    .await
+                    .unwrap();
+                assert_eq!(grants.len(), 1, "{short}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

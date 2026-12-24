@@ -11,7 +11,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 PARSERS="$TMP_DIR/parsers.sh"
 : > "$PARSERS"
-for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller; do
+for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller icp_binary_ok; do
   awk -v fn="$fn" '
     $0 ~ ("^" fn "\\(\\)") { in_fn = 1 }
     in_fn { print }
@@ -20,7 +20,7 @@ for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_toke
 done
 # shellcheck disable=SC1090
 . "$PARSERS"
-for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller; do
+for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller icp_binary_ok; do
   declare -F "$fn" >/dev/null || { echo "FAIL: $fn not found in deploy-mainnet.sh" >&2; exit 1; }
 done
 
@@ -115,6 +115,14 @@ check_fail "sole controller block with two controllers refused" verify_sole_cont
 printf 'Controller: %sABC\n' "$FORGE_P" > "$TMP_DIR/status-glued"
 export FAKE_STATUS_FILE="$TMP_DIR/status-glued"
 check_fail "sole controller with glued text refused" verify_sole_controller
+
+# icp_binary_ok: only the binary whose hash is pinned may run.
+printf 'genuine' > "$TMP_DIR/icp-genuine"
+printf 'trojan' > "$TMP_DIR/icp-trojan"
+ICP_CLI_SHA256=$(sha256sum "$TMP_DIR/icp-genuine" | cut -d' ' -f1)
+check_ok "pinned icp binary accepted" icp_binary_ok "$TMP_DIR/icp-genuine"
+check_fail "other icp binary refused" icp_binary_ok "$TMP_DIR/icp-trojan"
+check_fail "missing icp binary refused" icp_binary_ok "$TMP_DIR/icp-absent"
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails fixture check(s) FAILED" >&2

@@ -33,10 +33,28 @@ class WipeGuardTests(unittest.TestCase):
         self.host.write_text(f"#!/bin/sh\ntouch '{self.reached}'\nexit 7\n")
         self.host.chmod(0o755)
 
-    def run_pilot(self):
+    def run_pilot(self, **extra):
         env = {"PATH": os.environ["PATH"], "HOME": str(self.home),
-               "FORGE_NEXUS_HOST": str(self.host), "FORGE_NEXUS_DB": str(self.db)}
+               "FORGE_NEXUS_HOST": str(self.host), "FORGE_NEXUS_DB": str(self.db), **extra}
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_log_override_never_truncates_a_file_that_is_not_a_pilot_log(self):
+        (self.db / MARKER).touch()
+        victim = self.home / "notes" / "api-key.txt"
+        victim.parent.mkdir()
+        victim.write_text("secret\n")
+        self.assertNotEqual(self.run_pilot(FORGE_NEXUS_LOG=str(victim)).returncode, 0)
+        self.assertEqual(victim.read_text(), "secret\n")
+        self.assertFalse(self.reached.exists())
+
+    def test_an_earlier_pilot_log_is_overwritten(self):
+        (self.db / MARKER).touch()
+        log = self.home / "stage" / "pilot.log"
+        log.parent.mkdir()
+        log.write_text("=== wipe + bootstrap ===\nold run\n")
+        self.run_pilot(FORGE_NEXUS_LOG=str(log))
+        self.assertTrue(self.reached.exists())
+        self.assertNotIn("old run", log.read_text())
 
     def test_unmarked_non_empty_directory_is_not_wiped(self):
         self.assertNotEqual(self.run_pilot().returncode, 0)

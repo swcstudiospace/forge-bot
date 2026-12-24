@@ -19,7 +19,9 @@
 #      the handoff commands this script prints. Forge never installs.
 #   3. icp-cli is exactly 1.11.0 (the pinned build whose
 #      --controller semantics were attested; the script exits 4
-#      otherwise, after the balance check and build).
+#      otherwise, after the balance check and build). $ICP_CLI must be
+#      the official x86_64-linux release binary of that version: its
+#      SHA-256 is checked before it is ever run (exit 4).
 #   4. ICP_CONTROLLER_SOLE_VERIFIED=1, attesting that icp-cli
 #      1.11.0's --controller makes Ove the SOLE controller
 #      (replacing, not supplementing, the Forge caller) — verified
@@ -43,7 +45,14 @@ FORGE_PRINCIPAL="6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe
 FORGE_ACCOUNT="1da4e8cb7e5731677fc145d78272c1218dc7dd5cea9e85dd6f449b7dad43e080"
 LEDGER="ryjl3-tyaaa-aaaaa-aaaba-cai"
 ICP_CLI="${ICP_CLI:-$HOME/bin/icp}"
+# `icp` inside icp-cli-x86_64-unknown-linux-gnu.tar.xz of dfinity/icp-cli v1.11.0. Every
+# later check (version, help, canister status) is the binary's own word.
+ICP_CLI_SHA256="602c3be79c0272b41bab413af51d609efaab911490f3b4a671097bffc753a3f1"
 cd "$(dirname "$0")"
+
+icp_binary_ok() {
+  printf '%s  %s\n' "$ICP_CLI_SHA256" "$1" | sha256sum -c --status - 2>/dev/null
+}
 
 # A valid ICP principal is base32(CRC32(blob) || blob): its first 4
 # decoded bytes are the big-endian CRC32 (IEEE) of the rest. Shape
@@ -336,6 +345,11 @@ require_sole_controller() {
   fi
   if [ "$_rc" -ne 0 ]; then abort_unverified_controller; fi
 }
+
+if ! icp_binary_ok "$ICP_CLI"; then
+  echo "REFUSED: $ICP_CLI is not the pinned icp-cli 1.11.0 x86_64-linux release binary (SHA-256 mismatch); not running it." >&2
+  exit 4
+fi
 
 # Restore forge-mainnet as the ambient default on EVERY exit from
 # here on: under set -e a failed identity-principal call or canister
