@@ -1,6 +1,6 @@
 # Plan 04-01 summary
 
-Built as planned. Checked on the Forge server (no AVX2), 23 December 2026 (Sydney):
+Built as planned. Checked on the Wanda server (no AVX2), 23 December 2026 (Sydney):
 
 | Check | Result |
 |---|---|
