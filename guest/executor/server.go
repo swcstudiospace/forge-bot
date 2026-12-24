@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 // Package executor runs what a session's tools ask for inside one work tree (docs/EXECUTOR.md).
 //

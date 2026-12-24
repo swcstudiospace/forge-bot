@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Origin: forge
+# Origin: wanda
 # Phase 3 spike (SPK-02): run Asterinas and Linux guests under Kata on this machine and test them.
 #
 #   spikes/asterinas-guest/run.sh WORK_DIR
@@ -26,20 +26,20 @@ if ! verified; then
   verified || { echo "the Kata release does not match its pinned digest" >&2; exit 1; }
 fi
 
-# The guest runs Forge's own executor tests, as a static binary.
+# The guest runs Wanda's own executor tests, as a static binary.
 (cd "$repo/guest" && CGO_ENABLED=0 go test -c -trimpath -o "$work/image/executor.test" ./executor)
 cp "$here/guest.Dockerfile" "$work/image/Dockerfile"
-docker build -q -t forge-spk02-guest:1 "$work/image"
-docker save -o "$work/guest.tar" forge-spk02-guest:1
+docker build -q -t wanda-spk02-guest:1 "$work/image"
+docker save -o "$work/guest.tar" wanda-spk02-guest:1
 chmod 644 "$work/guest.tar"
-docker build -q -t forge-spk02-host:1 "$here/host"
+docker build -q -t wanda-spk02-host:1 "$here/host"
 
 # Results left by an earlier run must never pass for this one's.
 rm -f "$work/out/results.log"
 # --rm also removes the anonymous volume that holds the guests' containerd state.
-docker run --rm --name forge-spk02 --privileged --network none \
+docker run --rm --name wanda-spk02 --privileged --network none \
   --memory 16g --shm-size 8g --pids-limit 4096 \
-  --tmpfs /run -v /var/lib/forge-kata \
+  --tmpfs /run -v /var/lib/wanda-kata \
   -e "OWNER=$(id -u):$(id -g)" \
   -v "$work:/spike:ro" -v "$work/out:/out" \
-  forge-spk02-host:1
+  wanda-spk02-host:1

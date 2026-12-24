@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 """Erlang/OTP and Elixir at pinned versions, so that a test does not use the host's."""
 
 _OTP_VERSION = "29.1.3"
@@ -6,7 +6,7 @@ _OTP_SHA256 = "1436e790ad4d3d0e8737c3f81010df48460be8bb981b24395ffdb50eb2bdf322"
 _ELIXIR_VERSION = "1.20.5"
 _ELIXIR_SHA256 = "f424d6f0bb710a1d4898f2645d8ad6cab3f5eab8d71848c0dda2579d3a8e8a06"
 
-_BUILD = """# Origin: forge
+_BUILD = """# Origin: wanda
 filegroup(
     name = "files",
     srcs = glob(

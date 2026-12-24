@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 package executor
 
@@ -289,7 +289,7 @@ func requestMark() (string, error) {
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("FORGE_REQUEST=%x", random), nil
+	return fmt.Sprintf("WANDA_REQUEST=%x", random), nil
 }
 
 // killAll ends every process of a command: the group of its leader at once, and then what moved to
