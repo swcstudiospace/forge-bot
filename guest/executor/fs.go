@@ -425,12 +425,13 @@ func keep(staged *os.File, old fs.FileInfo) error {
 func (s *Server) sweep() {
 	// Bounded in time too: it runs before the host is greeted, which the host does not wait long for.
 	left, deadline := maxSwept, time.Now().Add(sweepFor)
-	// What cannot be read is left as it is.
+	// What cannot be read is left as it is, and no permission is changed to reach it.
 	_ = fs.WalkDir(s.root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		switch left--; {
 		case left < 0 || time.Now().After(deadline):
 			return fs.SkipAll
 		case err != nil:
+			log.Printf("staging files under %q are not swept: %v", name, err)
 		case entry.IsDir() && entry.Name() == ".git":
 			return fs.SkipDir
 		case entry.Type().IsRegular() && stagingName.MatchString(entry.Name()):

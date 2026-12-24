@@ -331,6 +331,10 @@ token_file=$state/guests.env
 token=
 # Read, not sourced: the file is the host account's, and this runs as root.
 [[ ! -s $token_file ]] || token=$(sed -n 's/^WANDA_NOMAD_TOKEN=//p' "$token_file")
+# A token that Nomad no longer takes is replaced. It reaches curl through a pipe, not its arguments.
+[[ -z $token ]] ||
+  api -H @<(printf 'X-Nomad-Token: %s\n' "$token") "$NOMAD_ADDR/v1/acl/token/self" >/dev/null 2>&1 ||
+  token=
 [[ -n $token ]] || token=$(nomad acl token create -name=wanda-host -policy=wanda-host -json |
   python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])')
 (
