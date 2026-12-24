@@ -18,6 +18,7 @@ Usage: recall_harness.py [--url http://127.0.0.1:8094] [--key-file PATH]
 Exit 0 on PASS, 1 on FAIL.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -199,7 +200,8 @@ def kip(url: str, key: str, command: str) -> dict:
         with opener.open(req, timeout=15) as resp:
             return json.loads(resp.read())
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-            OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError,
+            http.client.HTTPException) as e:
         raise RuntimeError(f"/kip request failed: {e}") from e
 
 

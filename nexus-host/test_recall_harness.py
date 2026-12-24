@@ -3,6 +3,7 @@
 
 Run: python3 -m unittest test_recall_harness -v   (from nexus-host/)
 """
+import http.client
 import unittest
 import urllib.error
 import urllib.request
@@ -109,6 +110,26 @@ class KipErrorTests(unittest.TestCase):
             self.assertEqual(called_url, "http://127.0.0.1:8094/kip")
             with self.assertRaises(RuntimeError):
                 rh.kip("http://127.0.0.1:8094", "bad\r\nkey", "FIND(?p.id) WHERE {}")
+
+    def test_malformed_http_becomes_runtime_error(self):
+        # F-118: http.client.HTTPException (BadStatusLine from
+        # opener.open, IncompleteRead from resp.read) is neither
+        # URLError/OSError/ValueError; kip() must wrap it as
+        # RuntimeError so main() reports FAIL, not a traceback.
+        patcher, op = self._opener()
+        op.open.side_effect = http.client.BadStatusLine("garbage")
+        with patcher:
+            with self.assertRaises(RuntimeError):
+                rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
+        resp = mock.MagicMock()
+        resp.read.side_effect = http.client.IncompleteRead(b"partial")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        patcher, op = self._opener()
+        op.open.return_value = resp
+        with patcher:
+            with self.assertRaises(RuntimeError):
+                rh.kip("http://127.0.0.1:8094", "k", "FIND(?p.id) WHERE {}")
 
     def test_redirect_handler_never_follows(self):
         h = rh._NoRedirectHandler()

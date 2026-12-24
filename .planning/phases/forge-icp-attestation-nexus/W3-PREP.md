@@ -1,8 +1,10 @@
 # W3 — Mainnet attestation deployment: PREP RECORD (prepared 2026-12-25)
 
 Status: **prepared up to the owner switch.** Everything automatable is
-done and verified; the two remaining inputs are Ove's alone (D1 funding
-transfer + his principal for D3 sole control).
+done and verified; the remaining inputs/acts are Ove's alone (D1 funding
+transfer + his principal for D3 sole control, plus — unless he supplies
+an `OVE_IDENTITY` for the script to install as him — installing the wasm
+himself from the script's handoff commands; see THE SWITCH).
 
 ## Forge's mainnet identity (created this wave)
 
@@ -49,8 +51,12 @@ safe (funds unspent), never silently.
 - `attestation/deploy-mainnet.sh` (this repo): refuses unless
   OVE_PRINCIPAL is set and the ledger balance ≥ 3 ICP; creates the
   canister with `--with-icp 2` (CMC conversion inside icp-cli),
-  `--controller $OVE_PRINCIPAL` as the ONLY controller (D3), installs
-  the W1 wasm, smoke-tests `count()` + `log_root()`.
+  `--controller $OVE_PRINCIPAL` as the ONLY controller (D3). Only when
+  `OVE_IDENTITY` is set (an icp-cli identity for Ove, pre-verified to
+  match `OVE_PRINCIPAL`) does it then install the W1 wasm and smoke-test
+  `count()` + `log_root()`; with `OVE_IDENTITY` unset it creates and
+  sole-controller-verifies the canister, exits 0 printing handoff
+  commands, and Ove installs the wasm and smoke-tests himself.
 - Cycles budget (design-note estimates): creation ≈ 100B cycles fee +
   initial funding 2T cycles ≈ 2 ICP converted; running cost at
   attestation volumes is single-digit dollars/year. Recommended
@@ -69,8 +75,19 @@ safe (funds unspent), never silently.
    in icp-cli 1.11.0's docs/source that `--controller` is the SOLE
    controller (replacing, not supplementing, the Forge caller);
    the script exits 4 without this attestation.
+5. Install path — either Ove provides an icp-cli identity holding his
+   key as **`OVE_IDENTITY=<name>`** (pre-verified against
+   `OVE_PRINCIPAL` before any spend), and the coordinator's
+   `deploy-mainnet.sh` run installs the W1 wasm and smoke-tests it
+   in the same run; **or** `OVE_IDENTITY` stays unset, the script only
+   creates + sole-controller-verifies the canister and exits 0 with
+   handoff commands, and Ove then installs the wasm himself from his
+   own custody (the printed `icp canister install ... --mode install`
+   command) and smoke-tests `count()` + `log_root()`.
 
-On both landing, the coordinator runs `deploy-mainnet.sh`, receipts
-the mainnet verification drill, and the 30-day shadow pilot clock
-(D4) starts. Attestation remains witness-only until Ove's separate
+On both landing, the coordinator runs `deploy-mainnet.sh`; once the
+wasm is installed and smoke-tested (by the script under step 5's first
+branch, or by Ove under its second), the coordinator receipts the
+mainnet verification drill, and the 30-day shadow pilot clock (D4)
+starts. Attestation remains witness-only until Ove's separate
 D4 graduation decision after the pilot.

@@ -3,7 +3,7 @@
 # (principal_crc_ok, ledger e8s, icp-cli version token, canister-id
 # extraction). Extracts the parser functions verbatim from
 # deploy-mainnet.sh; needs no icp-cli and no network.
-# Run: attestation/test-deploy-parsers.sh   (chmod +x when committing)
+# Run: bash attestation/test-deploy-parsers.sh
 set -u
 cd "$(dirname "$0")"
 TMP_DIR=$(mktemp -d)
