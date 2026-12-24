@@ -46,10 +46,15 @@ disabled_plugins = ["io.containerd.grpc.v1.cri", "io.containerd.cri.v1.images", 
   address = "$sock.ttrpc"
 CONFIG
 PATH=/opt/kata/bin:$PATH containerd --config "$lib/etc/containerd.toml" >/out/containerd.log 2>&1 &
+ready=0
 for _ in $(seq 50); do
-  ctr_ version >/dev/null 2>&1 && break
+  if ctr_ version >/dev/null 2>&1; then ready=1; break; fi
   sleep 0.2
 done
+if [[ $ready -eq 0 ]]; then
+  record 1 "containerd did not come up after 50 tries"
+  exit "$failed"
+fi
 ctr_ images import /spike/guest.tar >/dev/null
 
 qemus() { pgrep -fc 'qemu.*sandbox-forge-' || true; }
