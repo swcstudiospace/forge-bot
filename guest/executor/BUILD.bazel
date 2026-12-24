@@ -26,3 +26,15 @@ go_test(
     data = glob(["*.go"]) + ["//guest:main.go"],
     embed = [":executor"],
 )
+
+# The tests of behaviour again, under the race detector. It slows them, hence the larger size.
+go_test(
+    name = "executor_race_test",
+    size = "medium",
+    srcs = [
+        "server_test.go",
+        "tools_test.go",
+    ],
+    embed = [":executor"],
+    race = "on",
+)

@@ -1,5 +1,12 @@
 # Origin: forge
-load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_go//go:def.bzl", "go_binary", "nogo")
+
+# The analyzers that MODULE.bazel registers for the build.
+nogo(
+    name = "vet",
+    vet = True,
+    visibility = ["//visibility:public"],
+)
 
 # For the format check.
 exports_files(
