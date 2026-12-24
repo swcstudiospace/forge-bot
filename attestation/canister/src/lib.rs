@@ -332,11 +332,25 @@ fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
 /// `MAX_TOTAL_ATTESTATIONS`; reviewer totals are far below 2^31.
 const DEDUP_COUNTED_FLAG: u64 = 1 << 63;
 
+/// F-21: packing truncates, so reject indices/totals that would wrap
+/// instead of silently aliasing a different entry on a dedup hit.
+fn dedup_packable(log_index: u64, counted_total: u64) -> bool {
+    log_index < (1u64 << 32) && counted_total < (1u64 << 31)
+}
+
 fn dedup_packed_value(log_index: u64, counted_total: u64) -> u64 {
+    assert!(
+        dedup_packable(log_index, counted_total),
+        "dedup index/total overflow packing"
+    );
     DEDUP_COUNTED_FLAG | ((counted_total & 0x7FFF_FFFF) << 32) | (log_index & 0xFFFF_FFFF)
 }
 
 fn dedup_promise_value(log_index: u64, counted_total: u64) -> u64 {
+    assert!(
+        dedup_packable(log_index, counted_total),
+        "dedup index/total overflow packing"
+    );
     ((counted_total & 0x7FFF_FFFF) << 32) | (log_index & 0xFFFF_FFFF)
 }
 
@@ -458,6 +472,16 @@ thread_local! {
         )
     );
 
+    /// F-16: controllers authorized to manage the allowlist, fixed at
+    /// init from the deployer's explicit argument — never learned from a
+    /// `canister_status` query response (a single replica can serve a
+    /// forged query answer naming an arbitrary caller as controller).
+    static CONTROLLERS: RefCell<StableBTreeMap<String, bool, Memory>> = RefCell::new(
+        StableBTreeMap::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(7)))
+        )
+    );
+
     /// F-10: checkpoint anchor for bounded validation — 8-byte BE next
     /// unverified index followed by the 32-byte chain root after the
     /// last checkpoint-validated entry (genesis anchor initially).
@@ -555,6 +579,20 @@ fn store_checkpoint(next: u64, root: [u8; 32]) {
 /// closed) at the first missing/broken entry.
 fn advance_checkpoint(up_to: u64) {
     let (mut next, mut root) = checkpoint_anchor();
+    // F-14: never trust a persisted anchor blindly — its predecessor
+    // entry must recompute to the anchor root (genesis: zero root).
+    if next == 0 {
+        if root != genesis_root() {
+            return;
+        }
+    } else {
+        let prev_ok = LOG.with(|l| l.borrow().get(&(next - 1))).is_some_and(|e| {
+            e.log_index == next - 1 && recomputed_entry_root(&e) == Some(root)
+        });
+        if !prev_ok {
+            return;
+        }
+    }
     let start = (next, root);
     let mut steps = 0u64;
     while next <= up_to && steps < MAX_SCAN_PER_CALL {
@@ -573,7 +611,11 @@ fn advance_checkpoint(up_to: u64) {
             None => break,
         }
     }
-    if (next, root) != start {
+    // F-14: a checkpoint that reaches `up_to` must also land on the
+    // persisted chain ROOT; partial-window advances (already
+    // recompute-linked from the verified anchor) may be stored.
+    let reached = next == up_to.saturating_add(1);
+    if (next, root) != start && (!reached || root == current_root()) {
         store_checkpoint(next, root);
     }
 }
@@ -603,15 +645,38 @@ fn valid_from_anchor(
         return true;
     }
     if idx < anchor_next {
-        if idx == anchor_next.saturating_sub(1) {
-            return recomputed_entry_root(entry) == Some(anchor_root);
+        // F-14: walk every successor to the anchor and require the
+        // recomputed chain to land exactly on the certified anchor
+        // root — a tampered older entry paired with a tampered
+        // successor cannot satisfy this (bounded to one window).
+        if anchor_next - idx > MAX_SCAN_PER_CALL {
+            return false;
         }
-        let Some(succ) = get_entry(idx + 1) else {
+        let Some(mut root) = recomputed_entry_root(entry) else {
             return false;
         };
-        return succ.log_index == idx + 1
-            && succ.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
-            && stored_entry_self_valid(idx + 1, &succ);
+        for i in (idx + 1)..anchor_next {
+            let Some(succ) = get_entry(i) else {
+                return false;
+            };
+            if succ.log_index != i {
+                return false;
+            }
+            match recompute_entry(&succ, &root) {
+                Some(r) => root = r,
+                None => return false,
+            }
+        }
+        return root == anchor_root;
+    }
+    // F-14: tie the anchor root to its stored predecessor entry.
+    if anchor_next > 0 {
+        let Some(a) = get_entry(anchor_next - 1) else {
+            return false;
+        };
+        if a.log_index != anchor_next - 1 || recomputed_entry_root(&a) != Some(anchor_root) {
+            return false;
+        }
     }
     if idx - anchor_next >= MAX_SCAN_PER_CALL {
         return false;
@@ -683,8 +748,20 @@ fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
 /// earlier valid entries. `None` means either the log is empty / no
 /// valid entry exists in the window; callers distinguish an exhaustive
 /// scan (tip within one window of genesis) from an inconclusive one.
+/// F-21: LOG tip skipping sentinel/corrupt records (key or value
+/// `u64::MAX`), so a corrupt tip cannot poison reconcile/packing.
+fn log_tip() -> Option<u64> {
+    LOG.with(|l| {
+        l.borrow()
+            .iter()
+            .rev()
+            .find(|(k, v)| *k != u64::MAX && v.log_index == *k)
+            .map(|(k, _)| k)
+    })
+}
+
 fn last_valid_entry() -> Option<(u64, Attestation)> {
-    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k))?;
+    let tip = log_tip()?;
     // F-10: advance the checkpoint toward the tip (bounded window) so
     // the scan below validates against the anchor, not genesis.
     advance_checkpoint(tip);
@@ -692,6 +769,7 @@ fn last_valid_entry() -> Option<(u64, Attestation)> {
     // self-valid tip needs no further validation.
     if let Some(tip_entry) = LOG.with(|l| l.borrow().get(&tip)) {
         if stored_entry_self_valid(tip, &tip_entry)
+            && is_valid_stored_entry(tip, &tip_entry)
             && COUNT.with(|c| *c.borrow().get()) == tip.saturating_add(1)
             && recomputed_entry_root(&tip_entry) == Some(current_root())
         {
@@ -742,7 +820,7 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     // log) leaves COUNT/ROOT untouched rather than resetting them from
     // an unbounded walk — the next calls advance the checkpoint and
     // retry, and `attest` fails closed on a broken predecessor.
-    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
+    let tip = log_tip();
     let last_valid = last_valid_entry();
     let exhaustive = tip.is_none() || tip.is_some_and(|t| t < MAX_SCAN_PER_CALL);
     if last_valid.is_none() && !exhaustive {
@@ -896,15 +974,23 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     // the next attest overwrite it). The anchor is the recomputed
     // predecessor root when available, else the persisted ROOT.
     let stored_count = COUNT.with(|c| *c.borrow().get());
-    let tip_index: Option<u64> =
-        LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
+    let tip_index = log_tip();
     let log_index = match tip_index {
         // Reuse reconcile's last-valid scan instead of re-walking to genesis.
         Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => {
             stored_count.max(tip.saturating_add(1))
         }
-        _ => stored_count,
+        // F-20: tip exists but reconcile is inconclusive/mismatched —
+        // never fork from stored_count/prev_hash alone; fail closed.
+        Some(tip) => panic!(
+            "attest: predecessor chain broken or reconcile inconclusive at tip {tip}; refusing to append"
+        ),
+        None => stored_count,
     };
+    // F-21: reject before any write if the index would wrap dedup packing.
+    if !dedup_packable(log_index, reviewer_count + 1) {
+        panic!("attest: log index {log_index} overflows dedup packing");
+    }
     let prev_root = if log_index == 0 {
         genesis_root()
     } else {
@@ -967,25 +1053,44 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     log_index
 }
 
-/// F-71: true iff the caller is a canister controller (per management
-/// canister `canister_status`); fails closed on any error.
-async fn caller_is_controller() -> bool {
-    let caller = canonical_principal(&ic_cdk::caller().to_text());
-    match ic_cdk::api::management_canister::main::canister_status().await {
-        Ok(status) => status
-            .settings
-            .controllers
-            .iter()
-            .any(|c| canonical_principal(&c.to_text()) == caller),
+/// F-16: install-time controller list (canonical principal text).
+/// This is the ONLY source of controller authority: a
+/// `canister_status` query answer is served by a single replica and
+/// must never be able to make an arbitrary caller a controller.
+#[ic_cdk::init]
+fn init(controllers: Vec<Principal>) {
+    for c in controllers {
+        if c != Principal::anonymous() {
+            CONTROLLERS.with(|m| {
+                let _ = m.borrow_mut().insert(c.to_text(), true);
+            });
+        }
+    }
+}
+
+/// F-16: controller gate — caller must be an authenticated
+/// (non-anonymous, parseable) principal AND on the stored list.
+pub fn controller_gate_allows(caller: &str, is_listed: bool) -> bool {
+    match Principal::from_text(caller) {
+        Ok(p) => p != Principal::anonymous() && is_listed,
         Err(_) => false,
     }
 }
 
-/// F-71: controller-only allowlist management. `allowed=true` lists the
-/// reviewer (activating the gate for everyone else); `false` delists.
+fn caller_is_controller() -> bool {
+    let caller = ic_cdk::caller().to_text();
+    let (is_listed, _) = CONTROLLERS.with(|m| {
+        let m = m.borrow();
+        (m.get(&canonical_principal(&caller)).unwrap_or(false), ())
+    });
+    controller_gate_allows(&caller, is_listed)
+}
+
+/// F-71/F-16: controller-only allowlist management. `allowed=true` lists
+/// the reviewer (activating the gate for everyone else); `false` delists.
 #[ic_cdk::update]
-pub async fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
-    if !caller_is_controller().await {
+pub fn set_reviewer_allowed(reviewer_principal: String, allowed: bool) -> bool {
+    if !caller_is_controller() {
         panic!("set_reviewer_allowed: caller is not a canister controller");
     }
     let principal = canonical_principal(&reviewer_principal);
@@ -1177,6 +1282,12 @@ fn prev_root_for(log_index: u64) -> Option<[u8; 32]> {
     }
     let prev = get_attestation(log_index - 1)?;
     if prev.log_index != log_index - 1 {
+        return None;
+    }
+    // F-15: the predecessor must itself be checkpoint-anchored valid;
+    // recomputing from its own `prev_hash` alone would let a forked
+    // suffix starting at any index anchor a window.
+    if !is_valid_stored_entry(log_index - 1, &prev) {
         return None;
     }
     // F-7: anchor to the predecessor's stored entry_hash, requiring the
@@ -1708,6 +1819,21 @@ mod tests {
         let mut tampered = entries[2].clone();
         tampered.score = "5/5".to_string();
         assert!(!valid_from_anchor(2, &tampered, 4, root_of(&entries[3]), at));
+        // F-14: tampered entry + tampered successor (prev_hash retargeted
+        // to the tampered hash) still cannot reach the anchor root.
+        let bad2 = record_at(2, 999, root_of(&entries[1]));
+        let bad3 = record_at(3, 1000, root_of(&bad2));
+        let stored2: std::collections::HashMap<u64, Attestation> =
+            [(2u64, bad2.clone()), (3u64, bad3.clone())].into_iter().collect();
+        assert!(!valid_from_anchor(2, &bad2, 4, root_of(&entries[3]), |i| stored2.get(&i).cloned()));
+        // F-16/F-21: anonymous/unparseable callers are never controllers;
+        // dedup packing rejects wrapping indices/totals.
+        assert!(!controller_gate_allows("2vxsx-fae", true));
+        assert!(!controller_gate_allows("not-a-principal", true));
+        assert!(controller_gate_allows("aaaaa-aa", true));
+        assert!(!dedup_packable(1u64 << 32, 1));
+        assert!(!dedup_packable(1, 1u64 << 31));
+        assert!(dedup_packable((1u64 << 32) - 1, (1u64 << 31) - 1));
     }
 
     #[test]

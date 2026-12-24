@@ -159,18 +159,27 @@ fn classify_delivery_error(msg: &str) -> FailureKind {
     // can be fixed (allowlist) so they stay transient but still burn
     // attempts below, quarantining after MAX_DELIVERY_ATTEMPTS.
     let m = msg.to_ascii_lowercase();
-    // F-11: "caller is not the reviewer" is a transient identity
-    // mismatch (wrong/rotated delivery identity), fixable by retrying
-    // with the right identity — never permanent/quarantining.
-    if m.contains("quota")
-        || m.contains("global attestation cap")
-        || m.contains("global cap")
-        || m.contains("cap reached")
-        || m.contains("invalid input")
-        || m.contains("invalid reviewer")
-        || m.contains("encoded record exceeds")
-        || m.contains("record exceeds")
+    // F-18: never quarantine on bare substrings — replica/network text
+    // can contain "quota"/"cap" transiently, and ic-agent wrapping can
+    // surround (but not rewrite) the canister trap text. Permanent only
+    // for the canister's own anchored `attest: <trap>` payloads, which
+    // survive wrapping verbatim in the canister-error message.
+    // F-11: identity mismatch / allowlist / broken-predecessor traps are
+    // transient and fixable by retrying with the cause fixed.
+    if m.contains("caller is not the reviewer")
+        || m.contains("reviewer is not on the allowlist")
+        || m.contains("predecessor chain broken")
+        || m.contains("dedup entry")
     {
+        return FailureKind::Transient;
+    }
+    let permanent_traps = [
+        "attest: reviewer quota exceeded",
+        "attest: global attestation cap reached",
+        "attest: invalid input",
+        "attest: encoded record exceeds",
+    ];
+    if permanent_traps.iter().any(|p| m.contains(p)) {
         FailureKind::Permanent
     } else {
         FailureKind::Transient
@@ -353,6 +362,21 @@ impl Drop for OutboxLock {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.heartbeat.take() {
             let _ = h.join();
+        }
+        // F-17: if the path no longer names our inode/token, it belongs
+        // to a successor — never rename it away or strand it in trash.
+        let ours_now = std::fs::read_to_string(&self.path)
+            .map(|c| c.trim() == self.token)
+            .unwrap_or(false)
+            && std::fs::metadata(&self.path)
+                .map(|m| {
+                    let own = self.file.lock().unwrap().metadata();
+                    own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if !ours_now {
+            return;
         }
         // Atomically claim the path by rename, verify token+inode on the
         // claimed file, and only then unlink it; a successor's lock is
@@ -584,12 +608,13 @@ impl Drop for WriteFence {
 }
 
 fn write_entries(data_dir: &Path, entries: &[OutboxEntry], lock: &OutboxLock) -> Result<()> {
-    lock.assert_held()?;
     std::fs::create_dir_all(data_dir)?;
-    // F-19: acquire the fence BEFORE creating the tmp file, so a busy
-    // fence (120s bail) or a failed assert_held leaks no tmp file.
-    // F-88: hold the fence across assert+rename (atomic vs. writers).
+    // F-17/F-19/F-88: take the persistent-inode flock BEFORE any
+    // assert_held and hold it across assert+tmp-write+rename, so no
+    // check-then-rename window exists for a suspended stale holder to
+    // overwrite a successor's snapshot (and no tmp leaks on bail).
     let _fence = WriteFence::acquire(data_dir)?;
+    lock.assert_held()?;
     let tmp = data_dir.join(format!("outbox.jsonl.tmp.{}", lock_token()));
     let result = (|| -> Result<()> {
         lock.assert_held()?;
@@ -682,6 +707,20 @@ impl Drop for SpillLock {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.heartbeat.take() {
             let _ = h.join();
+        }
+        // F-17: successor's lock at the path is never renamed away.
+        let ours_now = std::fs::read_to_string(&self.path)
+            .map(|c| c.trim() == self.token)
+            .unwrap_or(false)
+            && std::fs::metadata(&self.path)
+                .map(|m| {
+                    let own = self.file.lock().unwrap().metadata();
+                    own.map(|o| (m.dev(), m.ino()) == (o.dev(), o.ino()))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if !ours_now {
+            return;
         }
         // F-80: atomic rename-claim + token+inode verify; restore via
         // hard-link (never overwrite) a successor's lock.
@@ -1071,18 +1110,12 @@ fn is_local_url(url: &str) -> bool {
 }
 
 fn trusts_root_key_fetch(url: &str, allow_local_replica: bool) -> bool {
-    // F-40: loopback root-key fetch also requires the explicit opt-in, so
-    // an accidentally forwarded http://127.0.0.1 in prod cannot fake acks.
-    if !allow_local_replica {
-        return false;
-    }
-    if is_local_url(url) {
-        return true;
-    }
-    match url_host(url) {
-        Some(h) => !h.is_empty() && !h.contains('.') && !h.contains(':'),
-        None => false,
-    }
+    // F-40/F-23: loopback root-key fetch requires the explicit opt-in,
+    // and ONLY loopback is ever trusted — a dotless single-label host
+    // (replica/intranet) is impersonable via DNS/search domains, so
+    // `--allow-local-replica` must not fetch a root key from it over
+    // plain http (ic-agent would then trust that key for all replies).
+    allow_local_replica && is_local_url(url)
 }
 
 /// F-61/F-10: verify `index` by walking bounded `verify_attestation_range`
@@ -1326,14 +1359,13 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(e) => {
-                            // F-89: transient — no attempt burned, but stop to preserve order.
+                            // F-19: decode failure may be a transient
+                            // malformed replica response or a version
+                            // mismatch affecting all entries — never
+                            // quarantine (the verdict may already be
+                            // attested; canister dedup makes retry safe).
                             failed += 1;
-                            // F-36: a candid decode error never contains the
-                            // permanent-trap substrings, so string classification
-                            // would leave it transient forever at the queue head.
-                            // A successful attest returning undecodable bytes is
-                            // a protocol mismatch for this entry: quarantine it.
-                            let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Permanent);
+                            let quarantined = record_delivery_failure(&mut entries[idx], FailureKind::Transient);
                             eprintln!("flush: seq={seq} decode failed ({e}); attempts={} quarantined={quarantined}, stopping to preserve order (F-41)", entries[idx].attempts);
                             if quarantined {
                                 continue;
@@ -1573,7 +1605,8 @@ mod tests {
             assert!(!trusts_root_key_fetch(u, false), "no trust by default: {u}");
         }
         assert!(!trusts_root_key_fetch("http://127.0.0.1:8000/", false), "F-40 loopback needs opt-in");
-        assert!(trusts_root_key_fetch("http://replica:8000/", true));
+        assert!(!trusts_root_key_fetch("http://replica:8000/", true), "F-23: single-label hosts never trusted");
+        assert!(!trusts_root_key_fetch("http://intranet:8000/", true), "F-23: single-label hosts never trusted");
         assert!(trusts_root_key_fetch("http://127.0.0.1:8000/", true));
         assert!(!trusts_root_key_fetch("http://localhost.evil.example/", true));
         assert_eq!(
