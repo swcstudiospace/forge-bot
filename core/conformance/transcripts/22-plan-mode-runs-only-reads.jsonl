@@ -1,0 +1,19 @@
+# SPEC 7: plan mode is an allow-list. Only reads run, whatever the host declared for the rest,
+# and nothing is asked about.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read"},{"name":"write","class":"write","decision":"allow"},{"name":"patch","class":"write"},{"name":"shell","class":"execute"},{"name":"send","class":"external"},{"name":"post","class":"external","decision":"allow"}],"max_model_calls":8,"mode":"plan"}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"follow_up","source":"operator","content":"text"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"follow_up","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"r","name":"read","args":{"path":"a"}},{"id":"w","name":"write","args":{}},{"id":"s","name":"shell","args":{}},{"id":"x","name":"post","args":{}}]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"r","name":"read","args":{"path":"a"}},{"id":"w","name":"write","args":{}},{"id":"s","name":"shell","args":{}},{"id":"x","name":"post","args":{}}]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"r","name":"read","args":{"path":"a"}}]}}}
+{"in":{"type":"tool.result","body":{"id":"r","ok":true,"content":""}}}
+{"out":{"type":"journal.append","body":{"n":2,"rows":[{"row":"result","id":"r","name":"read","status":"ok"},{"row":"result","id":"w","name":"write","status":"not_executed","why":"denied"},{"row":"result","id":"s","name":"shell","status":"not_executed","why":"denied"},{"row":"result","id":"x","name":"post","status":"not_executed","why":"denied"}]}}}
+{"in":{"type":"journal.ack","body":{"n":2}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":3,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":3}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

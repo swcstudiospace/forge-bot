@@ -291,6 +291,11 @@ defmodule Forge.Executor.Guest.Files do
 
       {:error, :not_found} ->
         {:error, "old is not in the file"}
+
+      {:error, :too_costly} ->
+        {:error,
+         "old is made of lines that are in too many places to look for; edit these lines by " <>
+           "number, or give old with a line that is rarer"}
     end
   end
 

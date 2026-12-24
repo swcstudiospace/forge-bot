@@ -14,6 +14,7 @@ defmodule Forge.Projection do
             turns: 0,
             messages: [],
             held: false,
+            mode: "work",
             suspended: false,
             gave_up: false,
             failures: 0,
@@ -40,6 +41,7 @@ defmodule Forge.Projection do
           turns: non_neg_integer(),
           messages: [map()],
           held: boolean(),
+          mode: String.t(),
           suspended: boolean(),
           gave_up: boolean(),
           failures: non_neg_integer(),
@@ -233,6 +235,10 @@ defmodule Forge.Projection do
   defp entry(state, %{"kind" => "stable"}), do: %{state | failures: 0}
   defp entry(state, %{"kind" => "gave_up"}), do: %{state | gave_up: true}
   defp entry(state, %{"kind" => "revived"}), do: %{state | gave_up: false, failures: 0}
+
+  defp entry(state, %{"kind" => "mode", "mode" => mode}) when mode in ["work", "plan"],
+    do: %{state | mode: mode}
+
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
 

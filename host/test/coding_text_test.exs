@@ -119,6 +119,14 @@ defmodule Forge.CodingTextTest do
     big = List.duplicate("x", 20_000)
     assert Text.find(big, String.duplicate("x\n", 900) <> "y") == {:error, :not_found}
     assert Text.find(big, "x\nx") == {:error, :ambiguous}
+    # A search whose rarest line is still everywhere is refused, not run.
+    assert Text.find(big, String.duplicate("x\n", 500)) == {:error, :too_costly}
+    # One rare line among many common ones is enough to place a long text.
+    held = List.duplicate("x", 30_000) ++ ["y"] ++ List.duplicate("x", 30_000)
+    wanted = String.duplicate("x\n", 400) <> "y\n" <> String.duplicate("x\n", 400)
+    assert {:ok, 29_600, 801, _fit} = Text.find(held, wanted)
+    # The rare line may be indented by a shift that the rest shares.
+    assert {:ok, 1, 2, _fit} = Text.find(["b", "  }", "  rare", "}"], "}\nrare")
 
     # The indentation has to be the same for every line.
     assert Text.find(["  a", "    b"], "a\nb") == {:error, :not_found}

@@ -3,10 +3,10 @@ gsd_state_version: '1.0'
 status: executing
 progress:
   total_phases: 25
-  completed_phases: 5
-  total_plans: 5
-  completed_plans: 5
-  percent: 20
+  completed_phases: 7
+  total_plans: 7
+  completed_plans: 7
+  percent: 28
 ---
 
 # Project State
@@ -16,16 +16,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-22)
 
 **Core value:** A session given to Forge is carried through to the end, on its own machine, surviving any crash without losing or repeating work.
-**Current focus:** Phase 9
+**Current focus:** Phase 10
 
 ## Current Position
 
-Phase: 9 of 25 (Policy and approvals)
+Phase: 10 of 25 (Forge's own machine)
 Plan: none yet
-Status: Ready to plan
-Last activity: 2026-12-24 — phase 8: the coding tools, edits by line and background jobs
+Status: Waits on phase 3 and the owner's permission to install
+Last activity: 2026-12-24 — phase 9: the policy, plan mode and questions
 
-Progress: [██░░░░░░░░] 24%
+Progress: [███░░░░░░░] 28%
 
 ## Accumulated Context
 
@@ -43,5 +43,5 @@ See PROJECT.md Key Decisions.
 ## Session Continuity
 
 Last session: 2026-12-24
-Stopped at: phase 8 complete; phase 9 not planned
+Stopped at: phase 9 complete; phase 10 not planned
 Resume file: None

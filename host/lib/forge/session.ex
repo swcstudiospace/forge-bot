@@ -13,11 +13,12 @@ defmodule Forge.Session do
 
   use GenServer, restart: :temporary
 
-  alias Forge.{Core, Journal, Lease, Projection}
+  alias Forge.{Clarify, Core, Journal, Lease, Policy, Projection}
 
   require Logger
 
   @tool_fields ~w(name class decision interruptible ends_turn required)
+  @clarify "clarify"
   # The core holds at most this many inputs. The rest wait here.
   @core_queue 256
   @max_calls 128
@@ -96,6 +97,17 @@ defmodule Forge.Session do
     # What was running is killed first, so that nothing goes on after the turn is cancelled.
     state = state |> stop_tasks() |> drive([{"cancel", %{}}]) |> settle()
     {:reply, :ok, state}
+  end
+
+  def handle_call({:mode, mode}, _from, %{projection: %{mode: mode}} = state),
+    do: {:reply, :ok, state}
+
+  # Durable before it holds, so that a session that dies comes back in the same mode.
+  def handle_call({:mode, mode}, _from, state) do
+    state = commit(state, [%{"kind" => "mode", "mode" => mode}])
+    state = drive(state, [{"mode", %{"mode" => mode}}])
+    state = if mode == "plan", do: refuse_approvals(state), else: state
+    {:reply, :ok, settle(state)}
   end
 
   def handle_call(:suspend, _from, state),
@@ -199,8 +211,12 @@ defmodule Forge.Session do
     {:ok, core} = Core.open(state.config.core, turn.run_id)
 
     open = %{
-      # What the core takes of a tool. The rest is for the model.
-      "tools" => Enum.map(state.config.tools, &Map.take(&1, @tool_fields)),
+      # What the core takes of a tool, as the operator's rules have it. The rest is for the model.
+      "tools" =>
+        state.config.tools
+        |> Policy.apply_to(state.config.policy)
+        |> Enum.map(&Map.take(&1, @tool_fields)),
+      "mode" => state.projection.mode,
       # A turn that is taken up again keeps its limit, but may always answer once.
       "max_model_calls" => max(state.config.max_model_calls - turn.replies, 1),
       "hooks" => state.config.hook_points,
@@ -294,29 +310,18 @@ defmodule Forge.Session do
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
-    %{executor: {executor, opts}} = state.config
     # Durable before anything runs: after a crash these calls are never run again.
     state = commit(state, Enum.map(calls, &%{"kind" => "started", "id" => &1["id"]}))
-
-    state =
-      Enum.reduce(calls, state, fn call, state ->
-        request = call |> request() |> Map.put(:session, state.id) |> with_context(state)
-        session = self()
-
-        emit = fn output ->
-          send(session, {:forge_output, self(), output})
-          :ok
-        end
-
-        start_task(state, :tool, call["id"], fn -> executor.run(request, emit, opts) end)
-      end)
-
-    {state, []}
+    {Enum.reduce(calls, state, &execute/2), []}
   end
 
   defp effect("tool.interrupt", %{"id" => id}, state) do
     for {_ref, {:tool, ^id, task}} <- state.tasks, do: send(task.pid, {:forge_interrupt, id})
-    {state, []}
+
+    case Enum.find(state.tasks, &match?({_ref, {:question, ^id, _task}}, &1)) do
+      nil -> {state, []}
+      {ref, {:question, _id, task}} -> set_aside(state, ref, id, task)
+    end
   end
 
   defp effect("approval.request", call, state) do
@@ -344,6 +349,62 @@ defmodule Forge.Session do
 
   defp effect("error", %{"reason" => reason}, _state), do: exit({:core_refused, reason})
   defp effect("event.emit", _body, state), do: {state, []}
+
+  # `clarify` is the host's own tool: the operator answers it, and the executor never sees it.
+  defp execute(%{"name" => @clarify} = call, state) do
+    request = request(call)
+    session = state.id
+    questioner = state.config.questioner
+    start_task(state, :question, call["id"], fn -> Clarify.run(request, session, questioner) end)
+  end
+
+  defp execute(call, %{config: %{executor: {executor, opts}}} = state) do
+    request = call |> request() |> Map.put(:session, state.id) |> with_context(state)
+    session = self()
+
+    emit = fn output ->
+      send(session, {:forge_output, self(), output})
+      :ok
+    end
+
+    start_task(state, :tool, call["id"], fn -> executor.run(request, emit, opts) end)
+  end
+
+  # A question is a pure wait, which steering ends. An answer that came first is kept.
+  defp set_aside(state, ref, id, task) do
+    result =
+      case Task.shutdown(task, :brutal_kill) do
+        {:ok, result} -> result
+        _unanswered -> {:error, "set aside: a new message arrived before an answer"}
+      end
+
+    answered(%{state | tasks: Map.delete(state.tasks, ref)}, id, result)
+  end
+
+  # Plan mode refuses what only an approval would have let run.
+  defp refuse_approvals(state) do
+    reading = for %{"name" => name, "class" => "read"} <- state.config.tools, do: name
+
+    state.tasks
+    |> Enum.filter(fn
+      {_ref, {:approval, id, _task}} -> called(state, id) not in reading
+      _other -> false
+    end)
+    |> Enum.reduce(state, fn {ref, {:approval, id, task}}, state ->
+      # An earlier refusal may have ended the turn, and the rest with it.
+      if is_map_key(state.tasks, ref) do
+        Task.shutdown(task, :brutal_kill)
+        finished(:approval, id, false, %{state | tasks: Map.delete(state.tasks, ref)})
+      else
+        state
+      end
+    end)
+  end
+
+  defp called(%{projection: %{turn: %{batch: batch}}}, id),
+    do: Enum.find_value(batch, &(&1["id"] == id && &1["name"]))
+
+  defp called(_state, _id), do: nil
 
   # The calls of a model reply, or of a hook, as the callbacks see them.
   defp with_context(request, %{config: %{executor: {executor, opts}}} = state) do
@@ -417,22 +478,9 @@ defmodule Forge.Session do
   defp finished(:model, _meta, _crash, state),
     do: model_failed(state, "the provider failed")
 
-  defp finished(:tool, id, result, state) do
-    {ok, content} =
-      case result do
-        {:ok, content} -> {true, content}
-        {:error, content} -> {false, content}
-        _crashed -> {false, "the executor failed, and the call may have had effects"}
-      end
-
-    {ok, content} =
-      if kept?(state, content),
-        do: {ok, content},
-        else: {false, "the content of the call could not be kept"}
-
-    state
-    |> commit([%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}])
-    |> drive([{"tool.result", %{"id" => id, "ok" => ok, "content" => ""}}])
+  defp finished(kind, id, result, state) when kind in [:tool, :question] do
+    {state, events} = answered(state, id, result)
+    drive(state, events)
   end
 
   # A question that cannot be answered is a refusal.
@@ -455,6 +503,24 @@ defmodule Forge.Session do
       end
 
     drive(state, [{"hook.result", body}])
+  end
+
+  # Records what a call came to, and gives the event that tells the core.
+  defp answered(state, id, result) do
+    {ok, content} =
+      case result do
+        {:ok, content} -> {true, content}
+        {:error, content} -> {false, content}
+        _crashed -> {false, "the executor failed, and the call may have had effects"}
+      end
+
+    {ok, content} =
+      if kept?(state, content),
+        do: {ok, content},
+        else: {false, "the content of the call could not be kept"}
+
+    state = commit(state, [%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}])
+    {state, [{"tool.result", %{"id" => id, "ok" => ok, "content" => ""}}]}
   end
 
   defp model_failed(state, message) do

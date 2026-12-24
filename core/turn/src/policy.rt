@@ -1,0 +1,30 @@
+// Origin: forge
+
+//! What may happen to a call (docs/SPEC.md section 7). It is decided from the effect class of the
+//! tool, what the host declared for it and the mode, and from nothing that a model or a hook wrote.
+
+use crate::types::{Class, Decision, Mode};
+
+/// The verdict for a tool of `class`, for which the host declared `declared`.
+///
+/// Plan mode is an allow-list: only what reads runs. Outside it the host's word holds, and where the
+/// host says nothing a read runs, a change to a file or a command asks, and an external action is
+/// denied. An external action is never allowed outright, whatever the host says: it asks each time.
+pub fn resolve(class: Class, declared: Option<Decision>, mode: Mode) -> Decision {
+    if matches!(mode, Mode::Plan) && !matches!(class, Class::Read) {
+        return Decision::Deny;
+    }
+    let chosen = match declared {
+        Some(decision) => decision,
+        None => match class {
+            Class::Read => Decision::Allow,
+            Class::Write => Decision::Ask,
+            Class::Execute => Decision::Ask,
+            Class::External => Decision::Deny,
+        },
+    };
+    if matches!(class, Class::External) && matches!(chosen, Decision::Allow) {
+        return Decision::Ask;
+    }
+    chosen
+}

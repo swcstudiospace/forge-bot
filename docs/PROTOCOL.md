@@ -28,7 +28,7 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 
 | `type` | Body | Meaning |
 |---|---|---|
-| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished`, `queued`, `resume` | Starts the turn |
+| `open` | `tools`, `max_model_calls`, and optionally `hooks`, `unfinished`, `queued`, `resume`, `mode` | Starts the turn |
 | `input` | `id`, `lane`, `source`, `content` | Something for the turn |
 | `model.delta` | `content` | Part of a reply |
 | `model.done` | `stop`, and optionally `text`, `calls`, `usage` | The reply |
@@ -37,11 +37,28 @@ An id or a tool name is a string of 1 to 128 bytes, written without a backslash.
 | `journal.ack` | `n` | The rows of that append are durable |
 | `approval.answer` | `id`, `approved` | |
 | `hook.result` | `stop`, and for `before_tool` optionally `args` | |
+| `mode` | `mode` | The operator changed the mode |
 | `cancel` | empty | Ends the turn |
 
-- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; **deny** when left out), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides.
+- **`open`**: each tool has `name` and `class` (`read`, `write`, `execute`, `external`), and optionally `decision` (`allow`, `ask`, `deny`; see [The policy](#the-policy)), `interruptible`, `ends_turn` and `required` (names that the arguments must have). `hooks` lists any of `before_model`, `before_tool`, `stop`. `max_model_calls` is from 1 to 1,000,000. `unfinished` lists calls that an earlier process journalled without a result, each with `id`, `name` and `started`, and no `id` twice; a started call whose outcome the host recorded also has `ok`, and is reported `ok` or `failed`. `queued` lists what the host still holds for the session, each with `id`, `lane` and `source`, at most 256 and no `id` twice: it is queued before anything is admitted. `resume` asks the model to answer what is already journalled, after any `unfinished` rows and with any queued steering and asides. `mode` is `work` (the default) or `plan`.
 - **`input`**: `lane` is `steering`, `aside`, `follow_up` or `continuation`; `source` is `operator` or `runtime`. A second input with a queued id replaces it, whatever its lane or source, and takes its place at the back. At most 256 wait.
 - **`model.done`**: `stop` is `end`, `tool_use`, `length` or `other`. Each call has `id`, `name` and `args`. At most 128 calls and 512 KiB of arguments.
+
+## The policy
+
+The core decides what each call may do from the effect class of its tool, the `decision` that `open` gave for it and the mode, and from nothing that a model or a hook wrote (SPEC section 7).
+
+| Class | No `decision` | `allow` | `ask` | `deny` |
+|---|---|---|---|---|
+| `read` | runs | runs | asks | denied |
+| `write` | asks | runs | asks | denied |
+| `execute` | asks | runs | asks | denied |
+| `external` | denied | **asks** | asks | denied |
+
+- In `plan` mode every class but `read` is denied, whatever its `decision`. A `read` is judged as in the table.
+- An external action never runs without an approval of that very call. No approval is kept.
+- A `mode` event holds for every call that has not started. A call judged before it is judged again when its turn to run comes, and when its approval is answered, so an approval does not outlive the mode that it was asked in. A call that is running is not ended.
+- A denied call is journalled `not_executed` with `why` `denied`, and the turn goes on.
 
 ## The edit check
 
@@ -82,7 +99,7 @@ Rows name what the host already holds; they carry no message text or tool output
 - Calls in a row that only read are executed together. Every other call runs alone, in order.
 - A reply cut for length runs none of its calls. With calls, the model is asked again and the third cut in a row ends the turn; with none, the turn ends at once (`output_limit`).
 - A tool with `ends_turn` ends the turn once it has succeeded, and the calls after it are skipped. A failed one does not.
-- A batch with the same names and arguments as the two before it is not run. Batches are compared as they would run, after `before_tool`, with the white space between tokens left out.
+- A batch with the same names and arguments as the two before it is not run. Batches are compared as they would run, after `before_tool`, with the white space between tokens left out. The count starts again when the mode changes and when an input from the operator is admitted.
 - A reply with neither text nor calls is asked for twice more, then the turn ends (`incomplete_response`).
 - `turn.end` has one `reason` from the closed set of SPEC section 4. Only `text_response` is `completed`. The `goal_*`, `budget_exhausted`, `policy_refused` and `approval_refused` reasons are reserved for later phases.
 
