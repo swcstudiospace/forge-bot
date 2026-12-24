@@ -13,14 +13,15 @@ defmodule Wanda.Core do
   defstruct [:port, :run_id, seq: 0]
 
   @type t :: %__MODULE__{port: port(), run_id: String.t(), seq: non_neg_integer()}
-  @type command :: {Path.t(), [String.t()]}
+  @type command :: {Path.t() | nil, [String.t()]}
   @type effect :: %{type: String.t(), body: map()}
 
   @timeout 30_000
 
   @doc """
   The command that runs the core binary. A Rattle binary needs AVX2; without it, it runs under
-  QEMU's processor.
+  QEMU's processor. The executable is `nil` if QEMU is needed and not found, which `Wanda.Host`
+  refuses at start.
   """
   @spec command(Path.t()) :: command()
   def command(binary) do

@@ -5,10 +5,18 @@ defmodule Wanda.Host do
 
   Options: `name` (an atom), `root` (the directory of the sessions), `core` (from
   `Wanda.Core.command/1`), `tools`, `max_model_calls`, `provider`, `executor`, `approver`,
-  `questioner`, `policy` and `hooks` (each `{module, opts}`), `hook_points`, and the limits below
-  with their defaults. `max_journal_bytes` bounds what one session keeps. Without an approver
-  every call that asks is refused, without a questioner no question is answered, and without a
-  policy each tool keeps the decision that it declares.
+  `questioner`, `policy` and `hooks` (each `{module, opts}`), `hook_points`, `work_tree`, and the
+  limits below with their defaults. `name`, `root`, `core`, `provider` and `executor` are required,
+  and an option that is not named here is refused. `max_journal_bytes` bounds what one session
+  keeps. Without an approver every call that asks is refused, without a questioner no question is
+  answered, and without a policy each tool keeps the decision that it declares.
+
+  `timeouts` bounds, in milliseconds or `:infinity`, each task of a turn: `model` (10 minutes),
+  `tool` (30 minutes), `hook` (1 minute), `approval` and `question` (24 hours).
+
+  `work_tree` is the directory that the tools can change. A `Wanda.Policy.JsonFile` inside it is
+  refused, since the model could rewrite its own rules. It is required when that policy is used
+  with a `Wanda.Executor.Guest` given as `guest`, which runs on this machine.
   """
 
   use Supervisor
@@ -29,14 +37,28 @@ defmodule Wanda.Host do
     backoff: {250, 30_000},
     recover_every_ms: 200,
     recover_within_ms: 86_400_000,
+    timeouts: %{
+      model: 600_000,
+      tool: 1_800_000,
+      hook: 60_000,
+      approval: 86_400_000,
+      question: 86_400_000
+    },
     tap: &__MODULE__.no_tap/3
   }
+
+  @required [:name, :root, :core, :provider, :executor]
+  @options @required ++ [:work_tree | Map.keys(@defaults)]
+  @classes ~w(read write execute external)
+  @decisions ~w(allow ask deny)
 
   @lanes ~w(steering aside follow_up continuation)
   @sources ~w(operator runtime)
   @id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @max_content 1_048_576
   @wait_ms 5_000
+  # Longer than the 30 s that a session may wait for one step of its core.
+  @call_ms 40_000
 
   defmodule Refuse do
     @moduledoc "The approver when none is configured: it refuses."
@@ -57,15 +79,14 @@ defmodule Wanda.Host do
   @doc false
   def no_tap(_stage, _entries, _state), do: :ok
 
+  @doc "Starts a host. Raises `ArgumentError` for options that no session could run with."
   def start_link(opts) do
-    name = Keyword.fetch!(opts, :name)
-    Supervisor.start_link(__MODULE__, opts, name: name)
+    config = config(opts)
+    Supervisor.start_link(__MODULE__, config, name: Keyword.fetch!(opts, :name))
   end
 
   @impl true
-  def init(opts) do
-    name = Keyword.fetch!(opts, :name)
-    config = config(name, opts)
+  def init(config) do
     File.mkdir_p!(config.root)
 
     children = [
@@ -91,7 +112,7 @@ defmodule Wanda.Host do
       "content" => content
     }
 
-    with :ok <- valid(session, input), do: call(host, session, {:input, input})
+    with {:ok, size} <- valid(session, input), do: call(host, session, {:input, input, size})
   end
 
   @doc "Ends the running turn. What is queued stays until the next input."
@@ -119,15 +140,27 @@ defmodule Wanda.Host do
 
   @doc """
   Starts a session again that was given up or that could not be started. A journal that is damaged
-  stays refused.
+  stays refused. A session that was never made is `:unknown_session`.
   """
   @spec revive(atom(), String.t()) :: :ok | {:error, term()}
   def revive(host, session) do
     with :ok <- valid_session(session),
-         {:ok, warden} <- ensure(config!(host), session) do
-      GenServer.call(warden, :revive)
+         config = config!(host),
+         :ok <- known(config, session),
+         {:ok, warden} <- ensure(config, session) do
+      GenServer.call(warden, :revive, @call_ms)
     end
   end
+
+  # A session that could not be started may have a warden and no journal.
+  defp known(config, session) do
+    if Registry.lookup(config.registry, session) != [] or journal?(config, session),
+      do: :ok,
+      else: {:error, :unknown_session}
+  end
+
+  defp journal?(config, session),
+    do: File.exists?(Journal.path(Path.join(config.root, session)))
 
   @doc """
   Sends the calling process `{:wanda, session, message}` for each delta, each piece of a call's
@@ -160,7 +193,7 @@ defmodule Wanda.Host do
   # A session that does not exist is not made just to be told to stop.
   defp with_session(host, session, request) do
     with :ok <- valid_session(session) do
-      if File.exists?(Journal.path(Path.join(config!(host).root, session))),
+      if journal?(config!(host), session),
         do: call(host, session, request),
         else: {:error, :unknown_session}
     end
@@ -194,36 +227,128 @@ defmodule Wanda.Host do
   end
 
   # Nothing has been sent yet, so a warden that is gone or still starting its session is waited for.
+  # Loading a long journal can take longer than a call's default wait.
   defp locate(warden) do
-    GenServer.call(warden, :session)
+    GenServer.call(warden, :session, @call_ms)
   catch
     :exit, _reason -> {:error, :restarting}
   end
 
   defp deliver(pid, request) do
-    GenServer.call(pid, request)
+    GenServer.call(pid, request, @call_ms)
   catch
     # The process was already gone, so it took nothing.
     :exit, {:noproc, _call} -> {:error, :restarting}
     :exit, _reason -> {:error, :interrupted}
   end
 
-  defp config(name, opts) do
+  defp config(opts) do
     given = Map.new(opts)
 
-    @defaults
-    |> Map.merge(given)
-    |> Map.merge(%{
+    with [_ | _] = unknown <- Map.keys(given) -- @options,
+         do: refuse("unknown options: #{inspect(unknown)}")
+
+    with [_ | _] = missing <- @required -- Map.keys(given),
+         do: refuse("missing options: #{inspect(missing)}")
+
+    config = Map.merge(@defaults, given)
+    check_core(config.core)
+    check_tools(config.tools)
+    check_policy(config)
+    name = config.name
+
+    Map.merge(config, %{
+      timeouts: timeouts(config.timeouts),
       registry: Module.concat(name, Registry),
       events: Module.concat(name, Events),
       sessions: Module.concat(name, Sessions),
       ends_turn:
-        for(
-          %{"ends_turn" => true, "name" => tool} <- Map.get(given, :tools, []),
-          into: MapSet.new(),
-          do: tool
-        )
+        for(%{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool)
     })
+  end
+
+  defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)
+
+  # A core that cannot be started would fail every session at its first turn.
+  defp check_core({nil, _args}), do: refuse("the core needs qemu-x86_64, which is not found")
+
+  defp check_core({executable, args}) when is_binary(executable) and is_list(args) do
+    unless File.regular?(executable), do: refuse("no core at #{executable}")
+  end
+
+  defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
+
+  # The core refuses a whole turn for one tool that it cannot read.
+  defp check_tools(tools) do
+    unless is_list(tools), do: refuse("tools is a list")
+
+    for tool <- tools, not tool?(tool), do: refuse("not a tool: #{inspect(tool, limit: 10)}")
+
+    names = Enum.map(tools, & &1["name"])
+
+    with [_ | _] = twice <- names -- Enum.uniq(names),
+         do: refuse("tools named twice: #{inspect(twice)}")
+  end
+
+  defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do
+    name?(name) and Map.get(tool, "decision", "ask") in @decisions and
+      is_boolean(Map.get(tool, "interruptible", false)) and
+      is_boolean(Map.get(tool, "ends_turn", false)) and
+      names?(Map.get(tool, "required", []))
+  end
+
+  defp tool?(_other), do: false
+
+  defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
+
+  # A name or an id as the core takes it, counted in bytes.
+  defp name?(name) do
+    is_binary(name) and byte_size(name) in 1..128 and String.valid?(name) and
+      not String.match?(name, ~r/["\\\x00-\x1F]/)
+  end
+
+  defp timeouts(given) do
+    unless is_map(given), do: refuse("timeouts is a map")
+
+    for {kind, within} <- given,
+        not (is_map_key(@defaults.timeouts, kind) and
+               (within == :infinity or (is_integer(within) and within > 0))),
+        do: refuse("not a timeout: #{inspect({kind, within})}")
+
+    Map.merge(@defaults.timeouts, given)
+  end
+
+  # The tools write anywhere in the work tree, so rules kept there are the model's to change.
+  defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
+    case Map.fetch(config, :work_tree) do
+      {:ok, tree} ->
+        if inside?(Path.expand(path), Path.expand(tree)) or inside?(resolve(path), resolve(tree)),
+          do: refuse("the policy file #{path} is inside the work tree #{tree}")
+
+      :error ->
+        with {Wanda.Executor.Guest, opts} <- config.executor,
+             true <- Keyword.has_key?(opts, :guest),
+             do: refuse("give work_tree, so that the policy file is known to be outside it")
+    end
+  end
+
+  defp check_policy(_config), do: :ok
+
+  defp inside?(path, tree),
+    do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
+
+  # The path with its symbolic links followed, as far as it exists.
+  defp resolve(path, links \\ 40) do
+    [top | parts] = path |> Path.expand() |> Path.split()
+
+    Enum.reduce(parts, top, fn part, dir ->
+      next = Path.join(dir, part)
+
+      case File.read_link(next) do
+        {:ok, target} when links > 0 -> resolve(Path.expand(target, dir), links - 1)
+        _no_link -> next
+      end
+    end)
   end
 
   defp config!(host) do
@@ -234,22 +359,10 @@ defmodule Wanda.Host do
   defp valid(session, %{"id" => id, "lane" => lane, "source" => source, "content" => content}) do
     with :ok <- valid_session(session) do
       cond do
-        # The core counts an id in bytes.
-        not (is_binary(id) and byte_size(id) in 1..128 and String.valid?(id) and
-                 not String.match?(id, ~r/["\\\x00-\x1F]/)) ->
-          {:error, :invalid_id}
-
-        lane not in @lanes ->
-          {:error, :invalid_lane}
-
-        source not in @sources ->
-          {:error, :invalid_source}
-
-        not json?(content) ->
-          {:error, :invalid_content}
-
-        true ->
-          :ok
+        not name?(id) -> {:error, :invalid_id}
+        lane not in @lanes -> {:error, :invalid_lane}
+        source not in @sources -> {:error, :invalid_source}
+        true -> sized(content)
       end
     end
   end
@@ -265,9 +378,13 @@ defmodule Wanda.Host do
       else: {:error, :invalid_session}
   end
 
-  defp json?(content) do
-    byte_size(JSON.encode!(content)) <= @max_content
+  # The size is worked out once: the session needs it to see whether its journal has room.
+  defp sized(content) do
+    case byte_size(JSON.encode!(content)) do
+      size when size <= @max_content -> {:ok, size}
+      _larger -> {:error, :invalid_content}
+    end
   rescue
-    _error -> false
+    _error -> {:error, :invalid_content}
   end
 end

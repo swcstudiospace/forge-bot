@@ -29,7 +29,7 @@ defmodule Wanda.SessionTest.Executor do
   @behaviour Wanda.Executor
 
   @impl true
-  def run(call, _emit, opts) do
+  def run(call, emit, opts) do
     Agent.update(opts[:runs], &[call | &1])
 
     # What the journal held when the call started.
@@ -51,9 +51,46 @@ defmodule Wanda.SessionTest.Executor do
       :big ->
         {:ok, String.duplicate("x", 20_000)}
 
+      :crash ->
+        raise "the executor broke"
+
+      :emit ->
+        send(opts[:report], {:running, self(), call})
+        receive do: (:go -> :ok)
+        emit.("chunk")
+        send(opts[:report], :emitted)
+        {:ok, "written"}
+
       _run ->
         {:ok, "written"}
     end
+  end
+end
+
+defmodule Wanda.SessionTest.SlowContext do
+  @moduledoc "An executor whose `context/3` waits for the test."
+  @behaviour Wanda.Executor
+
+  @impl true
+  def context(_call, _messages, test) do
+    send(test, {:context, self()})
+    receive do: (:go -> :seen)
+  end
+
+  @impl true
+  def run(call, _emit, _opts), do: {:ok, Atom.to_string(call.context)}
+end
+
+defmodule Wanda.SessionTest.Questioner do
+  @moduledoc false
+  @behaviour Wanda.Questioner
+
+  @impl true
+  def ask(_question, :crash), do: raise("the questioner broke")
+
+  def ask(_question, {:wait, test}) do
+    send(test, :question)
+    Process.sleep(:infinity)
   end
 end
 
@@ -70,6 +107,11 @@ defmodule Wanda.SessionTest.Approve do
   @behaviour Wanda.Approver
 
   @impl true
+  def approve?(_call, {:wait, test}) do
+    send(test, :approval)
+    Process.sleep(:infinity)
+  end
+
   def approve?(_call, answer), do: answer
 end
 
@@ -80,8 +122,16 @@ defmodule Wanda.SessionTest do
   """
   use ExUnit.Case, async: true
 
-  alias Wanda.{Core, Host, Journal}
-  alias Wanda.SessionTest.{Approve, Executor, Provider, Rewrite}
+  alias Wanda.{Clarify, Core, Host, Journal}
+
+  alias Wanda.SessionTest.{
+    Approve,
+    Executor,
+    Provider,
+    Questioner,
+    Rewrite,
+    SlowContext
+  }
 
   @moduletag timeout: 280_000
   # The reports of the processes that the tests kill are shown only when a test fails.
@@ -131,6 +181,18 @@ defmodule Wanda.SessionTest do
     Supervisor.stop(pid)
   catch
     :exit, _already -> :ok
+  end
+
+  test "a warden busy loading its session is waited for", context do
+    {host, _pid} = host(context)
+    assert input(host, "a") == :ok
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+    # As a warden stands while Session.start_link reads a long journal.
+    :ok = :sys.suspend(warden)
+    waiting = Task.async(fn -> input(host, "b") end)
+    Process.sleep(6_000)
+    :ok = :sys.resume(warden)
+    assert Task.await(waiting, 30_000) == :ok
   end
 
   defp input(host, id, lane \\ :steering),
@@ -510,6 +572,215 @@ defmodule Wanda.SessionTest do
     assert input(host, "u1") == :ok
     settled(host)
     assert_sound(context)
+  end
+
+  test "a retry of an input that a turn took is not delivered again", context do
+    {host, _pid} = host(context)
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert input(host, "u1") == :ok
+    Process.sleep(100)
+    settled(host)
+    assert length(of_kind(context, "accepted")) == 1
+    assert length(runs(context)) == 1
+  end
+
+  test "revive makes no session, and a suspend or resume that changes nothing writes nothing",
+       context do
+    {host, _pid} = host(context)
+    assert Host.revive(host, "nobody") == {:error, :unknown_session}
+    refute File.exists?(Path.join(context.root, "nobody"))
+
+    :ok = input(host, "u1")
+    settled(host)
+    :ok = Host.resume(host, @session)
+    :ok = Host.suspend(host, @session)
+    :ok = Host.suspend(host, @session)
+    assert of_kind(context, "resumed") == []
+    assert length(of_kind(context, "suspended")) == 1
+  end
+
+  test "a model that never answers is given up on", context do
+    {host, _pid} =
+      host(context, provider: {Provider, block: true}, timeouts: %{model: 100})
+
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "provider_failed"}], of_kind(context, "turn_ended"))
+    end)
+  end
+
+  test "a call that never returns is killed and may have had effects", context do
+    {host, _pid} =
+      host(context,
+        executor: {Executor, runs: context.runs, mode: :block, report: self()},
+        timeouts: %{tool: 200}
+      )
+
+    :ok = input(host, "u1")
+    assert_receive {:running, task, _call}, 30_000
+    monitor = Process.monitor(task)
+    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, 30_000
+    settled(host)
+
+    assert [%{"ok" => false, "content" => content}] = of_kind(context, "outcome")
+    assert content == "the call did not finish in time, and may have had effects"
+    assert_sound(context)
+  end
+
+  test "an approval that is never answered is a refusal", context do
+    {host, _pid} =
+      host(context,
+        tools: tools(%{"decision" => "ask"}),
+        approver: {Approve, {:wait, self()}},
+        timeouts: %{approval: 100}
+      )
+
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"status" => "not_executed"}] = of_kind(context, "result")
+    assert runs(context) == []
+  end
+
+  test "plan mode refuses an approval that is open", context do
+    {host, _pid} =
+      host(context, tools: tools(%{"decision" => "ask"}), approver: {Approve, {:wait, self()}})
+
+    :ok = input(host, "u1")
+    assert_receive :approval, 30_000
+    :ok = Host.mode(host, @session, :plan)
+    settled(host)
+
+    assert [%{"status" => "not_executed"}] = of_kind(context, "result")
+    assert runs(context) == []
+  end
+
+  test "only a tool that may write is said to have had effects when it crashes", context do
+    for {tool, content} <- [
+          {"write", "the executor failed, and the call may have had effects"},
+          {"wait", "the tool failed"}
+        ] do
+      root = Path.join(context.root, tool)
+      context = %{context | root: root}
+
+      {host, pid} =
+        host(context,
+          provider: {Provider, tool: tool},
+          executor: {Executor, runs: context.runs, mode: :crash}
+        )
+
+      :ok = input(host, "u1")
+      settled(host)
+      assert [%{"ok" => false, "content" => ^content}] = of_kind(context, "outcome")
+      stop(pid)
+    end
+  end
+
+  defp clarifying(context, questioner) do
+    host(context,
+      tools: [Clarify.declaration()],
+      provider: {Provider, calls: [%{name: "clarify", args: %{"question" => "which?"}}]},
+      questioner: {Questioner, questioner}
+    )
+  end
+
+  test "a questioner that crashes is not reported as the executor", context do
+    {host, _pid} = clarifying(context, :crash)
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"ok" => false, "content" => "the question could not be put to the operator"}] =
+             of_kind(context, "outcome")
+  end
+
+  test "a new message sets an open question aside", context do
+    {host, _pid} = clarifying(context, {:wait, self()})
+    :ok = input(host, "u1")
+    assert_receive :question, 30_000
+    :ok = input(host, "s1", :steering)
+
+    eventually(fn ->
+      match?(
+        [%{"content" => "set aside: a new message arrived before an answer"} | _],
+        of_kind(context, "outcome")
+      )
+    end)
+  end
+
+  test "a task that emits output waits for the session to take it", context do
+    {host, _pid} =
+      host(context, executor: {Executor, runs: context.runs, mode: :emit, report: self()})
+
+    :ok = Host.subscribe(host, @session)
+    :ok = input(host, "u1")
+    assert_receive {:running, task, _call}, 30_000
+    {:links, [session | _]} = Process.info(task, :links)
+
+    :sys.suspend(session)
+    send(task, :go)
+    refute_receive :emitted, 200
+    :sys.resume(session)
+
+    assert_receive :emitted, 30_000
+    assert_receive {:wanda, @session, {:output, _id, "chunk"}}, 30_000
+    settled(host)
+  end
+
+  test "a slow context does not block the session", context do
+    {host, _pid} = host(context, executor: {SlowContext, self()})
+    :ok = input(host, "u1")
+    assert_receive {:context, task}, 30_000
+
+    assert Host.suspend(host, @session) == :ok
+    send(task, :go)
+
+    eventually(fn ->
+      match?([%{"content" => "seen"}], of_kind(context, "outcome"))
+    end)
+  end
+
+  test "a core that cannot be started ends the turn and gives nothing up", context do
+    File.mkdir_p!(context.root)
+    core = Path.join(context.root, "not-a-program")
+    File.write!(core, "")
+    {host, _pid} = host(context, core: {core, []})
+
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "incomplete_response"}], of_kind(context, "turn_ended"))
+    end)
+
+    assert length(of_kind(context, "busy")) == 1
+    assert {:ok, %{gave_up: false, queue: [%{"id" => "u1"}]}} = Host.status(host, @session)
+  end
+
+  test "options that no session could run with are refused at start", context do
+    tree = Path.join(context.root, "tree")
+    File.mkdir_p!(tree)
+    File.ln_s!(tree, Path.join(context.root, "link"))
+    guest = {Wanda.Executor.Guest, guest: :none}
+    inside = {Wanda.Policy.JsonFile, Path.join(context.root, "link/policy.json")}
+
+    for {opts, message} <- [
+          {[max_failure: 1], ~r/unknown options/},
+          {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
+          {[core: {nil, []}], ~r/qemu/},
+          {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
+          {[tools: [%{"name" => "x"}]], ~r/not a tool/},
+          {[timeouts: %{models: 1}], ~r/not a timeout/},
+          {[policy: inside, work_tree: tree], ~r/inside the work tree/},
+          {[policy: inside, executor: guest], ~r/give work_tree/}
+        ] do
+      assert_raise ArgumentError, message, fn -> host(context, opts) end
+    end
+
+    assert_raise ArgumentError, ~r/missing options/, fn ->
+      Host.start_link(name: :incomplete, root: context.root)
+    end
   end
 
   test "what the host cannot take is refused before it is journalled", context do

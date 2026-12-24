@@ -121,4 +121,39 @@ defmodule Wanda.ProjectionTest do
     assert state([busy, busy, %{"kind" => "rest"}]).failures == 1
     assert state([busy, busy, %{"kind" => "stable"}]).failures == 0
   end
+
+  test "an admitted input is remembered by its id" do
+    state = state(turn([admitted("u1")]))
+    assert MapSet.member?(state.admitted, "u1")
+    refute MapSet.member?(state([accepted("a")]).admitted, "a")
+  end
+
+  test "a kind that this version does not know changes nothing" do
+    entries = turn([admitted("u1")])
+    newer = entries ++ [%{"kind" => "compacted", "upto" => 3}]
+    commits = [%{seq: 0, at: 1, entries: newer}]
+
+    assert Projection.load(commits) == {:ok, state(entries)}
+  end
+
+  @tag :capture_log
+  test "a known kind that fits no state is corrupt, and logged" do
+    commits = [%{seq: 0, at: 1, entries: [%{"kind" => "started", "id" => "x"}]}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Projection.load(commits) == {:error, :corrupt}
+      end)
+
+    assert log =~ "does not add up to a session"
+  end
+
+  test "the mode and a resume hold as they were journalled" do
+    mode = &%{"kind" => "mode", "mode" => &1}
+    assert state([mode.("plan")]).mode == "plan"
+    assert state([mode.("plan"), mode.("work")]).mode == "work"
+
+    suspended = [accepted("a"), %{"kind" => "suspended"}, %{"kind" => "resumed"}]
+    assert Projection.pending?(state(suspended))
+  end
 end
