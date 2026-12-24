@@ -163,6 +163,20 @@ mkdir -p "$(dirname "$D")"
 # proven dead-and-still-that-lockdir.
 WRITER_LOCKFILE="$(dirname "$D")/.forge-nexus-host-writer.lock"
 WRITER_LOCKDIR="$(dirname "$D")/.forge-nexus-host-writer.lockdir"
+pid_provably_dead() {
+  # kill -0 fails with EPERM for a live pid owned by another uid as
+  # well as with ESRCH for a dead one; only treat the pid as dead
+  # when it is provably gone (no /proc/<pid> on Linux, else a
+  # non-EPERM kill error), never on EPERM alone.
+  local pid=$1 err
+  if kill -0 "$pid" 2>/dev/null; then return 1; fi
+  if [ -d /proc ]; then [ ! -e "/proc/$pid" ]; return; fi
+  err=$(kill -0 "$pid" 2>&1 >/dev/null || true)
+  case $err in
+    *"Operation not permitted"*|*"Permission denied"*|*"EPERM"*) return 1 ;;
+  esac
+  return 0
+}
 acquire_writer_lock() {
   if command -v flock >/dev/null 2>&1; then
     # Append mode, not >: truncating on open would erase the current
@@ -185,7 +199,7 @@ acquire_writer_lock() {
     pid=$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)
     case $pid in
       ''|*[!0-9]*) ;;
-      *) if ! kill -0 "$pid" 2>/dev/null; then
+      *) if pid_provably_dead "$pid"; then
            # Reclaim by atomic rename to a unique trash path, then
            # verify the renamed dir still carries the dead pid we
            # targeted before deleting it. If it carries any other
@@ -272,7 +286,7 @@ acquire_server_lock() {
         echo "ERROR: $D/.anda-nexus-writer.lock present with no recognisable pid (server lock or foreign content) — refusing to remove it; stop the pilot server, then remove the file manually only if no server is running" >&2
         return 1 ;;
     esac
-    if kill -0 "$pid" 2>/dev/null; then
+    if ! pid_provably_dead "$pid"; then
       echo "ERROR: $D/.anda-nexus-writer.lock held by live pid $pid — pilot server appears running; stop it before re-running run-pilot.sh" >&2
       return 1
     fi

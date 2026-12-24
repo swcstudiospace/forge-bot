@@ -157,7 +157,7 @@ verify_sole_controller() {
   # `Controllers:` block with indented continuations: match both
   # headers, inline and block forms.
   controllers=$(printf '%s\n' "$status" | awk '
-    /^[[:space:]]*Controllers?:/ {in_list=1; sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) print; next}
+    /^[[:space:]]*Controllers?:/ {sub(/^[[:space:]]*[^:]*:[[:space:]]*/, ""); if (length($0)) {print; in_list=0} else {in_list=1} next}
     in_list && /^[[:space:]]/ {print; next}
     in_list && /^[^[:space:]]/ {in_list=0}
   ' | grep -oE '([a-z2-7]{5}(-[a-z2-7]{5})*(-[a-z2-7]{1,5})?|[a-z2-7]{7,53})' || true)

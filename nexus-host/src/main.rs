@@ -143,7 +143,15 @@ struct HostWriterLock {
 
 impl Drop for HostWriterLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only unlink our own lock: if the path was removed and
+        // recreated by a successor holder, its recorded pid is not
+        // ours and removing it would permit a concurrent DB open.
+        let ours = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|c| lock_owner_pid(&c));
+        if ours == Some(std::process::id()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
