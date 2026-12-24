@@ -20,7 +20,12 @@ export CARGO_TARGET_DIR
 # produces arbitrary wasm that would then be deployed. Cargo.lock
 # pinning alone does not cover a swapped toolchain/wrapper. PATH itself
 # cannot be refused (it finds the tools), so the resolved tools are
-# additionally refused when they live inside this tree or /tmp.
+# additionally refused when they live inside this tree, a temp dir, or
+# ~/.local/bin, when they or ANY ancestor directory is
+# group/world-writable, or when they or any ancestor is owned by
+# anyone other than the invoking user or root — and the same checks
+# run again on the canonical (symlink-resolved) paths. All of this
+# happens BEFORE python3 is first trusted below (F-88).
 for _v in RUSTFLAGS RUSTDOCFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS LINKER CC CXX AR PYTHONPATH PYTHONHOME; do
   if [ -n "${!_v:-}" ]; then
     echo "build-canister.sh: ${_v} from the environment is refused (compiler/toolchain-redirection supply-chain risk); unset it and rebuild" >&2
@@ -50,6 +55,18 @@ esac
 if [ -d "$HOME" ] && [ -n "$(find "$HOME" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
   echo "build-canister.sh: HOME ($HOME) is group/world-writable; refusing to build (toolchain-tamper risk)" >&2; exit 1
 fi
+# F-88: HOME's ancestors count too — HOME=/tmpfoo/sub under a 0777
+# /tmpfoo (0755 subdir) passed the check above while group/world
+# members could swap the whole subtree. Walk to /.
+_p="$HOME"
+while :; do
+  if [ -n "$(find "$_p" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+    echo "build-canister.sh: HOME ($HOME) or an ancestor directory ($_p) is group/world-writable; refusing to build (toolchain-tamper risk)" >&2; exit 1
+  fi
+  [ "$_p" = "/" ] && break
+  _p="$(dirname "$_p")"
+done
+unset _p
 _effective_cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 _effective_rustup_home="${RUSTUP_HOME:-${HOME}/.rustup}"
 for _pair in "${_effective_cargo_home}|${HOME}/.cargo" "${_effective_rustup_home}|${HOME}/.rustup"; do
@@ -61,8 +78,112 @@ for _pair in "${_effective_cargo_home}|${HOME}/.cargo" "${_effective_rustup_home
   if [ "$_actual" != "$_expected" ]; then
     echo "build-canister.sh: toolchain home outside the invoking user's home ($_actual != $_expected) is refused; unset it and rebuild" >&2; exit 1
   fi
+  if [ -e "$_actual" ] && [ -n "$(find -L "$_actual" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+    echo "build-canister.sh: toolchain home ($_actual) is group/world-writable; refusing to build" >&2; exit 1
+  fi
 done
 unset _pair _actual _expected _effective_cargo_home _effective_rustup_home
+# F-88: validate the tools BEFORE python3/cargo are trusted for
+# anything. The old check ran after the TOML refusal (so an
+# attacker-planted python3 judged its own config check), rejected
+# only the tool file (/022) and its immediate parent (/002, world
+# only — a 0775 parent with a 0755 other-owned file passed and could
+# be swapped by group members), and never looked at symlink targets,
+# other ancestors, or ownership. Now: no group/world-writable bit
+# (/022) and no non-(user|root) owner on the file or ANY ancestor,
+# on both the PATH-resolved and the canonical path.
+_tool_uid="$(id -u)"
+_refuse_unsafe_tool_path() {
+  _tool_name="$1"; _tool_path="$2"
+  case "$_tool_path/" in
+    "$PWD"/*|/tmp/*|/private/tmp/*|/var/tmp/*|/var/folders/*|"${HOME}/.local/bin"/*)
+      echo "build-canister.sh: $_tool_name resolves inside the workspace, a temp dir, or ~/.local/bin ($_tool_path); refusing to build" >&2; exit 1 ;;
+  esac
+  _p="$_tool_path"
+  while :; do
+    if [ -n "$(find -L "$_p" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+      echo "build-canister.sh: $_tool_name ($_tool_path) or an ancestor directory ($_p) is group/world-writable; refusing to build" >&2; exit 1
+    fi
+    if [ -z "$(find -L "$_p" -maxdepth 0 \( -uid 0 -o -uid "$_tool_uid" \) -print 2>/dev/null)" ]; then
+      echo "build-canister.sh: $_tool_name ($_tool_path) or an ancestor directory ($_p) is not owned by the invoking user or root; refusing to build" >&2; exit 1
+    fi
+    [ "$_p" = "/" ] && break
+    _p="$(dirname "$_p")"
+  done
+}
+for _tool in cargo rustc python3; do
+  _resolved="$(command -v "$_tool" || true)"
+  case "$_resolved" in
+    /*) ;;
+    *) echo "build-canister.sh: $_tool not resolved to an absolute path; refusing to build" >&2; exit 1 ;;
+  esac
+  _refuse_unsafe_tool_path "$_tool" "$_resolved"
+done
+unset _tool _resolved _p _tool_name _tool_path
+# F-88: re-check on canonical paths with the now-validated python3 —
+# a symlink in a safe-looking dir pointing into /tmp or a
+# group-writable/other-owned tree passed every string check above.
+if ! python3 -I - <<'PYEOF'
+import os, shutil, stat, sys
+uid = os.getuid()
+pwd = os.getcwd()
+temp_roots = ["/tmp", "/private/tmp", "/var/tmp", "/var/folders"]
+home = os.environ.get("HOME", "")
+local_bin = os.path.join(home, ".local", "bin") if home else ""
+def under(path, root):
+    if not root:
+        return False
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+def refuse(msg):
+    sys.exit("build-canister.sh: " + msg + "; refusing to build")
+def check_ancestors(path, label, check_owner):
+    p = path
+    while True:
+        try:
+            st = os.stat(p)
+        except OSError:
+            refuse("%s (%s) cannot be stat'ed" % (label, p))
+        if st.st_mode & 0o022:
+            refuse("%s (%s) or an ancestor directory is group/world-writable" % (label, p))
+        if check_owner and st.st_uid not in (0, uid):
+            refuse("%s (%s) or an ancestor directory is not owned by the invoking user or root" % (label, p))
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+def check_tool(name):
+    resolved = shutil.which(name)
+    if not resolved or not os.path.isabs(resolved):
+        refuse("%s not resolved to an absolute path" % name)
+    if not stat.S_ISREG(os.stat(resolved).st_mode):
+        refuse("%s (%s) is not a regular file" % (name, resolved))
+    roots = temp_roots + [pwd, local_bin, os.path.realpath(local_bin)]
+    for candidate in (resolved, os.path.realpath(resolved)):
+        for root in roots:
+            if under(candidate, root):
+                refuse("%s canonicalizes inside a temp dir, the workspace, or ~/.local/bin (%s)" % (name, candidate))
+        check_ancestors(candidate, name, True)
+for _t in ("cargo", "rustc", "python3"):
+    check_tool(_t)
+real_home = os.path.realpath(home)
+for root in temp_roots + [pwd]:
+    if under(real_home, root):
+        refuse("HOME canonicalizes inside a temp dir or the workspace (%s)" % real_home)
+check_ancestors(real_home, "HOME", False)
+for env_name, suffix in (("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")):
+    eff = os.environ.get(env_name) or os.path.join(home, suffix)
+    if os.path.realpath(eff) != os.path.join(real_home, suffix):
+        refuse("%s canonicalizes outside the invoking user's home (%s)" % (env_name, eff))
+PYEOF
+then
+  echo "build-canister.sh: canonical HOME/toolchain/tool path check failed (see above); refusing to build" >&2
+  exit 1
+fi
+unset _tool_uid
+unset -f _refuse_unsafe_tool_path
 # F-42/F-58/F-59/F-66: refuse .cargo/config redirection
 # (linker/rustc/rustflags/target) everywhere Cargo reads it: every
 # ancestor of this tree up to /, plus $CARGO_HOME (default
@@ -116,15 +237,16 @@ def walk(node, section=None, in_build=False):
 try:
     import tomllib
 except ModuleNotFoundError:
-    tomllib = None
-if tomllib is not None:
-    try:
-        data = tomllib.loads(text)
-    except Exception:
-        sys.exit(1)
-    if walk(data):
-        sys.exit(1)
-elif re.search(r'(?m)(?:^|[{,])\s*(?:[A-Za-z0-9_-]+\s*\.\s*)?["\']?(?:linker|rustc|rustc-wrapper|rustc-workspace-wrapper|rustflags|target|target-dir|patch|source|net|proxy)["\']?\s*(?:\.|=)', text):
+    # F-88: fail closed. The old regex fallback was evadable (quoted/
+    # dotted keys, inline tables, whitespace tricks it did not cover)
+    # while claiming "no unsafe fallback" — a python3 without tomllib
+    # (<3.11) must refuse every config, not guess at it.
+    sys.exit(1)
+try:
+    data = tomllib.loads(text)
+except Exception:
+    sys.exit(1)
+if walk(data):
     sys.exit(1)
 sys.exit(0)
 PYEOF
@@ -150,26 +272,9 @@ done
 unset _cfg _dir _cargo_home
 unset -f _refuse_cargo_config
 export CARGO_BUILD_TARGET=wasm32-unknown-unknown
-# F-42: resolved build tools must be absolute and outside this tree//tmp.
-for _tool in cargo rustc python3; do
-  _resolved="$(command -v "$_tool" || true)"
-  case "$_resolved" in
-    /*) ;;
-    *) echo "build-canister.sh: $_tool not resolved to an absolute path; refusing to build" >&2; exit 1 ;;
-  esac
-  case "$_resolved/" in
-    "$PWD"/*|/tmp/*|/private/tmp/*|/var/tmp/*|/var/folders/*|"${HOME}/.local/bin"/*)
-      echo "build-canister.sh: $_tool resolves inside the workspace, a temp dir, or ~/.local/bin ($_resolved); refusing to build" >&2; exit 1 ;;
-  esac
-  # F-76: a tool under ~/.cargo/bin (rustup shims live there) or anywhere
-  # else that is group/world-writable — file or parent dir — trusts
-  # every local user to swap the compiler. Refuse; a normally installed
-  # toolchain (0755 files in a 0755 ~/.cargo/bin) passes.
-  if [ -n "$(find "$_resolved" -maxdepth 0 -perm /022 2>/dev/null)" ] || [ -n "$(find "$(dirname "$_resolved")" -maxdepth 0 -perm /002 2>/dev/null)" ]; then
-    echo "build-canister.sh: $_tool ($_resolved) or its directory is group/world-writable; refusing to build" >&2; exit 1
-  fi
-done
-unset _tool _resolved
+# F-42/F-76/F-88: tool validation moved above the first python3 use
+# (see _refuse_unsafe_tool_path + the canonical re-check); nothing
+# here re-resolves or re-trusts PATH after the config check.
 # F-12/F-27/F-43: disable globbing and never word-split $PWD. Validate
 # ONLY the repo-local components below the attestation dir ("." and
 # "target") through an O_NOFOLLOW descriptor walk, creating target/
