@@ -1,3 +1,3 @@
-module github.com/swcstudiospace/wanda-bot/guest
+module github.com/swcstudiospace/forge-bot/guest
 
 go 1.27

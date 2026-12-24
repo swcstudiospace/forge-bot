@@ -13,7 +13,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/swcstudiospace/wanda-bot/guest/executor"
+	"github.com/swcstudiospace/forge-bot/guest/executor"
 )
 
 const tokenName = "WANDA_EXECUTOR_TOKEN"
