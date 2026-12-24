@@ -14,7 +14,7 @@ Wanda.Host (rest_for_one)
 └── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits, boundedly (30 s), until the session has taken what it emitted; then the piece is dropped.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits until the session has taken what it emitted; if the session is gone, the piece is dropped.
 
 ## Options
 

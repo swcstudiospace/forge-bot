@@ -207,6 +207,7 @@ defmodule Wanda.Projection do
     message =
       row
       |> Map.take(["id", "lane", "source"])
+      |> Map.merge(Map.take(accepted, ["lane", "source"]))
       |> Map.merge(%{"role" => "user", "content" => accepted["content"]})
 
     %{

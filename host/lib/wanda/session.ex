@@ -177,12 +177,12 @@ defmodule Wanda.Session do
   def handle_info({:task_timeout, ref}, state) when is_map_key(state.tasks, ref) do
     {kind, _meta, task} = Map.fetch!(state.tasks, ref)
 
-    # An answer that came in as the time ran out is kept, except a tool's {:error,_} racing
-    # the timeout: it is reported with the timeout wording, like an unanswered tool.
+    # An answer that came in as the time ran out is kept as it is, error included.
+    # The timeout wording applies only when shutdown had to kill an unanswered task.
     result =
       case Task.shutdown(task, :brutal_kill) do
         {:ok, result} ->
-          timed_out_result(kind, result)
+          result
 
         _unanswered ->
           Logger.warning("session #{state.id}: a #{kind} task ran out of time")
@@ -382,14 +382,15 @@ defmodule Wanda.Session do
     {start_task(state, :model, nil, work, emit_ref), []}
   end
 
-  # Bounded backpressure: an emitting provider/executor waits for the session (a core step is
-  # at most 30 s), then the piece is dropped. Any exit -- gone, shutdown, timeout, killed --
-  # drops the piece instead of crashing the task as an executor/model failure.
-  @emit_ms 30_000
+  # Backpressure: an emitting provider/executor waits until the session has taken the piece.
+  # The monitored call therefore has no timeout: a core step may hold the session for 30 s
+  # (and a chain of steps for longer), and a timed-out call would drop the piece and could
+  # leave a late reply behind. A session that is gone drops the piece, as an explicit
+  # {:error, :dropped} rather than a success, instead of crashing the task.
   defp emit_call(session, message) do
-    GenServer.call(session, message, @emit_ms)
+    GenServer.call(session, message, :infinity)
   catch
-    :exit, _reason -> :ok
+    :exit, _reason -> {:error, :dropped}
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
@@ -514,14 +515,20 @@ defmodule Wanda.Session do
   # :same / :different for an id already queued or admitted, else :new. Admitted inputs are
   # found in the context messages (already retained for the model), not a separate forever-set.
   defp duplicate_input(state, %{"id" => id} = input) do
-    fields = ["id", "lane", "source", "content"]
-
     queued = Enum.find(state.projection.queue, &(&1["id"] == id))
 
     admitted =
       Enum.find(state.projection.messages, &(&1["role"] == "user" and &1["id"] == id))
 
     existing = queued || admitted
+
+    # Only fields the retained entry actually holds can be compared: an admitted
+    # message may not hold lane/source (older journals), so comparing absent
+    # fields would misclassify an exact retry as :different.
+    fields =
+      for field <- ["id", "lane", "source", "content"],
+          not is_nil(existing) and Map.has_key?(existing, field),
+          do: field
 
     cond do
       is_nil(existing) -> :new
@@ -673,9 +680,6 @@ defmodule Wanda.Session do
     Logger.warning("session #{state.id}: no reply from the model: #{inspect(message)}")
     drive(state, [{"model.error", %{}}])
   end
-
-  defp timed_out_result(:tool, {:error, _content}), do: {:error, late(:tool)}
-  defp timed_out_result(_kind, result), do: result
 
   # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
   defp kept?(state, content) do

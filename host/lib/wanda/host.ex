@@ -330,7 +330,7 @@ defmodule Wanda.Host do
       |> Enum.flat_map(fn {name, count} -> if count > 1, do: [name], else: [] end)
       |> Enum.sort()
 
-    with [_ | _] = [_ | _] <- [twice], do: refuse("tools named twice: #{inspect(twice)}")
+    with [_ | _] <- twice, do: refuse("tools named twice: #{inspect(twice)}")
   end
 
   defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do
