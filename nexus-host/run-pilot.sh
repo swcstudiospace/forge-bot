@@ -26,15 +26,29 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # existing non-directory. The default $HOME/forge-icp-nexus/db, and a
 # not-yet-existing override path, pass (bootstrap creates it).
 if [ -n "$D" ] && command -v realpath >/dev/null 2>&1; then D=$(realpath -m "$D"); fi
+REPO_ROOT=$(dirname "$SCRIPT_DIR")
 case $D in
   /*) ;;
   *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
 esac
 case $D in
-  /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|"$HOME"|"$SCRIPT_DIR"|"$(dirname "$SCRIPT_DIR")")
-    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is a system, home, or repo/script directory, not a pilot DB path" >&2; exit 1 ;;
-  "$SCRIPT_DIR"/*)
-    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside the script/repo directory $SCRIPT_DIR" >&2; exit 1 ;;
+  /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|"$HOME"|"$REPO_ROOT")
+    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is a system, home, or repo directory, not a pilot DB path" >&2; exit 1 ;;
+  "$REPO_ROOT"/*)
+    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside the repo directory $REPO_ROOT" >&2; exit 1 ;;
+esac
+# System-tree subdirectories (e.g. /etc/<path>) are refused too, not
+# just the exact entries above; /tmp/<path> scratch and the $HOME
+# subtree (the default $HOME/forge-icp-nexus/db) remain allowed.
+case $D in
+  /bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/opt/*|/proc/*|/root/*|/run/*|/sbin/*|/srv/*|/sys/*|/usr/*|/var/*|/home/*)
+    case $D in
+      "$HOME"/*) ;;
+      *) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside a system directory, not a pilot DB path" >&2; exit 1 ;;
+    esac ;;
+esac
+case $REPO_ROOT in
+  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the repo directory $REPO_ROOT (rm -rf would delete it)" >&2; exit 1 ;;
 esac
 case $SCRIPT_DIR in
   "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the script/repo directory $SCRIPT_DIR (rm -rf would delete it)" >&2; exit 1 ;;
@@ -48,14 +62,30 @@ fi
 mkdir -p "$(dirname "$D")" "$(dirname "$LOG")"
 exec > >(tee "$LOG") 2>&1
 
-# Atomic writer lock (mkdir is atomic) held for the whole wipe+bootstrap
-# sequence in a lockdir beside $D (not inside $D, so the wipe cannot
-# delete it and each host invocation still sees only the server lock).
-# A lock whose recorded pid is dead is stale (crashed holder) and is
-# reclaimed; a live holder refuses. Released on exit via trap.
+# Atomic writer lock held for the whole wipe+bootstrap sequence
+# beside $D (not inside $D, so the wipe cannot delete it and each host
+# invocation still sees only the server lock). flock on an fd held for
+# the whole run is atomic and kernel-released on holder death, so no
+# stale-lock reclaim race exists: two starters cannot both acquire,
+# and a crashed holder never leaves a lock to race over. The lockfile
+# itself is deliberately left behind on release — unlinking a flock
+# file while/after holding it would let a new opener lock a fresh
+# inode concurrently. Falls back to mkdir only where flock is absent,
+# refusing (never racing to reclaim) a lock whose pid cannot be
+# proven dead-and-still-that-lockdir.
+WRITER_LOCKFILE="$(dirname "$D")/.forge-nexus-host-writer.lock"
 WRITER_LOCKDIR="$(dirname "$D")/.forge-nexus-host-writer.lockdir"
 acquire_writer_lock() {
-  local attempt pid
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$WRITER_LOCKFILE"
+    if ! flock -n 9; then
+      echo "ERROR: writer lock $WRITER_LOCKFILE held by pid $(cat "$WRITER_LOCKFILE" 2>/dev/null || echo '<unknown>') — another run-pilot/host run is active; stop it first" >&2
+      return 1
+    fi
+    printf '%s\n' "$$" >&9
+    return 0
+  fi
+  local attempt pid trash reaped
   for attempt in 1 2; do
     if mkdir "$WRITER_LOCKDIR" 2>/dev/null; then
       printf '%s\n' "$$" > "$WRITER_LOCKDIR/pid"; return 0
@@ -64,8 +94,20 @@ acquire_writer_lock() {
     case $pid in
       ''|*[!0-9]*) ;;
       *) if ! kill -0 "$pid" 2>/dev/null; then
-           echo "WARN: stale writer lock $WRITER_LOCKDIR (pid $pid dead) — reclaiming" >&2
-           rm -rf "$WRITER_LOCKDIR"; continue
+           # Reclaim by atomic rename to a unique trash path, then
+           # verify the renamed dir still carries the dead pid we
+           # targeted before deleting it. If it carries any other
+           # pid, a competing starter recreated the lockdir after
+           # our read: restore it (only into the still-absent
+           # lockdir) and refuse instead of deleting a live lock.
+           trash="$WRITER_LOCKDIR.reclaim.$$.$attempt"
+           if mv "$WRITER_LOCKDIR" "$trash" 2>/dev/null; then
+             reaped=$(cat "$trash/pid" 2>/dev/null || true)
+             if [ "$reaped" = "$pid" ]; then
+               rm -rf "$trash"; continue
+             fi
+             if [ ! -e "$WRITER_LOCKDIR" ]; then mv "$trash" "$WRITER_LOCKDIR" 2>/dev/null || true; fi
+           fi
          fi ;;
     esac
     echo "ERROR: writer lock $WRITER_LOCKDIR held by pid ${pid:-<unknown>} — another run-pilot/host run is active; stop it first" >&2
@@ -74,7 +116,10 @@ acquire_writer_lock() {
   echo "ERROR: could not acquire writer lock $WRITER_LOCKDIR" >&2; return 1
 }
 release_writer_lock() {
-  if [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
+  if command -v flock >/dev/null 2>&1; then
+    flock -u 9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+  elif [ "$(cat "$WRITER_LOCKDIR/pid" 2>/dev/null || true)" = "$$" ]; then
     rm -rf "$WRITER_LOCKDIR"
   fi
 }

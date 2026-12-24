@@ -112,6 +112,7 @@ fn ensure_single_operation(count: usize) -> Result<()> {
 /// must enforce the same server-stopped precondition run-pilot.sh
 /// checks, not just comment it: opening the DB with lock: None while
 /// the server holds that lock can corrupt/diverge the DB.
+#[allow(dead_code)]
 fn ensure_server_stopped(db_path: &str) -> Result<()> {
     let lock = std::path::Path::new(db_path).join(".anda-nexus-writer.lock");
     if lock.exists() {
@@ -123,6 +124,56 @@ fn ensure_server_stopped(db_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Single-writer lock guard held across the DB open and for the
+/// host process's whole command. A bare exists() check before
+/// connect() is a check-then-open TOCTOU: a pilot server (or another
+/// host process) starting after the check would open the same DB
+/// concurrently. Acquiring the very lockfile the server uses with
+/// create_new (O_EXCL) is atomic — exactly one contender wins — and
+/// holding the created file (and its presence at the server's lock
+/// path) for the command's lifetime means a server starting later
+/// sees the held lock and refuses instead of opening concurrently.
+/// Removed on drop; a killed host leaves the file behind, which
+/// fails closed (a human must confirm the server is stopped and
+/// remove it) rather than silently allowing a concurrent open.
+struct HostWriterLock {
+    path: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+impl Drop for HostWriterLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_host_writer_lock(db_path: &str) -> Result<HostWriterLock> {
+    let dir = std::path::Path::new(db_path);
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("could not create DB dir {db_path} to acquire writer lock"))?;
+    let lock_path = dir.join(".anda-nexus-writer.lock");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{}", std::process::id());
+            Ok(HostWriterLock {
+                path: lock_path,
+                _file: file,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+            "refusing to open DB at {db_path}: {} present — pilot server appears running; stop it before running forge-nexus-host (single-writer lock)",
+            lock_path.display()
+        ),
+        Err(e) => Err(e)
+            .with_context(|| format!("could not acquire writer lock {}", lock_path.display())),
+    }
+}
+
 fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     if allowed.contains(&short) {
         Ok(())
@@ -131,16 +182,20 @@ fn validate_principal(short: &str, allowed: &[&str], flag: &str) -> Result<()> {
     }
 }
 
-async fn connect(db_path: &str) -> Result<CognitiveNexus> {
-    ensure_server_stopped(db_path)?;
+async fn connect(db_path: &str) -> Result<(CognitiveNexus, HostWriterLock)> {
+    // Atomically acquire the single-writer lock BEFORE opening and
+    // return its guard so the caller holds it for the whole command;
+    // a check-then-open with no lock held across the open would let
+    // a server starting after the check open the DB concurrently.
+    let lock_guard = acquire_host_writer_lock(db_path)?;
     // Mirror anda_cognitive_nexus_server's storage stack exactly (its
     // main.rs build_object_store + DBConfig): a plain LocalFileSystem
     // rejects PutMode::Update writes; the server wraps it in a MetaStore
     // (capacity 100_000) with fsync, and configures the DB storage as
     // below. The host must open the DB the same way or bootstrap fails
     // and, worse, could diverge from the server's view of the data.
-    // The single-writer lock check above (not lock: None below) is what
-    // enforces server-stopped for direct invocations.
+    // The writer-lock guard acquired above and held by the caller
+    // (not lock: None below) is what enforces server-stopped.
     let local = LocalFileSystem::new_with_prefix(db_path)?.with_fsync(true);
     let store = MetaStoreBuilder::new(local, 100_000).build();
     let db = AndaDB::connect(
@@ -160,7 +215,7 @@ async fn connect(db_path: &str) -> Result<CognitiveNexus> {
         },
     )
     .await?;
-    Ok(CognitiveNexus::connect(Arc::new(db)).await?)
+    Ok((CognitiveNexus::connect(Arc::new(db)).await?, lock_guard))
 }
 
 fn arg(args: &[String], name: &str) -> Result<String> {
@@ -193,7 +248,7 @@ async fn main() -> Result<()> {
     match cmd {
         "bootstrap" => {
             let db = arg(&args, "--db")?;
-            let nexus = connect(&db).await?;
+            let (nexus, _host_lock) = connect(&db).await?;
             nexus
                 .install_and_activate(
                     &[("bundled", COGNITIVE_MEMORY), ("bundled", GENERAL_DOMAIN)],
@@ -259,7 +314,7 @@ async fn main() -> Result<()> {
             let short = arg(&args, "--principal")?;
             validate_principal(&short, &["forge", "cosmo", "ove"], "--principal")?;
             let actor = arg(&args, "--actor")?;
-            let nexus = connect(&db).await?;
+            let (nexus, _host_lock) = connect(&db).await?;
             let binding = nexus
                 .governance()
                 .create_binding(
@@ -291,7 +346,7 @@ async fn main() -> Result<()> {
             validate_principal(&as_who, &["system", "forge", "cosmo", "ove"], "--as")?;
             let file = arg(&args, "--file")?;
             let statement = std::fs::read_to_string(&file)?;
-            let nexus = connect(&db).await?;
+            let (nexus, _host_lock) = connect(&db).await?;
             let session = if as_who == "system" {
                 nexus.system_session()
             } else {
@@ -337,8 +392,8 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        arg, ensure_server_stopped, ensure_single_operation, is_already_present_grant_error,
-        optional_arg, parse_params, validate_principal,
+        acquire_host_writer_lock, arg, ensure_server_stopped, ensure_single_operation,
+        is_already_present_grant_error, optional_arg, parse_params, validate_principal,
     };
 
     #[test]
@@ -398,6 +453,28 @@ mod tests {
         assert!(ensure_server_stopped(&path).is_ok());
         std::fs::write(dir.join(".anda-nexus-writer.lock"), "1234").unwrap();
         assert!(ensure_server_stopped(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn host_writer_lock_is_exclusive_while_held_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-nexus-host-acquire-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.to_str().unwrap().to_string();
+        {
+            let _guard = acquire_host_writer_lock(&path).unwrap();
+            // A second contender (server or host) cannot also hold it.
+            assert!(acquire_host_writer_lock(&path).is_err());
+        }
+        // Drop released it: a fresh acquire succeeds.
+        let _guard = acquire_host_writer_lock(&path).unwrap();
+        drop(_guard);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

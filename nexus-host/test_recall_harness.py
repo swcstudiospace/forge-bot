@@ -27,6 +27,13 @@ class OffQueryTests(unittest.TestCase):
         self.assertIn(["P-1"], surfaced)
         self.assertTrue(any(surfaced))
 
+    def test_count_sanity_query_never_counts_as_surfacing(self):
+        # F-56: unrelated off entries must not make COUNT a hit.
+        unrelated = [{"id": "P-9", "text": "unrelated local note"}]
+        count_q = [q for q in rh.QUERIES if "COUNT" in q][0]
+        self.assertEqual(rh.run_off_query(count_q, unrelated), [])
+        self.assertEqual(rh.run_off_query(count_q, SEEDED), [])
+
 
 class FirstResultTests(unittest.TestCase):
     def test_empty_results_is_an_error_not_indexerror(self):
@@ -131,6 +138,18 @@ class OffCorpusLoadTests(unittest.TestCase):
                  mock.patch("sys.argv", argv), \
                  redirect_stdout(io.StringIO()):
                 return rh.main()
+
+    def test_existing_directory_off_store_is_error_not_empty(self):
+        # F-57: an existing non-file store must fail, not look absent.
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                rh.load_off_corpus(d)
+
+    def test_unrelated_off_entries_do_not_fail_verdict(self):
+        # F-56 integration: unrelated entries surface nothing.
+        unrelated = [{"id": "P-9", "text": "unrelated local note"}]
+        self.assertEqual(self._main_with_off_corpus(unrelated), 0)
 
     def test_seeded_off_store_fails_verdict__empty_store_passes(self):
         # F-35: main() consults the on-disk off store; memory planted

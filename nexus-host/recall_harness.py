@@ -87,6 +87,13 @@ def load_off_corpus(path=None) -> list:
                    Path(os.environ.get("FORGE_LOCAL_MEMORY_FILE",
                                        DEFAULT_OFF_CORPUS_PATH)))
     if not corpus_path.is_file():
+        # Absence is an empty corpus; an existing non-file (e.g. a
+        # directory) is a misconfigured store and must FAIL, never be
+        # indistinguishable from absent (which would let OFF pass on
+        # an unexamined path).
+        if corpus_path.exists() or corpus_path.is_symlink():
+            raise RuntimeError(
+                f"off corpus {corpus_path} exists but is not a file")
         return []
     data = json.loads(corpus_path.read_text())
     if not isinstance(data, list):
@@ -143,7 +150,11 @@ def run_off_query(query: str, corpus: list) -> list:
         term = m.group(1)
         return [p["id"] for p in corpus if term in p.get("text", "")]
     if "COUNT" in query and "ASSERTION" in query:
-        return [len(corpus)] if corpus else []
+        # Sanity count only: it counts unrelated local entries too, so
+        # it must never count as recall surfacing (returning the count
+        # would force FAIL for any non-empty off corpus even when the
+        # seeded proposition did not leak).
+        return []
     m = re.search(r'name: "([^"]+)"', query)
     if m:
         name = m.group(1)

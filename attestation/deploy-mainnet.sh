@@ -60,6 +60,11 @@ principal_crc_ok() {
     done
   done
   [ "$acc" -eq 0 ] || return 1
+  # Canonical length: a canonical encoding leaves <5 padding bits.
+  # Appending 'a' (five zero bits) to a principal with <=2 leftover
+  # bits leaves bytes/CRC/acc unchanged but pushes accbits to >=5;
+  # such non-canonical text can never match the printed principal.
+  [ "$accbits" -lt 5 ] || return 1
   [ "${#bytes[@]}" -ge 4 ] || return 1
   for ((n = 0; n < 256; n++)); do
     c2=$n
@@ -118,10 +123,31 @@ verify_sole_controller() {
 
 # Abort on an unverified controller set: best-effort delete so no
 # wrongly-controlled canister is left behind, then exit 4. The ICP
-# already converted to cycles by create is not recoverable.
+# already converted to cycles by create is not recoverable. Delete
+# requires a controller: forge-mainnet is deliberately NOT one, so
+# deleting as Forge alone would be unauthorized (and silently
+# ignored) whenever the wrong set excludes Forge. Try the Ove
+# installer identity first (covers the supplemental-controller case
+# where Ove is in the wrong set alongside others), then Forge, and
+# report failure explicitly instead of swallowing it — a canister
+# that could not be deleted is left behind for manual deletion by
+# one of its actual controllers.
 abort_unverified_controller() {
   echo "REFUSED: deleting unverified canister $CANISTER_ID (best-effort; converted ICP is not recoverable)." >&2
-  "$ICP_CLI" canister delete --network ic "$CANISTER_ID" >/dev/null 2>&1 || true
+  local deleted=1 candidate
+  local -a candidates=()
+  if [ -n "${OVE_IDENTITY:-}" ]; then candidates+=("$OVE_IDENTITY"); fi
+  candidates+=("forge-mainnet")
+  for candidate in "${candidates[@]}"; do
+    "$ICP_CLI" identity default "$candidate" >/dev/null 2>&1 || continue
+    if "$ICP_CLI" canister delete --network ic "$CANISTER_ID" >/dev/null 2>&1; then
+      deleted=0; break
+    fi
+  done
+  "$ICP_CLI" identity default forge-mainnet >/dev/null 2>&1 || true
+  if [ "$deleted" -ne 0 ]; then
+    echo "REFUSED: could not delete unverified canister $CANISTER_ID — no available identity is a controller of its actual set; it is LEFT BEHIND. Delete it manually as a controller: icp canister delete --network ic $CANISTER_ID" >&2
+  fi
   exit 4
 }
 
