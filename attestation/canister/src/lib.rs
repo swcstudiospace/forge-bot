@@ -321,15 +321,23 @@ fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
     entry.log_index != u64::MAX && dedup_key(&entry_input(entry), &entry.attested_by) == key
 }
 
-/// DEDUP value packing: low 32 bits are the log index; high 32 bits are
-/// the reviewer total *after* counting this entry. The DEDUP insert is
-/// the promise written before the REVIEWER_COUNTS increment, so a trap
-/// between the two writes is healed on a dedup-hit retry by raising the
-/// stored total to the promised value (absolute, hence idempotent).
-/// Legacy values (pre-packing) have zero high bits and promise nothing.
-/// Log indices stay below 2^32 under `MAX_TOTAL_ATTESTATIONS`.
+/// DEDUP value packing: low 32 bits are the log index; the next 31 bits
+/// are the reviewer total *after* counting this entry; the top bit is
+/// the COUNTED flag. The DEDUP insert (promise, flag clear) is written
+/// before the REVIEWER_COUNTS increment, so a trap between the two
+/// writes leaves an uncounted promise that a dedup-hit retry heals;
+/// after the increment the value is rewritten with COUNTED set so later
+/// retries are no-ops. Legacy values (pre-packing) have zero high bits
+/// and promise nothing. Log indices stay below 2^32 under
+/// `MAX_TOTAL_ATTESTATIONS`; reviewer totals are far below 2^31.
+const DEDUP_COUNTED_FLAG: u64 = 1 << 63;
+
 fn dedup_packed_value(log_index: u64, counted_total: u64) -> u64 {
-    (counted_total << 32) | (log_index & 0xFFFF_FFFF)
+    DEDUP_COUNTED_FLAG | ((counted_total & 0x7FFF_FFFF) << 32) | (log_index & 0xFFFF_FFFF)
+}
+
+fn dedup_promise_value(log_index: u64, counted_total: u64) -> u64 {
+    ((counted_total & 0x7FFF_FFFF) << 32) | (log_index & 0xFFFF_FFFF)
 }
 
 fn dedup_log_index(packed: u64) -> u64 {
@@ -337,14 +345,38 @@ fn dedup_log_index(packed: u64) -> u64 {
 }
 
 fn dedup_counted_total(packed: u64) -> u64 {
-    packed >> 32
+    (packed >> 32) & 0x7FFF_FFFF
 }
 
-/// Reviewer total after healing a dedup-hit retry: never lowers the
-/// stored total (later distinct entries already counted stay counted),
-/// so a completed entry's retry is a no-op and a trapped one catches up.
-fn healed_reviewer_count(current: u64, promised_total: u64) -> u64 {
-    current.max(promised_total)
+fn dedup_is_counted(packed: u64) -> bool {
+    packed & DEDUP_COUNTED_FLAG != 0
+}
+
+/// Reviewer total after healing a dedup-hit retry (F-9). A COUNTED value
+/// was fully applied to REVIEWER_COUNTS, so the retry is a no-op beyond
+/// never lowering the stored total. An uncounted promise means the
+/// trapped entry itself may not be counted — even if a different
+/// distinct entry committed in between and raised the count to this
+/// entry's promised total — so healing accounts for this entry itself:
+/// at least `promised`, and at least `current + 1`. (If a trap struck
+/// after the count increment but before the COUNTED rewrite, this
+/// over-counts by one; that direction fails safe for the quota cap.)
+/// Legacy zero-promise values heal nothing.
+fn healed_reviewer_count(current: u64, packed: u64) -> u64 {
+    let promised = dedup_counted_total(packed);
+    if dedup_is_counted(packed) {
+        current.max(promised)
+    } else if promised == 0 {
+        current
+    } else {
+        current.saturating_add(1).max(promised)
+    }
+}
+
+fn genesis_checkpoint_bytes() -> Vec<u8> {
+    let mut v = 0u64.to_be_bytes().to_vec();
+    v.extend_from_slice(&genesis_root());
+    v
 }
 
 /// First entry in iteration order that is valid and matches `key`.
@@ -425,6 +457,19 @@ thread_local! {
             MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(5)))
         )
     );
+
+    /// F-10: checkpoint anchor for bounded validation — 8-byte BE next
+    /// unverified index followed by the 32-byte chain root after the
+    /// last checkpoint-validated entry (genesis anchor initially).
+    /// Entries before the anchor were validated when the checkpoint
+    /// advanced through them; entries at/after it are validated by a
+    /// bounded forward walk from the anchor, never a genesis walk.
+    static CHECKPOINT: RefCell<StableCell<Vec<u8>, Memory>> = RefCell::new(
+        StableCell::init(
+            MEMORY_MANAGER.with(|m| m.borrow().get(MemoryId::new(6))),
+            genesis_checkpoint_bytes(),
+        )
+    );
 }
 
 fn current_root() -> [u8; 32] {
@@ -481,12 +526,121 @@ fn stored_entry_self_valid(idx: u64, entry: &Attestation) -> bool {
             .eq_ignore_ascii_case(&hex::encode(genesis_root()))
 }
 
+/// Persisted checkpoint anchor `(next_unverified_index, root_after_last_validated)`.
+/// A short/corrupt cell falls back to the genesis anchor.
+fn checkpoint_anchor() -> (u64, [u8; 32]) {
+    CHECKPOINT.with(|c| {
+        let v = c.borrow().get().clone();
+        if v.len() != 40 {
+            return (0, genesis_root());
+        }
+        let mut next = [0u8; 8];
+        next.copy_from_slice(&v[..8]);
+        let mut root = [0u8; 32];
+        root.copy_from_slice(&v[8..]);
+        (u64::from_be_bytes(next), root)
+    })
+}
+
+fn store_checkpoint(next: u64, root: [u8; 32]) {
+    let mut v = next.to_be_bytes().to_vec();
+    v.extend_from_slice(&root);
+    let _ = CHECKPOINT.with(|c| c.borrow_mut().set(v));
+}
+
+/// Advance the checkpoint over stored entries up to `up_to` (inclusive),
+/// recomputing each link from the anchor root. Bounded to one
+/// `MAX_SCAN_PER_CALL` window per call; repeated update calls walk the
+/// checkpoint forward until it catches up with the tip. Stops (fails
+/// closed) at the first missing/broken entry.
+fn advance_checkpoint(up_to: u64) {
+    let (mut next, mut root) = checkpoint_anchor();
+    let start = (next, root);
+    let mut steps = 0u64;
+    while next <= up_to && steps < MAX_SCAN_PER_CALL {
+        let Some(entry) = LOG.with(|l| l.borrow().get(&next)) else {
+            break;
+        };
+        if entry.log_index != next {
+            break;
+        }
+        match recompute_entry(&entry, &root) {
+            Some(r) => {
+                root = r;
+                next = next.saturating_add(1);
+                steps += 1;
+            }
+            None => break,
+        }
+    }
+    if (next, root) != start {
+        store_checkpoint(next, root);
+    }
+}
+
+/// Bounded validity w.r.t. a checkpoint anchor (F-10), replacing the
+/// unbounded walk to genesis on production paths. `get_entry` fetches
+/// a stored entry by index (production: LOG; tests: an in-memory map).
+/// - `idx == 0`: genesis is the anchor; self-validity suffices.
+/// - `idx` before the anchor: the checkpoint previously validated the
+///   chain through `idx`, so a self-valid entry is accepted when it is
+///   the checkpointed tip (recomputed root equals the anchor root) or
+///   links to a self-valid successor toward the anchor — O(1).
+/// - `idx` at/after the anchor: recompute forward from the anchor,
+///   but only within one `MAX_SCAN_PER_CALL` window; farther entries
+///   fail closed until update calls advance the checkpoint past them.
+fn valid_from_anchor(
+    idx: u64,
+    entry: &Attestation,
+    anchor_next: u64,
+    anchor_root: [u8; 32],
+    mut get_entry: impl FnMut(u64) -> Option<Attestation>,
+) -> bool {
+    if !stored_entry_self_valid(idx, entry) {
+        return false;
+    }
+    if idx == 0 {
+        return true;
+    }
+    if idx < anchor_next {
+        if idx == anchor_next.saturating_sub(1) {
+            return recomputed_entry_root(entry) == Some(anchor_root);
+        }
+        let Some(succ) = get_entry(idx + 1) else {
+            return false;
+        };
+        return succ.log_index == idx + 1
+            && succ.prev_hash.eq_ignore_ascii_case(&entry.entry_hash)
+            && stored_entry_self_valid(idx + 1, &succ);
+    }
+    if idx - anchor_next >= MAX_SCAN_PER_CALL {
+        return false;
+    }
+    let mut root = anchor_root;
+    for i in anchor_next..idx {
+        let Some(e) = get_entry(i) else {
+            return false;
+        };
+        if e.log_index != i {
+            return false;
+        }
+        match recompute_entry(&e, &root) {
+            Some(r) => root = r,
+            None => return false,
+        }
+    }
+    recompute_entry(entry, &root).is_some()
+}
+
 /// F-40: validity is recursive — an entry is valid only if every
 /// predecessor back to genesis is itself valid and linked. Checking
 /// only the immediate predecessor would adopt a tip whose earlier
 /// history was forked/corrupt under a self-consistent successor.
 /// `get_prev` fetches the stored predecessor by index (production:
 /// LOG; tests: an in-memory map), so the walk stays host-testable.
+/// Test-only reference validator (F-10): production paths use the
+/// bounded checkpoint anchor in `valid_from_anchor` instead.
+#[cfg(test)]
 fn chain_valid_to_genesis(
     idx: u64,
     entry: &Attestation,
@@ -514,19 +668,28 @@ fn chain_valid_to_genesis(
     true
 }
 
+/// Bounded production validity (F-10): checkpoint-anchored, never a
+/// walk to genesis, so attest/orphan/reconcile cost stays within one
+/// scan window however long the log grows.
 fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
-    chain_valid_to_genesis(idx, entry, |i| {
+    let (anchor_next, anchor_root) = checkpoint_anchor();
+    valid_from_anchor(idx, entry, anchor_next, anchor_root, |i| {
         LOG.with(|l| l.borrow().get(&i))
     })
 }
 
-/// Last valid entry, scanning down from the tip. A corrupt tip record
-/// (the `u64::MAX` sentinel) must not hide earlier valid entries.
+/// Last valid entry, scanning down from the tip within one bounded
+/// window. A corrupt tip record (the `u64::MAX` sentinel) must not hide
+/// earlier valid entries. `None` means either the log is empty / no
+/// valid entry exists in the window; callers distinguish an exhaustive
+/// scan (tip within one window of genesis) from an inconclusive one.
 fn last_valid_entry() -> Option<(u64, Attestation)> {
     let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k))?;
+    // F-10: advance the checkpoint toward the tip (bounded window) so
+    // the scan below validates against the anchor, not genesis.
+    advance_checkpoint(tip);
     // Bounded fast path: persisted COUNT/ROOT already agreeing with a
-    // self-valid tip needs no genesis walk. The full scan below is the
-    // trap-recovery path for inconsistent state only.
+    // self-valid tip needs no further validation.
     if let Some(tip_entry) = LOG.with(|l| l.borrow().get(&tip)) {
         if stored_entry_self_valid(tip, &tip_entry)
             && COUNT.with(|c| *c.borrow().get()) == tip.saturating_add(1)
@@ -535,18 +698,23 @@ fn last_valid_entry() -> Option<(u64, Attestation)> {
             return Some((tip, tip_entry));
         }
     }
+    // Bounded slow path (trap recovery for inconsistent state only):
+    // at most `MAX_SCAN_PER_CALL` candidates, each validated against
+    // the checkpoint anchor in O(1)/window time — never O(n^2), never
+    // a walk to genesis.
     let mut idx = tip;
-    loop {
+    for _ in 0..MAX_SCAN_PER_CALL {
         if let Some(e) = LOG.with(|l| l.borrow().get(&idx)) {
             if is_valid_stored_entry(idx, &e) {
                 return Some((idx, e));
             }
         }
         if idx == 0 {
-            return None;
+            break;
         }
         idx -= 1;
     }
+    None
 }
 
 /// COUNT/ROOT derived from the last valid entry; the genesis reset
@@ -567,7 +735,19 @@ fn reconcile_target(
 }
 
 fn reconcile_state() -> Option<(u64, Attestation)> {
+    // F-10: `last_valid_entry` is window-bounded and checkpoint-anchored.
+    // An exhaustive scan (empty log, or tip within one window of genesis
+    // with no valid entry) legitimately reconciles to genesis; an
+    // inconclusive scan (no valid entry in the tip window of a longer
+    // log) leaves COUNT/ROOT untouched rather than resetting them from
+    // an unbounded walk — the next calls advance the checkpoint and
+    // retry, and `attest` fails closed on a broken predecessor.
+    let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
     let last_valid = last_valid_entry();
+    let exhaustive = tip.is_none() || tip.is_some_and(|t| t < MAX_SCAN_PER_CALL);
+    if last_valid.is_none() && !exhaustive {
+        return None;
+    }
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
         COUNT.with(|c| {
@@ -625,14 +805,33 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         panic!("attest: reviewer is not on the allowlist");
     }
     if let Some(packed) = DEDUP.with(|d| d.borrow().get(&key)) {
+        let dedup_idx = dedup_log_index(packed);
         // F-27: reconcile first so a trap after LOG/ROOT but before COUNT
         // does not leave count/log_root/find_by_pr/verify inconsistent
         // on this dedup-hit retry path.
         let _ = reconcile_state();
-        // Heal a trap between the DEDUP promise and the REVIEWER_COUNTS
-        // increment: raise the stored total to the promised value.
+        // F-8: revalidate the stored entry at the packed index before
+        // acking it — it must still exist, match this dedup key, and be
+        // valid against the checkpoint anchor. If reconcile re-derived
+        // COUNT/ROOT from an earlier entry because this one was
+        // overwritten/corrupt, trap instead of acking a stale index
+        // whose get_attestation/verify will not match this verdict.
+        let stored = get_attestation(dedup_idx);
+        match &stored {
+            Some(entry)
+                if entry.log_index == dedup_idx
+                    && entry_matches_dedup_key(entry, &key)
+                    && is_valid_stored_entry(dedup_idx, entry) => {}
+            _ => panic!(
+                "attest: dedup entry {dedup_idx} failed revalidation; refusing to ack stale index"
+            ),
+        }
+        // F-9: heal a trap between the DEDUP promise and the
+        // REVIEWER_COUNTS increment, accounting for this trapped entry
+        // itself (see healed_reviewer_count), then mark it COUNTED so
+        // later retries do not heal again.
         let current = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
-        let healed = healed_reviewer_count(current, dedup_counted_total(packed));
+        let healed = healed_reviewer_count(current, packed);
         if healed != current {
             REVIEWER_COUNTS.with(|m| {
                 m.borrow_mut()
@@ -640,8 +839,15 @@ pub fn attest(mut input: AttestationInput) -> u64 {
                     .expect("persist reviewer count");
             });
         }
+        if !dedup_is_counted(packed) && dedup_counted_total(packed) > 0 {
+            DEDUP.with(|d| {
+                d.borrow_mut()
+                    .insert(key.clone(), dedup_packed_value(dedup_idx, healed))
+                    .expect("persist dedup index");
+            });
+        }
         publish_root();
-        return dedup_log_index(packed);
+        return dedup_idx;
     }
     // F-116 follow-up: a prior attempt may have trapped after LOG/ROOT/
     // COUNT but before DEDUP/REVIEWER_COUNTS, leaving an orphaned tip
@@ -659,13 +865,18 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         }
         DEDUP.with(|d| {
             d.borrow_mut()
-                .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1))
+                .insert(key.clone(), dedup_promise_value(orphan_idx, orphan_reviewer_count + 1))
                 .expect("persist dedup index");
         });
         REVIEWER_COUNTS.with(|m| {
             m.borrow_mut()
                 .insert(attested_by.clone(), orphan_reviewer_count + 1)
                 .expect("persist reviewer count");
+        });
+        DEDUP.with(|d| {
+            d.borrow_mut()
+                .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1))
+                .expect("persist dedup index");
         });
         publish_root();
         return orphan_idx;
@@ -728,11 +939,13 @@ pub fn attest(mut input: AttestationInput) -> u64 {
             .set(log_index + 1)
             .expect("persist log count");
     });
-    // DEDUP promise (with the post-increment reviewer total) precedes the
-    // REVIEWER_COUNTS increment so a trap between them is healable above.
+    // DEDUP promise (uncounted, with the post-increment reviewer total)
+    // precedes the REVIEWER_COUNTS increment so a trap between them is
+    // healable above (F-9); the COUNTED rewrite after the increment
+    // makes later retries no-ops.
     DEDUP.with(|d| {
         d.borrow_mut()
-            .insert(key, dedup_packed_value(log_index, reviewer_count + 1))
+            .insert(key.clone(), dedup_promise_value(log_index, reviewer_count + 1))
             .expect("persist dedup index");
     });
     REVIEWER_COUNTS.with(|m| {
@@ -740,6 +953,14 @@ pub fn attest(mut input: AttestationInput) -> u64 {
             .insert(attested_by.clone(), reviewer_count + 1)
             .expect("persist reviewer count");
     });
+    DEDUP.with(|d| {
+        d.borrow_mut()
+            .insert(key, dedup_packed_value(log_index, reviewer_count + 1))
+            .expect("persist dedup index");
+    });
+    // F-10: opportunistically advance the checkpoint over the new tip
+    // (bounded window; usually one step when already caught up).
+    advance_checkpoint(log_index);
     // Publish the chain root as certified data so certified reads can verify
     // the log's tip without trusting a single replica.
     publish_root();
@@ -1442,6 +1663,51 @@ mod tests {
             find_orphan_index(entries.iter().rev().map(|(k, v)| (*k, (*v).clone())), &key, |k, _| k != 0),
             None
         );
+    }
+
+    #[test]
+    fn dedup_heal_accounts_for_trapped_entry_itself() {
+        // F-9: uncounted promise of 5, interleaved distinct entry already
+        // raised the count to the same promised 5 — healing must still
+        // count the trapped entry itself.
+        let promise = dedup_promise_value(2, 5);
+        assert!(!dedup_is_counted(promise));
+        assert_eq!(dedup_counted_total(promise), 5);
+        assert_eq!(dedup_log_index(promise), 2);
+        assert_eq!(healed_reviewer_count(5, promise), 6);
+        assert_eq!(healed_reviewer_count(4, promise), 5);
+        // COUNTED entries and legacy zero-promise values are no-ops.
+        let counted = dedup_packed_value(2, 5);
+        assert!(dedup_is_counted(counted));
+        assert_eq!(healed_reviewer_count(5, counted), 5);
+        assert_eq!(healed_reviewer_count(3, counted), 5);
+        assert_eq!(healed_reviewer_count(5, 2), 5);
+    }
+
+    #[test]
+    fn checkpoint_bounded_validation_and_window_fail_closed() {
+        // F-10: forward-from-genesis anchor validates within the window,
+        // checkpoint-covered entries validate via successor/root checks,
+        // and entries beyond one window from the anchor fail closed.
+        let mut entries: Vec<Attestation> = Vec::new();
+        let mut prev = genesis_root();
+        for i in 0..=(MAX_SCAN_PER_CALL + 5) {
+            let e = record_at(i, 100 + i, prev);
+            prev = root_of(&e);
+            entries.push(e);
+        }
+        let stored: std::collections::HashMap<u64, Attestation> =
+            entries.iter().map(|e| (e.log_index, e.clone())).collect();
+        let at = |i: u64| stored.get(&i).cloned();
+        let tip = MAX_SCAN_PER_CALL + 5;
+        assert!(!valid_from_anchor(tip, &entries[tip as usize], 0, genesis_root(), at));
+        assert!(valid_from_anchor(3, &entries[3], 0, genesis_root(), at));
+        // Anchor past idx: idx is checkpointed tip / links to successor.
+        assert!(valid_from_anchor(3, &entries[3], 4, root_of(&entries[3]), at));
+        assert!(valid_from_anchor(2, &entries[2], 4, root_of(&entries[3]), at));
+        let mut tampered = entries[2].clone();
+        tampered.score = "5/5".to_string();
+        assert!(!valid_from_anchor(2, &tampered, 4, root_of(&entries[3]), at));
     }
 
     #[test]

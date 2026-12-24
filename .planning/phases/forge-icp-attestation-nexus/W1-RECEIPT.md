@@ -16,9 +16,10 @@ provisioner ran `realm up` because the sandbox was `unbound` — self-report).
 
 - `cargo test -p forge-attestation-canister` → **3 passed, 0 failed**,
   TEST_EXIT=0 at drill time. (chain_is_deterministic, chain_detects_field_tamper,
-  chain_detects_order_tamper.) Errata (F-92): the suite has since grown
-  to 12 canister tests at HEAD — the "3" above is the historical count,
-  not a current one; re-run the command on a fresh checkout.
+  chain_detects_order_tamper.) Errata (F-92/F-11): the suite has since
+  grown well beyond the drill-time count — the "3" above is the
+  historical count, not a current one; re-run the command on a fresh
+  checkout for the current count and result.
 - `bash build-canister.sh` → WASM_EXIT=0; `forge-attestation.wasm` 907,735 bytes.
 - `cargo build --release -p forge-attestation-outbox` → OUTBOX_EXIT=0.
 
