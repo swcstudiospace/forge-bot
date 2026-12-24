@@ -1757,9 +1757,15 @@ async fn main() -> Result<()> {
             // F-20: read-only listing — never quarantine (write files)
             // without holding the lock; corrupt lines are skipped.
             let mut entries = read_entries_readonly(&data_dir)?;
-            entries.extend(read_spill_entries_readonly(&data_dir)?);
+            // F-33: resolve orphan claims against the base entries BEFORE
+            // extending with spill — orphan_claim_entries counts the
+            // spill file itself once, so extending first double-counted
+            // spill copies and could absorb a legitimate duplicate
+            // verdict present only in an orphan claim.
             // F-87: count orphan-claim entries recovered on next flush.
-            entries.extend(orphan_claim_entries(&data_dir, &entries, false)?);
+            let orphans = orphan_claim_entries(&data_dir, &entries, false)?;
+            entries.extend(read_spill_entries_readonly(&data_dir)?);
+            entries.extend(orphans);
             let pending = entries.iter().filter(|e| e.status == "pending").count();
             println!("entries={} pending={}", entries.len(), pending);
             Ok(())

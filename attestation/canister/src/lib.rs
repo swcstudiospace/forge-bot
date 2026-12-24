@@ -1286,16 +1286,19 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
     // current ROOT, extends it by one entry (prev_hash == ROOT), or
     // the ROOT cell itself is short/corrupt (len != 32). Anything
     // else is inconclusive: leave COUNT/ROOT untouched, fail closed.
-    // F-40: a corrupt suffix beyond the last valid entry (or an
-    // all-corrupt log) is prunable: reconcile drops it and rewinds
-    // COUNT/ROOT to the last valid entry, so attest/verify recover
-    // instead of failing forever on the torn tip.
-    let corrupt_tail = {
-        let beyond_valid = matches!(&last_valid, Some((i, _)) if tip == Some(*i))
-            && raw_log_tip().is_some_and(|r| tip != Some(r));
-        let all_corrupt = last_valid.is_none() && tip.is_none() && raw_log_tip().is_some();
-        beyond_valid || all_corrupt
-    };
+    // F-31/F-13: an all-corrupt log has no valid predecessor to prove
+    // a rewind against, so it fails closed (attest panics inconclusive)
+    // instead of pruning to genesis and reallocating index 0.
+    if last_valid.is_none() && raw_log_tip().is_some() {
+        return None;
+    }
+    // F-40/F-32: a corrupt suffix beyond the last valid entry is
+    // prunable ONLY under an independent ROOT tie (below): the valid
+    // tip already recomputes to ROOT (the torn record never committed)
+    // or passes the certified corrupt-ROOT repair. A checkpoint-walked
+    // fork tip plus a corrupt tail must never redefine ROOT.
+    let corrupt_tail = matches!(&last_valid, Some((i, _)) if tip == Some(*i))
+        && raw_log_tip().is_some_and(|r| tip != Some(r));
     if let Some((idx, entry)) = &last_valid {
         let cur = current_root();
         let root_cell_ok = ROOT.with(|r| r.borrow().get().len() == 32);
@@ -1324,7 +1327,9 @@ fn reconcile_state() -> Option<(u64, Attestation)> {
             && derived.is_some()
             && certified_root(*idx) == derived
             && checkpoint_anchor() == (*idx + 1, derived.unwrap());
-        if !tied && !corrupt_repair && !corrupt_tail {
+        // F-32: no corrupt_tail waiver — pruning below is reached only
+        // past this gate, i.e. under the ROOT tie or certified repair.
+        if !tied && !corrupt_repair {
             return None;
         }
     }
@@ -3365,9 +3370,11 @@ mod tests {
         assert_eq!(effective_count(), 2);
         assert_eq!(count(), 2);
         assert!(!is_corrupt_attestation(2));
-        // F-40: ROOT naming the lost corrupt entry also reconciles —
-        // verify fails closed until reconcile rewinds ROOT, then attest
-        // reallocates the pruned index instead of panicking forever.
+        // F-32: ROOT naming the lost corrupt entry does NOT rewind to
+        // the valid tip — a corrupt record carries no proof the valid
+        // tip was its predecessor, so the same shape (walked fork tip
+        // + corrupt tail) would redefine ROOT. Fail closed instead;
+        // only the derived==ROOT case above prunes.
         let reviewer = sample().reviewer_principal.clone();
         bootstrap_reviewer(&reviewer);
         assert_eq!(attest_with_caller(with_ci("ct-a"), &reviewer, 100), 0);
@@ -3379,12 +3386,9 @@ mod tests {
         let a0 = get_attestation(0).unwrap();
         plant(&[(0, a0), (1, a1.clone()), (2, corrupt2)], root_of(&lost2), 3);
         assert!(!chain_certified(1), "ROOT naming lost corrupt entry fails closed pre-reconcile");
-        assert!(reconcile_state().is_some());
-        assert_eq!(count(), 2);
-        assert_eq!(log_root(), a1.entry_hash);
-        assert!(chain_certified(1));
-        assert_eq!(attest_with_caller(with_ci("ct-c"), &reviewer, 300), 2);
-        assert!(verify_attestation(2, "a".repeat(64)));
+        assert!(reconcile_state().is_none(), "F-32: no ROOT tie, no corrupt-tail rewind");
+        assert_eq!(log_root(), root_of(&lost2), "ROOT must not be rewritten to the walked tip");
+        assert_attest_panics(with_ci("ct-c"), &reviewer, "reconcile inconclusive");
     }
 
     #[test]
