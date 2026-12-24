@@ -307,9 +307,15 @@ func TestASearchOfAGitDirectoryLooksInIt(t *testing.T) {
 	h := greeted(t)
 	file(t, h.dir, ".git/config", "wanda\n")
 	file(t, h.dir, ".git/modules/sub/.git/config", "wanda\n")
+	file(t, h.dir, ".git/modules/sub/config", "wanda\n")
 
 	r, _, _ := h.ask("s", "search", map[string]any{"pattern": "wanda", "path": ".git"})
-	if found := result[searchResult](t, r); len(found.Files) != 1 || found.Files[0].Path != ".git/config" {
+	if found := result[searchResult](t, r); len(found.Files) != 2 || found.Files[0].Path != ".git/config" {
+		t.Fatalf("%+v", found)
+	}
+	// A path inside ".git" is searched too.
+	r, _, _ = h.ask("t", "search", map[string]any{"pattern": "wanda", "path": ".git/modules"})
+	if found := result[searchResult](t, r); len(found.Files) != 1 || found.Files[0].Path != ".git/modules/sub/config" {
 		t.Fatalf("%+v", found)
 	}
 }

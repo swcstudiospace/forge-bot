@@ -209,16 +209,19 @@ func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	command.WaitDelay = outputGrace
 	p := &prepared{command: command, mark: mark, release: func() { directory.Close() }}
-	command.Cancel = func() error {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		// The number of a reaped leader may be another process's by now.
-		if p.reaped || command.Process == nil {
-			return os.ErrProcessDone
-		}
-		return killAll(command.Process.Pid, mark)
-	}
+	command.Cancel = p.kill
 	return p, nil
+}
+
+// kill ends every process of a started command, unless its leader has been reaped: the number of a
+// reaped leader may be another process's by now.
+func (p *prepared) kill() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reaped || p.command.Process == nil {
+		return os.ErrProcessDone
+	}
+	return killAll(p.command.Process.Pid, p.mark)
 }
 
 // wait waits for a started command, ends what it left running and says how it ended.
@@ -236,7 +239,11 @@ func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
 	}
 	err := p.command.Wait()
 	if !held {
-		// A kernel that cannot wait without reaping: cleaning up late is better than not at all.
+		// Wait has reaped the leader, so nothing may kill by its number from here on. A kernel that
+		// cannot wait without reaping: cleaning up late is better than not at all.
+		p.mu.Lock()
+		p.reaped = true
+		p.mu.Unlock()
 		_ = killAll(leader, p.mark)
 	}
 

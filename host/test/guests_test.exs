@@ -142,6 +142,7 @@ defmodule Wanda.GuestsTest do
     export PATH=/usr/bin:/bin
     echo "$NOMAD_ADDR $NOMAD_TOKEN $*" >> '#{base}/calls'
     while [ "$1" != wanda-executor ]; do allocation=$1; shift; done
+    [ ! -e '#{base}'/"$allocation".ended ] || exit 1
     case " $* " in
     *" --end "*) : > '#{base}'/"$allocation".ended; exit 137 ;;
     *" --wipe "*) exec find '#{base}'/"$allocation" -mindepth 1 -delete ;;
@@ -250,6 +251,14 @@ defmodule Wanda.GuestsTest do
     assert Guests.discard(context.pool, "a") == :ok
     assert File.ls!(tree) == []
     assert File.exists?(tree <> ".ended")
+  end
+
+  test "a guest that has ended by itself is left alone by a discard", context do
+    shell(context, "a", "echo kept > kept.txt")
+    [tree] = Path.wildcard(Path.join(context.base, "alloc-*/"))
+    File.write!(tree <> ".ended", "")
+    assert Guests.discard(context.pool, "a") == :ok
+    assert File.ls!(tree) == ["kept.txt"]
   end
 
   test "discarding a session that has no guest makes none", context do
