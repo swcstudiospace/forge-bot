@@ -321,6 +321,32 @@ fn entry_matches_dedup_key(entry: &Attestation, key: &str) -> bool {
     entry.log_index != u64::MAX && dedup_key(&entry_input(entry), &entry.attested_by) == key
 }
 
+/// DEDUP value packing: low 32 bits are the log index; high 32 bits are
+/// the reviewer total *after* counting this entry. The DEDUP insert is
+/// the promise written before the REVIEWER_COUNTS increment, so a trap
+/// between the two writes is healed on a dedup-hit retry by raising the
+/// stored total to the promised value (absolute, hence idempotent).
+/// Legacy values (pre-packing) have zero high bits and promise nothing.
+/// Log indices stay below 2^32 under `MAX_TOTAL_ATTESTATIONS`.
+fn dedup_packed_value(log_index: u64, counted_total: u64) -> u64 {
+    (counted_total << 32) | (log_index & 0xFFFF_FFFF)
+}
+
+fn dedup_log_index(packed: u64) -> u64 {
+    packed & 0xFFFF_FFFF
+}
+
+fn dedup_counted_total(packed: u64) -> u64 {
+    packed >> 32
+}
+
+/// Reviewer total after healing a dedup-hit retry: never lowers the
+/// stored total (later distinct entries already counted stay counted),
+/// so a completed entry's retry is a no-op and a trapped one catches up.
+fn healed_reviewer_count(current: u64, promised_total: u64) -> u64 {
+    current.max(promised_total)
+}
+
 /// First entry in iteration order that is valid and matches `key`.
 /// Callers pass entries newest-first, so a buried orphan (F-16) is
 /// found even after later verdicts were attested on top of it. The scan
@@ -333,9 +359,11 @@ fn find_orphan_index(
     key: &str,
     is_valid: impl Fn(u64, &Attestation) -> bool,
 ) -> Option<u64> {
+    // Cheap dedup-key match first: full chain validation runs only for
+    // a matching candidate, never for every scanned entry.
     entries
         .take(MAX_SCAN_PER_CALL as usize)
-        .find(|(k, v)| is_valid(*k, v) && entry_matches_dedup_key(v, key))
+        .find(|(k, v)| entry_matches_dedup_key(v, key) && is_valid(*k, v))
         .map(|(k, _)| k)
 }
 
@@ -496,6 +524,17 @@ fn is_valid_stored_entry(idx: u64, entry: &Attestation) -> bool {
 /// (the `u64::MAX` sentinel) must not hide earlier valid entries.
 fn last_valid_entry() -> Option<(u64, Attestation)> {
     let tip = LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k))?;
+    // Bounded fast path: persisted COUNT/ROOT already agreeing with a
+    // self-valid tip needs no genesis walk. The full scan below is the
+    // trap-recovery path for inconsistent state only.
+    if let Some(tip_entry) = LOG.with(|l| l.borrow().get(&tip)) {
+        if stored_entry_self_valid(tip, &tip_entry)
+            && COUNT.with(|c| *c.borrow().get()) == tip.saturating_add(1)
+            && recomputed_entry_root(&tip_entry) == Some(current_root())
+        {
+            return Some((tip, tip_entry));
+        }
+    }
     let mut idx = tip;
     loop {
         if let Some(e) = LOG.with(|l| l.borrow().get(&idx)) {
@@ -527,7 +566,7 @@ fn reconcile_target(
     }
 }
 
-fn reconcile_state() {
+fn reconcile_state() -> Option<(u64, Attestation)> {
     let last_valid = last_valid_entry();
     let (want_count, want_root) = reconcile_target(last_valid.as_ref(), current_root());
     if COUNT.with(|c| *c.borrow().get()) != want_count {
@@ -538,6 +577,7 @@ fn reconcile_state() {
     if current_root() != want_root {
         let _ = ROOT.with(|r| r.borrow_mut().set(want_root.to_vec()));
     }
+    last_valid
 }
 
 #[ic_cdk::post_upgrade]
@@ -584,20 +624,31 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     if !attest_gate_allows(allowlist_empty, is_listed) {
         panic!("attest: reviewer is not on the allowlist");
     }
-    if let Some(existing) = DEDUP.with(|d| d.borrow().get(&key)) {
+    if let Some(packed) = DEDUP.with(|d| d.borrow().get(&key)) {
         // F-27: reconcile first so a trap after LOG/ROOT but before COUNT
         // does not leave count/log_root/find_by_pr/verify inconsistent
         // on this dedup-hit retry path.
-        reconcile_state();
+        let _ = reconcile_state();
+        // Heal a trap between the DEDUP promise and the REVIEWER_COUNTS
+        // increment: raise the stored total to the promised value.
+        let current = REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
+        let healed = healed_reviewer_count(current, dedup_counted_total(packed));
+        if healed != current {
+            REVIEWER_COUNTS.with(|m| {
+                m.borrow_mut()
+                    .insert(attested_by.clone(), healed)
+                    .expect("persist reviewer count");
+            });
+        }
         publish_root();
-        return existing;
+        return dedup_log_index(packed);
     }
     // F-116 follow-up: a prior attempt may have trapped after LOG/ROOT/
     // COUNT but before DEDUP/REVIEWER_COUNTS, leaving an orphaned tip
     // entry this retry cannot dedup-hit. Adopt it (healing DEDUP and
     // the reviewer quota, neither of which ran for the orphan) instead
     // of appending the identical verdict again.
-    reconcile_state();
+    let reconciled = reconcile_state();
     if let Some(orphan_idx) = orphan_index(&key) {
         let orphan_reviewer_count =
             REVIEWER_COUNTS.with(|m| m.borrow().get(&attested_by).unwrap_or(0));
@@ -608,7 +659,7 @@ pub fn attest(mut input: AttestationInput) -> u64 {
         }
         DEDUP.with(|d| {
             d.borrow_mut()
-                .insert(key, orphan_idx)
+                .insert(key, dedup_packed_value(orphan_idx, orphan_reviewer_count + 1))
                 .expect("persist dedup index");
         });
         REVIEWER_COUNTS.with(|m| {
@@ -637,7 +688,8 @@ pub fn attest(mut input: AttestationInput) -> u64 {
     let tip_index: Option<u64> =
         LOG.with(|l| l.borrow().iter().next_back().map(|(k, _v)| k));
     let log_index = match tip_index {
-        Some(tip) if tip_entry_valid(tip) => {
+        // Reuse reconcile's last-valid scan instead of re-walking to genesis.
+        Some(tip) if reconciled.as_ref().is_some_and(|(i, _)| *i == tip) => {
             stored_count.max(tip.saturating_add(1))
         }
         _ => stored_count,
@@ -676,9 +728,11 @@ pub fn attest(mut input: AttestationInput) -> u64 {
             .set(log_index + 1)
             .expect("persist log count");
     });
+    // DEDUP promise (with the post-increment reviewer total) precedes the
+    // REVIEWER_COUNTS increment so a trap between them is healable above.
     DEDUP.with(|d| {
         d.borrow_mut()
-            .insert(key, log_index)
+            .insert(key, dedup_packed_value(log_index, reviewer_count + 1))
             .expect("persist dedup index");
     });
     REVIEWER_COUNTS.with(|m| {
@@ -746,12 +800,6 @@ pub fn get_attestation(log_index: u64) -> Option<Attestation> {
     // as if it were a real entry at the requested index.
     LOG.with(|l| l.borrow().get(&log_index))
         .filter(|a| a.log_index != u64::MAX)
-}
-
-fn tip_entry_valid(index: u64) -> bool {
-    get_attestation(index)
-        .map(|a| is_valid_stored_entry(index, &a))
-        .unwrap_or(false)
 }
 
 /// F-90/F-96: the submitting identity must be the named reviewer.

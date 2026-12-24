@@ -782,6 +782,22 @@ fn acquire_spill_lock(data_dir: &Path) -> Result<SpillLock> {
     }
 }
 
+/// Terminate a partial final line (torn append: no trailing newline)
+/// so the next append cannot splice two entries into one corrupt line.
+fn terminate_partial_final_line(f: &mut std::fs::File) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = f.metadata()?.len();
+    if len > 0 {
+        f.seek(SeekFrom::Start(len - 1))?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            f.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
 fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     // Serialize before opening, then hold the spill lock across
     // open+write so a concurrent rename-claim cannot strand this FD (F-60).
@@ -789,9 +805,11 @@ fn append_spill_entry(data_dir: &Path, entry: &OutboxEntry) -> Result<()> {
     let _lock = acquire_spill_lock(data_dir)?;
     _lock.assert_held()?;
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(spill_path(data_dir))?;
+    terminate_partial_final_line(&mut f)?;
     f.write_all(line.as_bytes())?;
     f.sync_all()?;
     // F-26: re-assert after the write (as `write_entries` does): if the
@@ -819,18 +837,7 @@ fn restore_claim_locked(claim: &Path, spill: &Path) -> Result<()> {
     // F-4: terminate a partial final line in the existing spill (and
     // the restored tail below) with a newline boundary, so the next
     // append cannot splice two entries into one corrupt JSON line.
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let len = f.metadata()?.len();
-        if len > 0 {
-            f.seek(SeekFrom::Start(len - 1))?;
-            let mut last = [0u8; 1];
-            f.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                f.write_all(b"\n")?;
-            }
-        }
-    }
+    terminate_partial_final_line(&mut f)?;
     f.write_all(&bytes)?;
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         f.write_all(b"\n")?;
