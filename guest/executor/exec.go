@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -101,8 +103,10 @@ func (s *stream) Write(data []byte) (int, error) {
 	s.remaining -= len(data)
 	for chunk := range slices.Chunk(data, chunkSize) {
 		s.to.seq++
-		// A host that is gone ends the request through its context.
-		_ = s.to.out.send(outputFrame{ID: s.to.id, Type: s.name, Seq: s.to.seq, Data: chunk})
+		// The error stops the copy: nothing more of the output can reach the host.
+		if err := s.to.out.send(outputFrame{ID: s.to.id, Type: s.name, Seq: s.to.seq, Data: chunk}); err != nil {
+			return 0, err
+		}
 	}
 	return written, nil
 }
@@ -144,11 +148,11 @@ func (s *Server) exec(ctx context.Context, id string, frame []byte) (any, *opErr
 		return result, nil
 	}
 
-	if err := command.Start(); err != nil {
+	if err := prepared.start(); err != nil {
 		if ctx.Err() != nil {
 			return ended(cut(ctx, execResult{ExitCode: -1}))
 		}
-		return nil, fail("exec_failed", "the command could not be started: "+reason(err))
+		return nil, startFailed(err)
 	}
 	result, failure := prepared.wait(ctx)
 	if failure != nil {
@@ -162,6 +166,19 @@ type prepared struct {
 	command *exec.Cmd
 	mark    string
 	release func()
+
+	// How many forks the kernel had made before the command was started, if it says.
+	forks   uint64
+	counted bool
+
+	// Held while the command's processes are killed, so that none is once its leader is reaped.
+	mu     sync.Mutex
+	reaped bool
+}
+
+func (p *prepared) start() error {
+	p.forks, p.counted = forkCount()
+	return p.command.Start()
 }
 
 // prepare sets a command up to run in a session of its own, in a directory of the tree, with an
@@ -181,6 +198,7 @@ func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map
 	mark, err := requestMark()
 	if err != nil {
 		directory.Close()
+		log.Printf("no mark for a command: %v", err)
 		return nil, fail("internal", "no random bytes")
 	}
 
@@ -190,22 +208,41 @@ func (s *Server) prepare(ctx context.Context, argv []string, cwd string, env map
 	command.Env = append(s.environment(env), mark)
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	command.WaitDelay = outputGrace
+	p := &prepared{command: command, mark: mark, release: func() { directory.Close() }}
 	command.Cancel = func() error {
-		if command.Process == nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		// The number of a reaped leader may be another process's by now.
+		if p.reaped || command.Process == nil {
 			return os.ErrProcessDone
 		}
 		return killAll(command.Process.Pid, mark)
 	}
-	return &prepared{command: command, mark: mark, release: func() { directory.Close() }}, nil
+	return p, nil
 }
 
 // wait waits for a started command, ends what it left running and says how it ended.
 func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
+	leader := p.command.Process.Pid
+	// What is left is killed while the ended leader still holds its number.
+	held := awaitExit(leader) == nil
+	if held {
+		p.mu.Lock()
+		if !p.spawnedNothing() {
+			_ = killAll(leader, p.mark)
+		}
+		p.reaped = true
+		p.mu.Unlock()
+	}
 	err := p.command.Wait()
-	_ = killAll(p.command.Process.Pid, p.mark)
+	if !held {
+		// A kernel that cannot wait without reaping: cleaning up late is better than not at all.
+		_ = killAll(leader, p.mark)
+	}
 
 	state := p.command.ProcessState
 	if state == nil {
+		log.Printf("the end of process %d was lost: %v", leader, err)
 		return execResult{}, fail("internal", "the command's end was lost: "+reason(err))
 	}
 	result := execResult{ExitCode: state.ExitCode()}
@@ -213,6 +250,48 @@ func (p *prepared) wait(ctx context.Context) (execResult, *opError) {
 		result.Signal = status.Signal().String()
 	}
 	return cut(ctx, result), nil
+}
+
+// awaitExit returns once the process has ended, and leaves it to be reaped: until then its number
+// names no other process, group or session.
+func awaitExit(pid int) error {
+	const byPID = 1 // P_PID
+	// Room for the siginfo_t that the kernel fills in and nothing here reads.
+	var info [16]uint64
+	for {
+		_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, byPID, uintptr(pid),
+			uintptr(unsafe.Pointer(&info)), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
+		switch errno {
+		case 0:
+			return nil
+		case syscall.EINTR:
+		default:
+			return errno
+		}
+	}
+}
+
+// spawnedNothing says that the kernel has made one process since before the command was started:
+// the command itself. There is then nothing to look for in /proc. An empty group and session would
+// not show that, since a process can have left both.
+func (p *prepared) spawnedNothing() bool {
+	now, ok := forkCount()
+	return p.counted && ok && now == p.forks+1
+}
+
+// forkCount gives how many processes and threads the kernel has made since it started.
+func forkCount() (uint64, bool) {
+	stat, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, false
+	}
+	_, rest, found := bytes.Cut(stat, []byte("\nprocesses "))
+	if !found {
+		return 0, false
+	}
+	line, _, _ := bytes.Cut(rest, []byte("\n"))
+	count, err := strconv.ParseUint(string(line), 10, 64)
+	return count, err == nil
 }
 
 // cut marks a command that ran out of time or was killed. One that exited by itself was neither: a
@@ -354,6 +433,12 @@ func processesOf(leader int, mark string) []int {
 		}
 	}
 	return found
+}
+
+// startFailed answers for a command that did not start. The whole error is only for the log.
+func startFailed(err error) *opError {
+	log.Printf("a command could not be started: %v", err)
+	return fail("exec_failed", "the command could not be started: "+reason(err))
 }
 
 // reason is what went wrong, without the paths of the machine.

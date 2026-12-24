@@ -112,15 +112,16 @@ defmodule Wanda.GuestsTest do
       File.mkdir_p!(Path.join(server.dir, allocation))
       sent = %{meta: meta, once: query["idempotency_token"]}
 
-      Agent.update(server.state, fn s ->
-        job = %{id: id, allocation: allocation}
-        %{s | jobs: s.jobs ++ [job], dispatched: s.dispatched ++ [sent]}
-      end)
+      # A fake guest: guests_live_test.exs runs the real executor, process list and wipe.
+      Agent.update(server.state, &record(&1, %{id: id, allocation: allocation}, sent))
 
       {200, %{"DispatchedJobID" => id}}
     end
 
     defp route(_, _, _, _, _), do: {404, "no such path"}
+
+    defp record(state, job, sent),
+      do: %{state | jobs: state.jobs ++ [job], dispatched: state.dispatched ++ [sent]}
   end
 
   setup context do

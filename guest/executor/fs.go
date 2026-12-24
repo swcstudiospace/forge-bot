@@ -12,12 +12,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -30,9 +33,22 @@ const (
 	defaultList = 1000
 	maxList     = 10000
 	absent      = "absent"
+	// The most names of one directory that a list reads, to give the first of them in order. A
+	// larger directory is reported truncated, and what is given of it is not in that order.
+	maxNames = 1 << 18
+	// The most that the sweep for staging files looks at, so that a server starts in good time.
+	maxSwept = 200000
+	sweepFor = 2 * time.Second
 )
 
-var fileHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	fileHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// The name that stage gives a file.
+	stagingName = regexp.MustCompile(`^\.wanda-[0-9a-f]{24}\.tmp$`)
+)
+
+// A variable so that a test can make it fail.
+var syncDir = (*os.File).Sync
 
 // cleanPath takes a path relative to the work tree. It is cleaned by its text, so that "a/../b" is
 // "b" for every request. A path that leads outside the tree, by its text or through a link, is
@@ -60,12 +76,27 @@ func classify(err error) *opError {
 		return fail("not_a_directory", "not a directory")
 	case errors.Is(err, syscall.EISDIR):
 		return fail("not_a_file", "it is a directory")
-	// os.Root does not export its error for a path that leaves the tree; a test pins its text.
-	case strings.Contains(err.Error(), "path escapes"):
+	case escapes(err):
 		return fail("outside_tree", "the path leads outside the work tree")
 	default:
+		// The host is told little, so standard error keeps what happened.
+		log.Printf("internal error: %v", err)
 		return fail("internal", reason(err))
 	}
+}
+
+// escapes says whether os.Root refused a path for leaving the tree. It does not export that error, so
+// a test pins its text. Only the cause is looked at: the whole message holds the caller's path.
+func escapes(err error) bool {
+	var pathError *fs.PathError
+	var linkError *os.LinkError
+	switch {
+	case errors.As(err, &pathError):
+		err = pathError.Err
+	case errors.As(err, &linkError):
+		err = linkError.Err
+	}
+	return strings.Contains(err.Error(), "path escapes")
 }
 
 // stopped answers a file request that was killed before it was done.
@@ -227,6 +258,9 @@ func readLines(ctx context.Context, file io.Reader, first, most int64, limit int
 	if len(data) > limit {
 		if end := bytes.LastIndexByte(data[:limit], '\n'); end >= 0 {
 			data = data[:end+1]
+		} else if data[limit] == '\n' && data[limit-1] != '\r' {
+			// All of the line is here: only its "\n" did not fit.
+			data = data[:limit]
 		} else {
 			data, cut = data[:limit], true
 		}
@@ -270,6 +304,10 @@ func (s *Server) noLinkDirectories(path string) *opError {
 // given hash, or no file at all. The new content is on disk before the check, so that little comes
 // between the check and the replacement. A command that runs at that moment can still change the file
 // between them.
+//
+// The new file takes the old one's mode, and its owner when the executor runs as root. Otherwise it
+// is the executor's user's, without the set-id bits of another. Extended attributes are not kept, and
+// other hard links to the old file keep the old content.
 func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
@@ -291,15 +329,18 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	if failure != nil {
 		return nil, failure
 	}
-	if path == "." || path == ".." {
+	// Cleaning drops a last "/" or "/.", which would make a file of what names a directory.
+	last := request.Path[strings.LastIndexByte(request.Path, '/')+1:]
+	if last == "" || last == "." || path == "." || path == ".." {
 		return nil, fail("not_a_file", "it is a directory")
 	}
 
 	s.writes.Lock()
 	defer s.writes.Unlock()
 
-	// A request that is bound to fail makes nothing, not even a directory.
-	if _, failure := s.expect(ctx, path, request.ExpectHash); failure != nil {
+	// A request that is bound to fail makes nothing, not even a directory. The file is hashed once
+	// only, after the new content is on disk.
+	if _, failure := s.look(path, request.ExpectHash); failure != nil {
 		return nil, failure
 	}
 	// After the look above, which answers `outside_tree` for a link that leaves the tree.
@@ -313,13 +354,12 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	// After a rename there is nothing left under this name, and the removal does nothing.
 	defer func() { _ = s.root.Remove(temporary) }()
 
-	mode, failure := s.expect(ctx, path, request.ExpectHash)
+	old, failure := s.expect(ctx, path, request.ExpectHash)
 	if failure != nil {
 		_ = staged.Close()
 		return nil, failure
 	}
-	// The mode that the file had, whatever the process's mask takes from a new one.
-	if err := errors.Join(staged.Chmod(mode), staged.Close()); err != nil {
+	if err := errors.Join(keep(staged, old), staged.Close()); err != nil {
 		return nil, classify(err)
 	}
 
@@ -337,46 +377,94 @@ func (s *Server) write(ctx context.Context, frame []byte) (any, *opError) {
 	if err != nil {
 		return nil, classify(err)
 	}
-	// The new name is on disk too before the write is answered.
+	// The new name is on disk too before the write is answered, where the file system can do that.
+	// The file is replaced by now, so a failure here must not tell the caller that it was not.
 	if err := s.syncDirectory(filepath.Dir(path)); err != nil {
-		return nil, fail("internal", "the file was written, but may not be on disk: "+reason(err))
+		log.Printf("a file was written, but its directory was not synced: %v", err)
 	}
 	sum := sha256.Sum256(data)
 	return writeResult{Hash: hex.EncodeToString(sum[:]), Size: len(data)}, nil
 }
 
-// expect checks what is at path, and gives the mode that the new file takes.
-func (s *Server) expect(ctx context.Context, path, hash string) (fs.FileMode, *opError) {
+// look checks what kind of thing is at path, without reading it. It gives the file that is to be
+// replaced, or nil for one that is to be new.
+func (s *Server) look(path, hash string) (fs.FileInfo, *opError) {
 	info, err := s.root.Lstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && hash == absent:
-		return 0o644, nil
+		return nil, nil
 	case errors.Is(err, fs.ErrNotExist):
-		return 0, fail("conflict", "the file is gone")
+		return nil, fail("conflict", "the file is gone")
 	case err != nil:
-		return 0, classify(err)
+		return nil, classify(err)
 	// A rename would put a file where the link is and leave what it names as it was.
 	case info.Mode()&fs.ModeSymlink != 0:
-		return 0, fail("not_a_file", "the path is a link: write what it names")
+		return nil, fail("not_a_file", "the path is a link: write what it names")
 	case !info.Mode().IsRegular():
-		return 0, fail("not_a_file", "not a regular file")
+		return nil, fail("not_a_file", "not a regular file")
 	case hash == absent:
-		return 0, fail("conflict", "the file is already there")
+		return nil, fail("conflict", "the file is already there")
 	}
+	return info, nil
+}
 
+// expect is look, and for a file that is to be replaced also checks that its content has the hash.
+func (s *Server) expect(ctx context.Context, path, hash string) (fs.FileInfo, *opError) {
+	info, failure := s.look(path, hash)
+	if failure != nil || info == nil {
+		return nil, failure
+	}
 	file, _, failure := s.open(path)
 	if failure != nil {
-		return 0, failure
+		return nil, failure
 	}
 	defer file.Close()
 	current, _, failure := scan(ctx, file, func(int64, []byte) {})
 	if failure != nil {
-		return 0, failure
+		return nil, failure
 	}
 	if current != hash {
-		return 0, fail("conflict", "the file has changed")
+		return nil, fail("conflict", "the file has changed")
 	}
-	return info.Mode().Perm(), nil
+	return info, nil
+}
+
+// keep gives staged the permissions of the file that it replaces, and its owner when running as root.
+// old is nil for a new file. The set-id bits are never kept: the content is new, and a set-id program
+// must not run what the model wrote. The mode is set whatever the process's mask takes from a new one.
+func keep(staged *os.File, old fs.FileInfo) error {
+	if old == nil {
+		return staged.Chmod(0o644)
+	}
+	if os.Geteuid() == 0 {
+		was := old.Sys().(*syscall.Stat_t)
+		if err := staged.Chown(int(was.Uid), int(was.Gid)); err != nil {
+			log.Printf("the owner of a file was not kept: %v", err)
+		}
+	}
+	return staged.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSticky))
+}
+
+// sweep removes the staging files that an executor which was killed in a write left in the tree. It
+// is for the start of a server, before any write of its own.
+func (s *Server) sweep() {
+	// Bounded in time too: it runs before the host is greeted, which the host does not wait long for.
+	left, deadline := maxSwept, time.Now().Add(sweepFor)
+	// What cannot be read is left as it is.
+	_ = fs.WalkDir(s.root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		switch left--; {
+		case left < 0 || time.Now().After(deadline):
+			return fs.SkipAll
+		case err != nil:
+		case entry.IsDir() && entry.Name() == ".git":
+			return fs.SkipDir
+		case entry.Type().IsRegular() && stagingName.MatchString(entry.Name()):
+			if err := s.root.Remove(name); err != nil {
+				log.Printf("a staging file was not removed: %v", err)
+			}
+		}
+		return nil
+	})
 }
 
 // stage writes data to a new file of its own in directory, which it makes if it has to.
@@ -409,7 +497,7 @@ func (s *Server) syncDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return errors.Join(syncDir(directory), directory.Close())
 }
 
 type entry struct {
@@ -432,7 +520,12 @@ func describe(name string, info fs.FileInfo) entry {
 	return entry{Name: name, Kind: kind, Size: info.Size(), Mode: fmt.Sprintf("%04o", info.Mode().Perm())}
 }
 
-type pathRequest struct {
+type statRequest struct {
+	header
+	Path string `json:"path"`
+}
+
+type listRequest struct {
 	header
 	Path  string `json:"path"`
 	Limit int    `json:"limit"`
@@ -440,8 +533,8 @@ type pathRequest struct {
 
 // stat describes what is at a path. A link is described itself, not what it names.
 func (s *Server) stat(ctx context.Context, frame []byte) (any, *opError) {
-	var request pathRequest
-	if err := decode(frame, &request); err != nil || request.Limit != 0 {
+	var request statRequest
+	if err := decode(frame, &request); err != nil {
 		return nil, fail("bad_request", "not a stat request")
 	}
 	path, failure := cleanPath(request.Path)
@@ -461,12 +554,14 @@ func (s *Server) stat(ctx context.Context, frame []byte) (any, *opError) {
 type listResult struct {
 	Entries   []entry `json:"entries"`
 	Truncated bool    `json:"truncated"`
+	// How many names are left out as not UTF-8: JSON would give the host another name.
+	Skipped int `json:"skipped"`
 }
 
-// list gives the entries of a directory by name. With more than the limit, it gives some of them
-// and says so.
+// list gives the entries of a directory by name. With more than the limit, it gives the first of
+// them and says so.
 func (s *Server) list(ctx context.Context, frame []byte) (any, *opError) {
-	var request pathRequest
+	var request listRequest
 	if err := decode(frame, &request); err != nil || request.Limit < 0 || request.Limit > maxList {
 		return nil, fail("bad_request", "not a list request")
 	}
@@ -484,13 +579,22 @@ func (s *Server) list(ctx context.Context, frame []byte) (any, *opError) {
 	}
 	defer directory.Close()
 
-	names, err := directory.Readdirnames(limit + 1)
+	names, err := directory.Readdirnames(maxNames + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, classify(err)
 	}
-	result := listResult{Entries: []entry{}, Truncated: len(names) > limit}
-	names = names[:min(len(names), limit)]
+	result := listResult{Entries: []entry{}, Truncated: len(names) > maxNames}
+	names = slices.DeleteFunc(names, func(name string) bool {
+		if utf8.ValidString(name) {
+			return false
+		}
+		result.Skipped++
+		return true
+	})
 	slices.Sort(names)
+	if len(names) > limit {
+		names, result.Truncated = names[:limit], true
+	}
 	for _, name := range names {
 		if ctx.Err() != nil {
 			return nil, stopped()

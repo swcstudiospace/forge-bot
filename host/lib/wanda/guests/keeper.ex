@@ -53,10 +53,10 @@ defmodule Wanda.Guests.Keeper do
   end
 
   def handle_call(:discard, _from, %{guest: nil, config: config} = state) do
-    case alive(config, state.allocation) do
-      nil -> {:stop, :normal, :ok, state}
-      job -> discard(located(state, job), state)
-    end
+    # An ended guest's tree goes when Nomad collects its job.
+    if job = alive(config, state.allocation),
+      do: discard(located(state, job), state),
+      else: {:stop, :normal, :ok, state}
   end
 
   def handle_call(:discard, _from, state), do: discard({:ok, state}, state)

@@ -24,7 +24,8 @@ defmodule Wanda.Guests do
   def ensure(guests, session), do: ask(guests, key(session), :guest, 3)
 
   @doc """
-  Ends the session's guest and empties its work tree. A session without a guest is left alone.
+  Ends the session's guest and empties its work tree. A session without a guest is left alone, and
+  so is one whose guest has ended already: Nomad removes that tree when it collects the job.
   """
   @spec discard(atom(), String.t()) :: :ok | {:error, String.t()}
   def discard(guests, session), do: ask(guests, key(session), :discard, 3)

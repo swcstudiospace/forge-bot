@@ -73,7 +73,7 @@ func reap() {
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
-		if err != nil || pid <= 0 {
+		if err != nil || pid <= 0 { // no child has ended, or none is left
 			return
 		}
 	}
@@ -99,10 +99,12 @@ func End() error {
 	return nil
 }
 
-// clearGuest kills the guest's other processes until none is left, since one may start another
-// while the list is read.
+// clearGuest kills the guest's other processes until none is left. It first stops each one, and
+// reads the list again until it holds none that runs: a stopped process starts no other, so one
+// that keeps starting processes cannot stay ahead of the kills.
 func clearGuest(proc, procs string, self int, kill func(int, syscall.Signal) error, patience time.Duration) error {
 	deadline := time.Now().Add(patience)
+	stopped := map[int]bool{}
 	for {
 		_, others, err := members(proc, procs, self)
 		if err != nil || len(others) == 0 {
@@ -111,12 +113,19 @@ func clearGuest(proc, procs string, self int, kill func(int, syscall.Signal) err
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%d processes of the guest did not end", len(others))
 		}
-		for _, pid := range others {
-			if err := kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		signal, targets := syscall.SIGKILL, others
+		if running := slices.DeleteFunc(slices.Clone(others), func(pid int) bool { return stopped[pid] }); len(running) > 0 {
+			signal, targets = syscall.SIGSTOP, running
+		}
+		for _, pid := range targets {
+			if err := kill(pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
 				return err
 			}
+			stopped[pid] = true
 		}
-		time.Sleep(10 * time.Millisecond)
+		if signal == syscall.SIGKILL {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
 
@@ -138,7 +147,7 @@ func members(proc, procs string, self int) (hold int, others []int, err error) {
 		return 0, nil, err
 	}
 	var pids []int
-	for _, word := range strings.Fields(string(listed)) {
+	for _, word := range strings.Fields(string(listed)) { // sorted below: the holder started first
 		pid, err := strconv.Atoi(word)
 		if err != nil || pid <= 0 {
 			return 0, nil, fmt.Errorf("%s: %q is no process number", procs, word)
@@ -179,7 +188,7 @@ func ended(proc string, pid int) bool {
 }
 
 // Wipe removes all that is in dir, and leaves dir. A link is removed, never followed. Call it only
-// after Sole, so that nothing writes while it runs.
+// after Sole, so that nothing writes while it runs. A directory closed to writing is opened first.
 func Wipe(dir string) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
