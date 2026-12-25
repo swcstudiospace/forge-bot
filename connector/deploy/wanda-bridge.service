@@ -1,0 +1,48 @@
+# Wanda's tools for the Claude connector. deploy/install.sh fills in the @...@ words.
+[Unit]
+Description=Wanda bridge (Wanda's tools for the Claude connector)
+Requires=wanda-bridge.socket
+After=local-fs.target wanda-bridge.socket
+
+[Service]
+Type=simple
+User=@USER@
+EnvironmentFile=/etc/wanda-connector/bridge.env
+Environment=HOME=/var/lib/wanda-bridge
+StateDirectory=wanda-bridge
+StateDirectoryMode=0700
+ExecStart=/opt/wanda-connector/bridge/bin/wanda-bridge
+Restart=on-failure
+RestartSec=3
+UMask=0022
+TasksMax=1024
+MemoryMax=8G
+
+# A tool can write the work tree and nothing else of the owner's, cannot become another user and
+# sees no other process. An empty file system lies over /run and over every home, so that no
+# socket, key or sign-in in them can be reached, also one that is made later, and also the
+# bridge's own, which wanda-bridge.socket hands over. Only the work tree is put back.
+NoNewPrivileges=true
+ProtectSystem=strict
+TemporaryFileSystem=/run:ro /home:ro /root:ro @HOMES@
+BindReadOnlyPaths=-/run/systemd/resolve
+@TREE_ACCESS@
+InaccessiblePaths=-/etc/wanda-connector -/var/lib/wanda-connector -/var/lib/docker -/var/lib/lxd -/var/snap
+PrivateTmp=true
+PrivateDevices=true
+PrivatePIDs=true
+@NETWORK@
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# No RestrictSUIDSGID: it would refuse openat2, which tar and other tools that commands run need.
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
