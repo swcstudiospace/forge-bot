@@ -23,6 +23,13 @@ const MAX_TRACKED_ADDRESSES = 1000;
 const PENDING_TTL = 10 * 60_000;
 const CODE_TTL = 5 * 60_000;
 
+// From the least to the most that a bridge can allow.
+const RANK = Object.freeze({ read: 0, edit: 1, work: 2 });
+
+// Whether a sign-in that was shown `granted` still stands with the bridge at `current`. A sign-in
+// shown nothing was shown the least; a level that is not known covers nothing.
+export const covers = (granted, current) => RANK[current] <= RANK[granted ?? 'read'];
+
 // What the sign-in page says that approving allows, by access.
 const REACH = Object.freeze({
   read: 'read and search the files in its work tree without changing them',
@@ -114,14 +121,19 @@ export function createAuth(config, options = {}) {
     }
   }
 
-  function issue(clientId, family) {
-    const access = randomToken();
+  function issue(clientId, family, level) {
+    const token = randomToken();
     const refresh = randomToken();
-    state.access[sha256(access)] = { clientId, family, expiresAt: now() + config.accessTokenTtl * 1000 };
-    state.refresh[sha256(refresh)] = { clientId, family, expiresAt: now() + config.refreshTokenTtl * 1000 };
+    const session = { clientId, family, level };
+    state.access[sha256(token)] = { ...session, expiresAt: now() + config.accessTokenTtl * 1000 };
+    state.refresh[sha256(refresh)] = { ...session, expiresAt: now() + config.refreshTokenTtl * 1000 };
     save();
-    return { access_token: access, token_type: 'Bearer', expires_in: config.accessTokenTtl, refresh_token: refresh, scope: SCOPE };
+    return { access_token: token, token_type: 'Bearer', expires_in: config.accessTokenTtl, refresh_token: refresh, scope: SCOPE };
   }
+
+  // Whether the bridge now allows more than a session was shown when it was approved. While the
+  // bridge is down nothing can be run; each call is checked again when it is sent.
+  const raised = (record) => access() !== null && !covers(record.level, access());
 
   const clientsStore = { getClient: (id) => (id === client.client_id ? client : undefined) };
 
@@ -161,7 +173,8 @@ export function createAuth(config, options = {}) {
 
   function showForm(res, id, request, message = '') {
     const destination = new URL(request.redirectUri);
-    const reach = REACH[access()] ?? "use Wanda's tools (her bridge is not running, so their reach cannot be shown)";
+    // What is shown is what is granted: a bridge that allows more later needs a new sign-in.
+    const reach = REACH[request.level];
     page(
       res,
       200,
@@ -261,6 +274,7 @@ export function createAuth(config, options = {}) {
         redirectUri: params.redirectUri,
         state: params.state,
         codeChallenge: params.codeChallenge,
+        level: access() ?? 'read',
         expiresAt: now() + PENDING_TTL,
       };
       showForm(res, seal(request), request);
@@ -281,7 +295,7 @@ export function createAuth(config, options = {}) {
       codes.delete(code);
       if (redirectUri && redirectUri !== grant.redirectUri) throw new InvalidGrantError('redirect_uri mismatch');
       if (!sameResource(resource)) throw new InvalidTargetError('wrong resource');
-      return issue(client.client_id, randomToken(16));
+      return issue(client.client_id, randomToken(16), grant.level);
     },
     async exchangeRefreshToken(client, refreshToken, _scopes, resource) {
       const key = sha256(refreshToken);
@@ -298,14 +312,21 @@ export function createAuth(config, options = {}) {
         throw new InvalidGrantError('refresh token is invalid or expired');
       }
       if (!sameResource(resource)) throw new InvalidTargetError('wrong resource');
+      if (raised(record)) {
+        revokeFamily(record.family);
+        save();
+        audit('access was raised, session ended', client.client_id);
+        throw new InvalidGrantError('access was raised since this sign-in: sign in again');
+      }
       delete state.refresh[key];
       state.used[key] = record;
-      return issue(client.client_id, record.family);
+      return issue(client.client_id, record.family, record.level);
     },
     async verifyAccessToken(token) {
       const record = state.access[sha256(token)];
-      if (!record || record.expiresAt <= now()) throw new InvalidTokenError('sign-in required');
+      if (!record || record.expiresAt <= now() || raised(record)) throw new InvalidTokenError('sign-in required');
       return {
+        extra: { level: record.level },
         token,
         clientId: record.clientId,
         scopes: [SCOPE],

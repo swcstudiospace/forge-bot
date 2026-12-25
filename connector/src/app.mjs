@@ -100,7 +100,7 @@ export function createApp(config, { bridge, auth, log = console.error }) {
     const gone = new AbortController();
     cancelNamed(req.body);
     const done = track(req.body, gone);
-    registerTools(server, { bridge, signal: gone.signal });
+    registerTools(server, { bridge, signal: gone.signal, level: req.auth?.extra?.level });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       done();

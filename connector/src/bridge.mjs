@@ -122,8 +122,12 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
   }
 
   // Sends one request and waits for its answer. `signal` cancels a call that nobody waits for.
-  async function request(message, signal) {
+  async function request(message, signal, allowed) {
     if (!(await ready()) || !socket) return unreachable();
+    // No wait between this check and the write, so it holds for the bridge that gets the call.
+    if (allowed && !allowed(hello.access)) {
+      return { ok: false, status: 'not_executed', content: 'Wanda allows more than when you signed in. Sign in again to use it.' };
+    }
     if (signal?.aborted) return { ok: false, status: 'not_executed', content: 'cancelled before it ran' };
     const id = ++nextId;
     const line = socket;
@@ -152,7 +156,7 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
     ready,
     access: () => hello?.access ?? null,
     tools: () => hello?.tools ?? [],
-    call: (name, args, signal) => request({ op: 'call', name, args }, signal),
+    call: (name, args, signal, allowed) => request({ op: 'call', name, args }, signal, allowed),
     status: () => request({ op: 'status' }),
   };
 }

@@ -47,4 +47,7 @@ test('a setting that cannot be trusted stops the start', () => {
     assert.throws(() => loadConfig({ ...env, [name]: value }), name);
   }
   assert.throws(() => loadConfig({}), /PUBLIC_URL/);
+  // An access token may not outlive the refresh token by which its session is remembered.
+  const longer = { ...env, ACCESS_TOKEN_TTL_SECONDS: '7200', REFRESH_TOKEN_TTL_SECONDS: '3600' };
+  assert.throws(() => loadConfig(longer), /may not be longer/);
 });

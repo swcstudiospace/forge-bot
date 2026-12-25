@@ -2,6 +2,7 @@
 // What Claude sees of Wanda's tools. The bridge declares them, so a tool that Wanda gains is
 // listed here without a change, and this file grants nothing that the bridge does not.
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { covers } from './auth.mjs';
 
 // Above the largest result that the bridge gives (lib/wanda/bridge/executor.ex), so that nothing
 // it counted as shown is cut off here.
@@ -55,7 +56,8 @@ export function wellFormed(value) {
   return Object.entries(value).every(([key, entry]) => key.isWellFormed() && wellFormed(entry));
 }
 
-export function registerTools(server, { bridge, signal }) {
+// `level` is the access that the caller's sign-in was shown.
+export function registerTools(server, { bridge, signal, level }) {
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     if (!(await bridge.ready())) throw new Error("Wanda's bridge is not running.");
     return {
@@ -77,6 +79,6 @@ export function registerTools(server, { bridge, signal }) {
     if (!wellFormed([params.name, args])) {
       return reply({ ok: false, status: 'not_executed', content: 'the arguments hold half of a character (a lone surrogate)' });
     }
-    return reply(await bridge.call(params.name, args, signal));
+    return reply(await bridge.call(params.name, args, signal, (current) => covers(level, current)));
   });
 }

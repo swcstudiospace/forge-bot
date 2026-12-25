@@ -54,6 +54,13 @@ export function loadConfig(env = process.env) {
   const bridgeSocket = env.WANDA_BRIDGE_SOCKET || '/run/wanda-bridge/bridge.sock';
   if (!path.isAbsolute(bridgeSocket)) throw new Error('WANDA_BRIDGE_SOCKET must be an absolute path');
 
+  const accessTokenTtl = whole(env, 'ACCESS_TOKEN_TTL_SECONDS', 3600, 60, 24 * 3600);
+  const refreshTokenTtl = whole(env, 'REFRESH_TOKEN_TTL_SECONDS', 30 * 24 * 3600, 3600, 90 * 24 * 3600);
+  // A session is remembered as long as its refresh token, which the access token may not outlive.
+  if (accessTokenTtl > refreshTokenTtl) {
+    throw new Error('ACCESS_TOKEN_TTL_SECONDS may not be longer than REFRESH_TOKEN_TTL_SECONDS');
+  }
+
   return Object.freeze({
     clientId,
     clientSecret,
@@ -65,7 +72,7 @@ export function loadConfig(env = process.env) {
     totpSecret,
     redirectUris: Object.freeze([CLAUDE_CALLBACK]),
     bridgeSocket,
-    accessTokenTtl: whole(env, 'ACCESS_TOKEN_TTL_SECONDS', 3600, 60, 24 * 3600),
-    refreshTokenTtl: whole(env, 'REFRESH_TOKEN_TTL_SECONDS', 30 * 24 * 3600, 3600, 90 * 24 * 3600),
+    accessTokenTtl,
+    refreshTokenTtl,
   });
 }

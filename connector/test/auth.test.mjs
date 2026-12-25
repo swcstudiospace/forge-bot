@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import { createAuth } from '../src/auth.mjs';
+import { covers, createAuth } from '../src/auth.mjs';
 import { CLAUDE_CALLBACK } from '../src/config.mjs';
 import { hashPassword } from '../src/secrets.mjs';
-import { PASSWORD, startConnector, testConfig } from './helpers.mjs';
+import { PASSWORD, fakeBridge, startConnector, testConfig } from './helpers.mjs';
 
 test('an unsigned call is refused and points at the sign-in metadata', async (t) => {
   const c = await startConnector(t);
@@ -282,4 +282,29 @@ test('a replay long after the spent token expired still ends the session', async
   }
   assert.equal((await refresh(tokens.refresh_token)).status, 400);
   assert.equal((await refresh(current.refresh_token)).status, 400, 'the whole session ended');
+});
+
+test('a bridge that allows more than a sign-in was shown needs a new one', async (t) => {
+  const c = await startConnector(t, { bridgeOptions: { access: 'read' } });
+  const { client, tokens } = await c.signIn();
+  assert.equal((await c.rpc(tokens.access_token, 'tools/list')).status, 200);
+
+  // The owner installs again with more access; the bridge comes back with it.
+  await c.fake.stop();
+  await fakeBridge(t, c.config.bridgeSocket, { access: 'work' });
+  while (c.bridge.access() !== 'work') await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.equal((await c.rpc(tokens.access_token, 'tools/list')).status, 401);
+  const refreshed = await c.token({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token });
+  assert.equal((await refreshed.json()).error, 'invalid_grant');
+  const again = await c.signIn(1);
+  assert.equal((await c.rpc(again.tokens.access_token, 'tools/list')).status, 200);
+});
+
+test('a call is checked against the sign-in as it is sent', () => {
+  assert.equal(covers('work', 'read'), true);
+  assert.equal(covers('read', 'read'), true);
+  assert.equal(covers('read', 'work'), false);
+  assert.equal(covers(undefined, 'edit'), false);
+  assert.equal(covers('work', 'unheard-of'), false);
 });
