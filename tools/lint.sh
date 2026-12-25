@@ -26,8 +26,9 @@ list() {
   git ls-files -z --cached --others --exclude-standard -- "$@" >"$scratch/list"
   files=()
   while IFS= read -r -d '' file; do
-    # A file that is deleted but not yet staged is still listed.
-    if [[ -f $file ]]; then files+=("$file"); fi
+    # A file that is deleted but not yet staged is still listed. A link is left out: a tool would
+    # read, and print, what it points at, which may be outside the checkout.
+    if [[ -f $file && ! -L $file ]]; then files+=("$file"); fi
   done <"$scratch/list"
   ((${#files[@]})) || {
     echo "no files match: $*" >&2
