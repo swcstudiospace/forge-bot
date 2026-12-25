@@ -81,6 +81,52 @@ pub struct Call {
     pub args: Args,
 }
 
+/// What became of the approval of a call that has not started.
+#[derive(Drop)]
+pub enum Gate {
+    /// None was asked for.
+    Open,
+    /// It was asked for and not refused. These are the arguments that were to be approved.
+    Asked(Args),
+    Refused,
+}
+
+/// What a call asked for, to tell a repeated batch.
+#[derive(Drop)]
+pub struct Asked {
+    pub name: Vec<u8>,
+    pub args: Vec<u8>,
+}
+
+/// What earlier processes had counted of a turn that is taken up again.
+#[derive(Drop)]
+pub struct Counted {
+    pub model_calls: u32,
+    /// Replies cut for length, in a row.
+    pub cuts: u32,
+    /// Empty replies, in a row.
+    pub nudges: u32,
+    /// How often the batches before `previous` were the same as it.
+    pub repeats: u32,
+    /// The last batch that was asked for.
+    pub previous: Vec<Asked>,
+    /// The last row is a result.
+    pub on_result: bool,
+}
+
+impl Counted {
+    pub fn none() -> Counted {
+        Counted {
+            model_calls: 0,
+            cuts: 0,
+            nudges: 0,
+            repeats: 0,
+            previous: Vec::new(),
+            on_result: false,
+        }
+    }
+}
+
 /// A call that an earlier process journalled and left without a result.
 #[derive(Drop)]
 pub struct Unfinished {
@@ -89,6 +135,7 @@ pub struct Unfinished {
     pub started: bool,
     /// Whether it succeeded, when the host recorded that before the process ended.
     pub ok: Option<bool>,
+    pub gate: Gate,
 }
 
 /// Something queued for the turn. The host keeps its content.
@@ -101,9 +148,15 @@ pub struct Input {
 
 #[derive(Drop)]
 pub enum Event {
-    /// `queued` is what the host still holds for the session, and `resume` says that the model
-    /// has not yet answered the last rows.
-    Open { config: Config, unfinished: Vec<Unfinished>, queued: Vec<Input>, resume: bool },
+    /// `queued` is what the host still holds for the session, `resume` says that the model has not
+    /// yet answered the last rows and `counted` is where the guards of the turn stand.
+    Open {
+        config: Config,
+        unfinished: Vec<Unfinished>,
+        queued: Vec<Input>,
+        resume: bool,
+        counted: Counted,
+    },
     Input(Input),
     ModelDelta,
     ModelDone { cut: bool, empty_text: bool, calls: Vec<Call> },

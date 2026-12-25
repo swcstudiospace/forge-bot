@@ -5,8 +5,8 @@
 
 use crate::policy;
 use crate::types::{
-    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Mode, Point, Reason, Refusal,
-    Row, Source, Status, Tool, Unfinished, Why,
+    Args, Asked, Call, Class, Config, Counted, Decision, Effect, Event, Gate, Input, Lane, Mode,
+    Point, Reason, Refusal, Row, Source, Status, Tool, Unfinished, Why,
 };
 
 /// The most inputs that may wait for their turn boundary.
@@ -38,13 +38,6 @@ enum State {
 struct Slot {
     call: Call,
     state: State,
-}
-
-/// What a call asked for, to tell a repeated batch.
-#[derive(Drop)]
-struct Asked {
-    name: Vec<u8>,
-    args: Vec<u8>,
 }
 
 /// What to do once the journal has the rows.
@@ -211,6 +204,23 @@ fn add_results(rows: &mut Vec<Row>, slots: &[Slot]) {
     }
 }
 
+/// How a call that an earlier process left without a result ended.
+fn left(started: bool, ok: Option<bool>, refused: bool) -> Status {
+    match ok {
+        Some(true) => Status::Ok,
+        Some(false) => Status::Failed,
+        None => {
+            if started {
+                Status::Unknown
+            } else if refused {
+                Status::NotExecuted(Why::Denied)
+            } else {
+                Status::NotExecuted(Why::Skipped)
+            }
+        }
+    }
+}
+
 #[derive(Drop)]
 pub struct Machine {
     config: Config,
@@ -265,8 +275,8 @@ impl Machine {
     fn on(&mut self, phase: Phase, event: Event) -> Phase {
         match phase {
             Phase::New => match event {
-                Event::Open { config, unfinished, queued, resume } => {
-                    self.open(config, unfinished, queued, resume)
+                Event::Open { config, unfinished, queued, resume, counted } => {
+                    self.open(config, unfinished, queued, resume, counted)
                 }
                 _ => self.refuse(Refusal::NotOpen, Phase::New),
             },
@@ -317,6 +327,7 @@ impl Machine {
         unfinished: Vec<Unfinished>,
         queued: Vec<Input>,
         resume: bool,
+        counted: Counted,
     ) -> Phase {
         self.config = config;
         // The queue is whole before anything is admitted, so that each input waits for its lane.
@@ -324,23 +335,95 @@ impl Machine {
         for input in queued {
             let _ = self.enqueue(input);
         }
+        let Counted { model_calls, cuts, nudges, repeats, previous, on_result } = counted;
+        self.model_calls = model_calls;
+        self.cuts = cuts;
+        self.nudges = nudges;
+        self.repeats = repeats;
+        for one in previous {
+            let Asked { name, args } = one;
+            self.previous.push(Asked { name, args: compact(&args) });
+        }
+        self.on_result = on_result;
         if unfinished.is_empty() {
             return if resume { self.resume() } else { self.from_idle() };
         }
+        let mut held = false;
+        for call in &unfinished {
+            if matches!(call.gate, Gate::Asked(_)) {
+                held = true;
+            }
+        }
+        if held {
+            return self.ask_again(unfinished);
+        }
         // What an earlier process left without a result is reported, and never run by itself.
         let mut rows = Vec::new();
+        let mut ended = false;
         for call in unfinished {
-            let Unfinished { id, name, started, ok } = call;
-            let status = match ok {
-                Some(true) => Status::Ok,
-                Some(false) => Status::Failed,
-                None if started => Status::Unknown,
-                None => Status::NotExecuted(Why::Skipped),
-            };
+            let Unfinished { id, name, started, ok, gate } = call;
+            let status = left(started, ok, matches!(gate, Gate::Refused));
+            if matches!(status, Status::Ok) {
+                if let Some(tool) = self.tool(&name) {
+                    if tool.ends_turn {
+                        ended = true;
+                    }
+                }
+            }
             rows.push(Row::Result { id, name, status });
         }
         self.on_result = true;
-        self.journal(rows, if resume { Then::Resume } else { Then::Wait })
+        // A tool that ends the turn had succeeded: the model is not asked again.
+        let then = if ended {
+            Then::End(Reason::TextResponse)
+        } else if resume {
+            Then::Resume
+        } else {
+            Then::Wait
+        };
+        self.journal(rows, then)
+    }
+
+    /// Takes up a batch that waited for an approval. A call that was asked about is asked about
+    /// again: it runs only on a new answer. The others are settled as they were left.
+    fn ask_again(&mut self, unfinished: Vec<Unfinished>) -> Phase {
+        let mut slots = Vec::new();
+        for call in unfinished {
+            let Unfinished { id, name, started, ok, gate } = call;
+            let (args, state) = match gate {
+                Gate::Asked(args) => {
+                    let state = match self.tool(&name) {
+                        Some(tool) => {
+                            if !fits(tool, &args) {
+                                State::Done(Status::NotExecuted(Why::BadArguments))
+                            } else {
+                                match self.verdict(tool) {
+                                    Decision::Ask => State::Waiting,
+                                    Decision::Deny => State::Done(Status::NotExecuted(Why::Denied)),
+                                    // Nothing runs that was never approved.
+                                    Decision::Allow => {
+                                        State::Done(Status::NotExecuted(Why::Skipped))
+                                    }
+                                }
+                            }
+                        }
+                        None => State::Done(Status::NotExecuted(Why::UnknownTool)),
+                    };
+                    (args, state)
+                }
+                Gate::Refused => {
+                    let args = Args { json: Vec::new(), keys: None };
+                    (args, State::Done(left(started, ok, true)))
+                }
+                Gate::Open => {
+                    let args = Args { json: Vec::new(), keys: None };
+                    (args, State::Done(left(started, ok, false)))
+                }
+            };
+            slots.push(Slot { call: Call { id, name, args }, state });
+        }
+        self.on_result = false;
+        self.run(slots)
     }
 
     /// Asks the model to answer what is already journalled, with any steering that waits.

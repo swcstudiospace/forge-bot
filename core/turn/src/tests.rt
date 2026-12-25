@@ -5,7 +5,9 @@
 
 use crate::machine::Machine;
 use crate::policy::resolve;
-use crate::types::{Class, Config, Decision, Effect, Event, Input, Lane, Mode, Source};
+use crate::types::{
+    Class, Config, Counted, Decision, Effect, Event, Input, Lane, Mode, Source,
+};
 
 fn open(max_model_calls: u32) -> Event {
     let config = Config {
@@ -16,7 +18,13 @@ fn open(max_model_calls: u32) -> Event {
         max_model_calls,
         mode: Mode::Work,
     };
-    Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: false }
+    Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: false,
+        counted: Counted::none(),
+    }
 }
 
 fn steering() -> Event {
@@ -72,9 +80,39 @@ fn a_resumed_turn_asks_the_model_at_once()
         mode: Mode::Work,
     };
     let mut machine = Machine::new();
-    let effects = machine
-        .step(Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: true });
+    let effects = machine.step(Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: true,
+        counted: Counted::none(),
+    });
     assert!(matches!(effects.first(), Some(Effect::ModelRequest { .. })));
+}
+
+#[test]
+fn a_resumed_turn_at_its_limit_asks_no_more()
+    panics_only_if { ⊤ }
+{
+    let config = Config {
+        tools: Vec::new(),
+        before_model: false,
+        before_tool: false,
+        before_stop: false,
+        max_model_calls: 4,
+        mode: Mode::Work,
+    };
+    let mut counted = Counted::none();
+    counted.model_calls = 4;
+    let mut machine = Machine::new();
+    let effects = machine.step(Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: true,
+        counted,
+    });
+    assert!(matches!(effects.first(), Some(Effect::TurnEnd { .. })));
 }
 
 /// Every class, under every declaration, in one mode: each verdict is checked against SPEC 7.

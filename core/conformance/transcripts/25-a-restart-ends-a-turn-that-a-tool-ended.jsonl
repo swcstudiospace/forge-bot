@@ -1,0 +1,8 @@
+# SPEC 8: a process died after a tool that ends the turn had succeeded and before its result row.
+# The turn ends as it would have; the model is not asked again.
+{"in":{"type":"open","body":{"tools":[{"name":"finish","class":"read","decision":"allow","ends_turn":true},{"name":"write","class":"write","decision":"allow"}],"max_model_calls":8,"unfinished":[{"id":"f1","name":"finish","started":true,"ok":true},{"id":"w1","name":"write","started":false}],"resume":true}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"result","id":"f1","name":"finish","status":"ok"},{"row":"result","id":"w1","name":"write","status":"not_executed","why":"skipped"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"note","reason":"text_response"}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

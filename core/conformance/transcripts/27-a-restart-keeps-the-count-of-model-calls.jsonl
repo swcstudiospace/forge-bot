@@ -1,0 +1,6 @@
+# SPEC 5.4: a turn that is taken up at its limit of model calls makes no more. It is closed with
+# a note, since it may not end on a result.
+{"in":{"type":"open","body":{"tools":[],"max_model_calls":2,"resume":true,"counted":{"model_calls":2,"cuts":0,"nudges":0,"repeats":0,"previous":[],"on_result":true}}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"note","reason":"iteration_limit"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"turn.end","body":{"reason":"iteration_limit","completed":false,"unadmitted":[]}}}

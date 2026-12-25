@@ -106,6 +106,50 @@ defmodule Wanda.ProjectionTest do
     refute Projection.pending?(state([accepted("a"), %{"kind" => "gave_up"}]))
   end
 
+  test "the guards of a turn are counted from its journal" do
+    request = %{"kind" => "model_request"}
+    same = [assistant([call("a")]), result("a", "ok")]
+
+    entries =
+      turn([admitted("u1"), request] ++ same ++ [request] ++ same ++ [request, request])
+
+    counted = Projection.counted(state(entries).turn)
+    assert %{"model_calls" => 4, "repeats" => 1, "on_result" => true} = counted
+    assert counted["previous"] == [%{"name" => "write", "args" => %{}}]
+
+    empty = %{"kind" => "empty_reply"}
+    assert Projection.counted(state(entries ++ [empty, empty]).turn)["nudges"] == 2
+
+    cut = assistant([call("b")], "length")
+    twice = Projection.counted(state(entries ++ [cut, cut]).turn)
+    assert %{"cuts" => 2, "previous" => []} = twice
+
+    spoken = Projection.counted(state(entries ++ [accepted("u2"), admitted("u2")]).turn)
+    assert %{"previous" => [], "repeats" => 0, "model_calls" => 4} = spoken
+  end
+
+  test "a call that waits for an approval is held, with its arguments, until it starts" do
+    asked = fn id -> %{"kind" => "approval_requested", "id" => id} end
+    answered = &%{"kind" => "approval_answered", "id" => &1, "approved" => &2}
+    base = [admitted("u1"), assistant([call("a"), call("b")]), asked.("a"), asked.("b")]
+
+    held = state(turn(base ++ [answered.("a", true), answered.("b", false)]))
+    assert [%{"id" => "a"}] = Projection.gated(held)
+
+    assert {:open, true, [a, b]} = Projection.next(held, @ends)
+    assert a == %{"id" => "a", "name" => "write", "started" => false, "args" => %{}}
+    assert b == %{"id" => "b", "name" => "write", "started" => false, "refused" => true}
+
+    started = state(turn(base ++ [%{"kind" => "started", "id" => "a"}]))
+    assert [%{"id" => "b"}] = Projection.gated(started)
+  end
+
+  test "a turn in which something ran out of time holds the queue" do
+    ended = %{"kind" => "turn_ended", "reason" => "text_response"}
+    refute state(turn([admitted("u1"), ended])).held
+    assert state(turn([admitted("u1"), %{"kind" => "expired", "of" => "tool"}, ended])).held
+  end
+
   test "attempts that never came to rest are failures, until a stable one" do
     busy = %{"kind" => "busy"}
     assert state([busy, busy, busy]).failures == 3

@@ -14,7 +14,7 @@ Wanda.Host (rest_for_one)
 └── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A cancel kills what runs; what had already answered keeps its content, such as the name of a job that started. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
 
 ## Policy, plan mode and questions
 
@@ -37,6 +37,10 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 | `accepted` | An input arrives, before the caller is told |
 | `turn_started`, `turn_ended` | A turn begins and ends |
 | `input`, `assistant`, `result`, `note` | The core journals a row; the host adds the content it holds |
+| `model_request` | Before the model is asked |
+| `empty_reply` | A reply has neither text nor calls, before the core is told |
+| `approval_requested`, `approval_answered` | Before the approver is asked, and before the core is told its answer |
+| `expired` | Something did not answer by its deadline |
 | `started` | Before a call runs |
 | `outcome` | A call answers, before the core is told |
 | `busy`, `rest`, `stable` | An attempt begins, ends cleanly, or has lasted long enough |
@@ -55,10 +59,17 @@ A session holds a lease: a file `lease.<epoch>`, made with a hard link so that o
 |---|---|
 | None | Opens the core with the queue |
 | `input`, or results the model has not seen | Asks the model again (`resume`) |
+| `assistant` with a call that waits for an approval | Asks for the approval again; it runs only on the new answer |
 | `assistant` with calls that have no result | Reports them in `unfinished`, then asks the model |
 | `assistant` without calls, or `note`, or a successful tool that ends the turn | Ends the turn |
 
-A call that started is never run again. It is reported `unknown`, or `ok` or `failed` if its outcome was journalled. A call that had not started is reported `skipped`.
+A call that started is never run again. It is reported `unknown`, or `ok` or `failed` if its outcome was journalled. A call that had not started is reported `skipped`, or `denied` if its approval had been refused, unless it waits for an approval. If a tool that ends the turn had succeeded, the turn ends.
+
+The guards go on from where they were: the limit of model calls counts every request that was journalled, and the counts of repeated batches, cut replies and empty replies are folded from the journal. A turn that is at its limit ends `iteration_limit`, and the queue waits. Where a held batch and the batch before it are too large to hand over together, the repeat count starts again.
+
+## Deadlines
+
+Each thing that a session waits for has a deadline (`deadlines`): 10 minutes for the model, 1 minute for a hook, 30 minutes for a call and 24 hours for an approval or a question. What misses it has its task killed and counts as failed, refused or stopped. The journal says so, and the turn ends held: what is queued waits for the next input.
 
 ## Restarts
 
@@ -68,8 +79,6 @@ At boot, only a journal that shows unfinished work from the last 24 hours starts
 
 ## What this does not do
 
-- The repeat, cut and nudge counts of a turn start again when it is taken up.
-- A turn that is taken up at its limit of model calls may make one more request.
 - Model deltas go from the provider to the subscribers and do not pass through the core.
 - A call that is cancelled has its task killed. Whatever that task started outside the BEAM is the executor's to stop, which the guest executor does ([EXECUTOR.md](EXECUTOR.md)).
 - The journal is read whole when a session starts, and nothing is ever removed from it until compaction is built. `max_journal_bytes` (256 MiB) bounds it: a full session refuses new inputs, and content that does not fit is not kept.

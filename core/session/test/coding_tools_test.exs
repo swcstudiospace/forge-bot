@@ -31,7 +31,8 @@ defmodule Wanda.CodingToolsTest do
   defp tool(context, name, args, messages \\ []) do
     call = %{id: "c#{System.unique_integer([:positive])}", name: name, args: args}
     reply = %{"role" => "assistant", "text" => "", "calls" => []}
-    call = Map.put(call, :context, Tools.context(call, messages ++ [reply], context.opts))
+    known = Enum.reverse(messages ++ [reply])
+    call = Map.put(call, :context, Tools.context(call, known, context.opts))
     result = Tools.run(call, fn _output -> :ok end, context.opts)
 
     case result do
@@ -323,7 +324,8 @@ defmodule Wanda.CodingToolsTest do
     args = %{"job" => job, "timeout_ms" => timeout}
     call = %{id: "w#{System.unique_integer([:positive])}", name: "job_wait", args: args}
     reply = %{"role" => "assistant", "text" => "", "calls" => []}
-    call = Map.put(call, :context, Tools.context(call, messages ++ [reply], context.opts))
+    known = Enum.reverse(messages ++ [reply])
+    call = Map.put(call, :context, Tools.context(call, known, context.opts))
 
     {:ok, content} =
       Tools.run(call, fn {name, data} -> send(test, {name, data}) end, context.opts)
