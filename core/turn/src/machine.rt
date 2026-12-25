@@ -546,8 +546,18 @@ impl Machine {
     fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for call in calls {
+            // The protocol refuses a reply that names a call twice. A caller that builds the event
+            // itself does not get two runs under one id either.
+            let mut duplicate = false;
+            for slot in &slots {
+                if slot.call.id == call.id {
+                    duplicate = true;
+                }
+            }
             let state = if cut {
                 State::Done(Status::NotExecuted(Why::ReplyCut))
+            } else if duplicate {
+                State::Done(Status::NotExecuted(Why::BadArguments))
             } else if self.tool(&call.name).is_none() {
                 State::Done(Status::NotExecuted(Why::UnknownTool))
             } else {

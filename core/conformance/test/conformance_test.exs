@@ -387,7 +387,7 @@ defmodule Wanda.ConformanceTest do
           index > note_at and has?(out, "turn.end")
         end)
 
-    # The note is the last row before that turn.end, and nothing but its
+    # The note is the last row ahead of that turn.end, and nothing but its
     # acknowledgement intervenes: no later model activity closes the turn.
     not is_nil(open_at) and not is_nil(note_at) and not is_nil(end_at) and
       not Enum.any?(Enum.slice(steps, (open_at + 1)..note_at//1), fn {event, _out} ->
@@ -499,20 +499,21 @@ defmodule Wanda.ConformanceTest do
       end)
   end
 
-  # (12): an open's own unfinished call settles unknown in its segment, before its
-  # turn.end, and that id is never executed in the segment.
+  # (12): each of an open's own started, unfinished calls settles unknown in its segment,
+  # which reaches turn.end, and none of its unfinished ids is executed there.
   defp shows?(12, steps) do
     Enum.any?(Enum.with_index(steps), fn {{event, _out}, open_at} ->
       unfinished = event["body"]["unfinished"]
 
       if event["type"] == "open" and is_list(unfinished) do
         ids = Enum.map(unfinished, & &1["id"])
+        started = for u <- unfinished, u["started"] == true, do: u["id"]
         seg = segment(steps, open_at)
-        unknown = for r <- rows(seg), r["id"] in ids and r["status"] == "unknown", do: r["id"]
+        unknown = for r <- rows(seg), r["status"] == "unknown", do: r["id"]
         executed = for b <- effects(seg, "tool.execute"), c <- b["calls"] || [], do: c["id"]
 
-        unknown != [] and Enum.all?(unknown, &(&1 not in executed)) and
-          effects(seg, "turn.end") != []
+        started != [] and Enum.all?(started, &(&1 in unknown)) and
+          Enum.all?(ids, &(&1 not in executed)) and effects(seg, "turn.end") != []
       end
     end)
   end
