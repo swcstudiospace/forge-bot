@@ -33,6 +33,10 @@ const (
 
 var errEnough = errors.New("enough")
 
+// The most files and directories that one search passes, whether or not it reads them. A variable so
+// that a test can lower it.
+var maxSearchEntries = 200000
+
 type match struct {
 	Line int    `json:"line"`
 	Text string `json:"text"`
@@ -51,7 +55,8 @@ type searchResult struct {
 	Files []fileMatches `json:"files"`
 	// There may be more matches than these: a limit was reached.
 	Truncated bool `json:"truncated"`
-	// How many files were not looked at, as too large, not text or not to be read.
+	// How many files were not looked at, as too large, not text, not to be read or of a name that is
+	// not UTF-8.
 	Skipped int `json:"skipped"`
 }
 
@@ -63,13 +68,15 @@ type searcher struct {
 	start   string
 	left    int
 	text    int
+	entries int
 	files   int
 	bytes   int64
 	result  searchResult
 }
 
 // search looks for a regular expression (RE2, which takes linear time) in the lines of the text
-// files under a path, in the order of their names. It does not follow links or enter ".git".
+// files under a path, in the order of their names. It does not follow links, or enter a ".git"
+// directory below the path.
 func (s *Server) search(ctx context.Context, frame []byte) (any, *opError) {
 	var request struct {
 		header
@@ -142,12 +149,24 @@ func (s *searcher) visit(name string, entry fs.DirEntry, err error) error {
 	switch {
 	case s.ctx.Err() != nil:
 		return errEnough
+	}
+	if s.entries++; s.entries > maxSearchEntries {
+		s.result.Truncated = true
+		return errEnough
+	}
+	switch {
 	// A directory that cannot be read is left out, and counted.
 	case err != nil:
 		s.result.Skipped++
 		return nil
 	case entry.IsDir():
-		if entry.Name() == ".git" {
+		// One that is named is searched.
+		if entry.Name() == ".git" && name != s.start {
+			return fs.SkipDir
+		}
+		// JSON would give the host another name, and nothing below can be read by it.
+		if !utf8.ValidString(entry.Name()) {
+			s.result.Skipped++
 			return fs.SkipDir
 		}
 		return nil
@@ -155,6 +174,10 @@ func (s *searcher) visit(name string, entry fs.DirEntry, err error) error {
 		return nil
 	}
 	if !s.picks(name, entry.Name()) {
+		return nil
+	}
+	if !utf8.ValidString(entry.Name()) {
+		s.result.Skipped++
 		return nil
 	}
 	return s.file(name)

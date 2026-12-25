@@ -121,4 +121,68 @@ defmodule Wanda.ProjectionTest do
     assert state([busy, busy, %{"kind" => "rest"}]).failures == 1
     assert state([busy, busy, %{"kind" => "stable"}]).failures == 0
   end
+
+  test "an admitted input is remembered by its id" do
+    state = state(turn([admitted("u1")]))
+    assert MapSet.member?(state.admitted, "u1")
+    refute MapSet.member?(state([accepted("a")]).admitted, "a")
+  end
+
+  test "an admitted input keeps lane/source from its row when accepted lacks them" do
+    legacy_accepted = %{"kind" => "accepted", "id" => "u1", "content" => "u1"}
+    entries = [legacy_accepted, %{"kind" => "turn_started", "run_id" => "s.1"}, admitted("u1")]
+    [message] = Projection.context(state(entries))
+    assert message["lane"] == "steering" and message["source"] == "operator"
+  end
+
+  test "a kind that this version does not know changes nothing" do
+    entries = turn([admitted("u1")])
+    newer = entries ++ [%{"kind" => "compacted", "upto" => 3}]
+    commits = [%{seq: 0, at: 1, entries: newer}]
+
+    assert Projection.load(commits) == {:ok, state(entries)}
+  end
+
+  test "a journal that is not commits at all is corrupt, not a crash" do
+    assert Projection.load(:not_commits) == {:error, :corrupt}
+    assert Projection.load([%{seq: 0, at: 1, entries: 123}]) == {:error, :corrupt}
+  end
+
+  @tag :capture_log
+  test "a known kind that fits no state is corrupt, and logged" do
+    commits = [%{seq: 0, at: 1, entries: [%{"kind" => "started", "id" => "x"}]}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Projection.load(commits) == {:error, :corrupt}
+      end)
+
+    assert log =~ "does not add up to a session"
+  end
+
+  test "an input stays remembered after later turns have started" do
+    ended = %{"kind" => "turn_ended", "reason" => "interrupted"}
+    next = %{"kind" => "turn_started", "run_id" => "s.2"}
+    state = state(turn([admitted("u1")]) ++ [ended, next])
+    assert MapSet.member?(state.admitted, "u1")
+  end
+
+  @tag :capture_log
+  test "a journal entry that fits no case is corrupt, not a crash" do
+    entries = [
+      %{"kind" => "turn_ended", "reason" => "x"},
+      %{"kind" => "result", "id" => "a", "status" => "ok"}
+    ]
+
+    assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
+  end
+
+  test "the mode and a resume hold as they were journalled" do
+    mode = &%{"kind" => "mode", "mode" => &1}
+    assert state([mode.("plan")]).mode == "plan"
+    assert state([mode.("plan"), mode.("work")]).mode == "work"
+
+    suspended = [accepted("a"), %{"kind" => "suspended"}, %{"kind" => "resumed"}]
+    assert Projection.pending?(state(suspended))
+  end
 end
