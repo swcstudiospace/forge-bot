@@ -26,9 +26,9 @@ defmodule Wanda.Executor.Guest do
       when name in ["edit", "write"] and is_binary(path),
       do: Shown.versions(messages, path)
 
-  def context(%{name: name, args: %{"job" => job}}, messages, _opts)
+  def context(%{name: name, args: %{"job" => job}} = call, messages, _opts)
       when name in ["job_poll", "job_wait"] and is_binary(job),
-      do: Shown.offsets(messages, job)
+      do: Shown.offsets(messages, job, Map.get(call, :id))
 
   def context(_call, _messages, _opts), do: nil
 

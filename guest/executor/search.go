@@ -254,7 +254,7 @@ func (s *searcher) file(name string) error {
 // one search reads, whether or not the file turns out to be text; one that does not is given up after
 // its first bytes.
 func (s *searcher) read(name string) ([]byte, bool) {
-	file, info, failure := s.s.open(name)
+	file, info, failure := openRegular(s.s.root, name)
 	if failure != nil {
 		return nil, false
 	}
