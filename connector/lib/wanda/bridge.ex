@@ -120,7 +120,8 @@ defmodule Wanda.Bridge do
        core: core,
        tools: tools(access),
        provider: {Wanda.Bridge.Provider, calls(name)},
-       executor: {Wanda.Bridge.Executor, guest: guest, core: core},
+       executor:
+         {Wanda.Bridge.Executor, guest: guest, core: core, tree: Keyword.fetch!(opts, :tree)},
        policy: policy,
        max_journal_bytes: max_journal}
     ]

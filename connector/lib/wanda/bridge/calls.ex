@@ -14,6 +14,8 @@ defmodule Wanda.Bridge.Calls do
 
   # Under what the session takes of one reply's arguments.
   @max_args_bytes 524_288
+  # Each waiting call holds its arguments, so only so many may wait.
+  @max_waiting 32
   @waits ~w(shell job_wait)
   # What the tools take when a call names no time.
   @default_ms %{"shell" => 120_000, "job_wait" => 60_000}
@@ -73,6 +75,9 @@ defmodule Wanda.Bridge.Calls do
     cond do
       not MapSet.member?(state.tools, name) ->
         {:reply, refused("there is no such tool here"), state}
+
+      length(state.queue) >= @max_waiting ->
+        {:reply, refused("too many calls are waiting"), state}
 
       not is_map(args) ->
         {:reply, refused("the arguments are not an object"), state}

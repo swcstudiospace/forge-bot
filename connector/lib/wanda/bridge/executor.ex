@@ -10,7 +10,10 @@ defmodule Wanda.Bridge.Executor do
   Jobs belong to the bridge, not to one of its sessions, so that they can still be read and ended
   after a session is left for a new one.
 
-  Its options are those of `Wanda.Executor.Guest`.
+  Git runs commands that its own folder names, outside any fence, so `edit` and `write` change
+  nothing in a `.git` folder and go through no link that could lead into one.
+
+  Its options are those of `Wanda.Executor.Guest`, and `tree`, the work tree.
   """
 
   @behaviour Wanda.Executor
@@ -41,7 +44,21 @@ defmodule Wanda.Bridge.Executor do
     end
   end
 
+  def run(%{name: name, args: %{"path" => path}} = call, emit, opts)
+      when name in ~w(edit write) and is_binary(path) do
+    if fenced?(Keyword.fetch!(opts, :tree), Path.split(path)),
+      do: {:error, "a `.git` folder, and a path through a link, are not changed by this tool"},
+      else: Tools.run(call, emit, opts)
+  end
+
   def run(call, emit, opts), do: Tools.run(call, emit, opts)
+
+  defp fenced?(tree, parts),
+    do:
+      ".git" in parts or
+        parts
+        |> Enum.scan(tree, &Path.join(&2, &1))
+        |> Enum.any?(&match?({:ok, %File.Stat{type: :symlink}}, File.lstat(&1)))
 
   # Asks again for half as much until the text fits. One line or entry that does not fit by itself
   # is not given at all, so that nothing counts as shown that could be cut off on the way.

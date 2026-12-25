@@ -173,6 +173,43 @@ defmodule Wanda.BridgeTest do
     refute exists?(context, "never")
   end
 
+  test "no more calls wait than the bridge holds", context do
+    put(context, "a", "one\n")
+    bridge = bridge(context, :work)
+    running = make_ref()
+
+    first =
+      Task.async(fn ->
+        Bridge.call(bridge, running, "shell", %{"command" => "touch started; sleep 60"})
+      end)
+
+    eventually(fn -> exists?(context, "started") end)
+    waiting = for _ <- 1..32, do: Task.async(fn -> call(bridge, "read", %{"path" => "a"}) end)
+    eventually(fn -> Bridge.status(bridge)["waiting"] == 32 end)
+
+    assert %{"status" => "not_executed", "content" => "too many calls are waiting"} =
+             call(bridge, "read", %{"path" => "a"})
+
+    assert :ok = Bridge.cancel(bridge, running)
+    Task.await_many([first | waiting], 90_000)
+  end
+
+  test "the file tools change nothing in a Git folder, by its name or through a link", context do
+    File.mkdir_p!(Path.join(context.tree, ".git"))
+    File.ln_s!(".git", Path.join(context.tree, "g"))
+    bridge = bridge(context, :edit)
+
+    for path <- [".git/config", "./.git/config", "g/config"] do
+      assert %{"ok" => false, "content" => content} =
+               call(bridge, "write", %{"path" => path, "content" => "x"})
+
+      assert content =~ ".git"
+    end
+
+    refute exists?(context, ".git/config")
+    assert %{"ok" => true} = call(bridge, "write", %{"path" => "a", "content" => "x"})
+  end
+
   test "an input that nobody waits for is not run", context do
     bridge = bridge(context, :work)
     host = Module.concat(bridge, "Host")
@@ -192,7 +229,9 @@ defmodule Wanda.BridgeTest do
   end
 
   test "a command ends before its caller stops waiting, and a late one is not begun", context do
-    bridge = bridge(context, :work, call_timeout_ms: 4_000)
+    # The command is ended a tenth of the wait ahead of it, which a busy machine needs to be a
+    # second or more.
+    bridge = bridge(context, :work, call_timeout_ms: 12_000)
 
     first =
       Task.async(fn -> shell(bridge, "touch started; sleep 60") end)

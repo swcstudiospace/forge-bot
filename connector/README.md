@@ -38,7 +38,7 @@ A session is left for a new one before its journal is full. Claude is told, and 
 - In `work` access, Wanda does not ask before a command. What asks is Claude's own permission setting for the tool, so leave those tools on "Needs approval" unless you mean otherwise.
 - Commands run on the server itself, as your user, not in a guest machine of their own (roadmap phase 10). The service lays an empty file system over `/run` and over every home folder, so no socket, key or sign-in there is reachable; it gives commands no network, no `sudo` or Docker, and no view of other processes. Outside the homes they can read what your user can read. That is a fence, not a virtual machine.
 - Commands can write the work tree and the bridge's own session files, since they run as the bridge's user. They cannot write the policy, and cannot reach the bridge's socket, which systemd makes and hands to the bridge.
-- What a command writes in the work tree can run later, outside the fence, such as a Git hook or a build script.
+- What a tool writes in the work tree can run later, outside the fence, such as a build script. `edit` and `write` leave `.git` folders alone, so they cannot set up a Git hook; commands can.
 
 ## Install
 

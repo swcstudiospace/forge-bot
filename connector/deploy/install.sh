@@ -99,17 +99,23 @@ user_home="$(getent passwd "$user" | cut -d: -f6 || true)"
 [[ -n $user_home ]] || die "there is no user $user"
 user_home="$(readlink -f "$user_home")"
 
-# A home folder can be reached by more than one path (a bind mount). All of them are hidden, and
-# the tree may be neither one of them nor hold one.
-homes=("$user_home")
-read -r device fsroot target < <(findmnt -rno MAJ:MIN,FSROOT,TARGET -T "$user_home")
-inside="${fsroot%/}${user_home#"${target%/}"}"
-while read -r other_device other_root other_target; do
-	[[ $other_device == "$device" ]] || continue
-	[[ $inside == "${other_root%/}" || $inside == "${other_root%/}"/* ]] || continue
-	other="${other_target%/}${inside#"${other_root%/}"}"
-	[[ $other != "$user_home" && $other -ef $user_home ]] && homes+=("$other")
-done < <(findmnt -rno MAJ:MIN,FSROOT,TARGET)
+# Every path that leads to the same file or folder: a bind mount gives it a second one.
+aliases() {
+	local path="$1" device fsroot target inside other_device other_root other_target other
+	printf '%s\n' "$path"
+	read -r device fsroot target < <(findmnt -rno MAJ:MIN,FSROOT,TARGET -T "$path")
+	inside="${fsroot%/}${path#"${target%/}"}"
+	while read -r other_device other_root other_target; do
+		[[ $other_device == "$device" ]] || continue
+		[[ $inside == "${other_root%/}" || $inside == "${other_root%/}"/* ]] || continue
+		other="${other_target%/}${inside#"${other_root%/}"}"
+		if [[ $other != "$path" && $other -ef $path ]]; then
+			printf '%s\n' "$other"
+		fi
+	done < <(findmnt -rno MAJ:MIN,FSROOT,TARGET)
+}
+# All paths of the home folder are hidden, and the tree may be none of them nor hold one.
+mapfile -t homes < <(aliases "$user_home")
 # Whether the second path is the first or lies in it, by any name of either.
 holds() {
 	local above="$2"
@@ -127,8 +133,10 @@ done
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
 while IFS= read -r built; do
 	built="$(readlink -f "$built")"
-	! holds "$tree" "$built" && ! holds "$built" "$tree" ||
-		die "--tree overlaps $built, which the next install runs as root: build from a clone, into a folder, apart from the tree"
+	while IFS= read -r way; do
+		! holds "$tree" "$way" && ! holds "$way" "$tree" ||
+			die "--tree overlaps $built, which the next install runs as root: build from a clone, into a folder, apart from the tree"
+	done < <(aliases "$built")
 done < <(printf '%s\n' "$dist" && cat "$dist/source")
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
