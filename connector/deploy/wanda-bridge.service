@@ -1,3 +1,4 @@
+# Origin: wanda
 # Wanda's tools for the Claude connector. deploy/install.sh fills in the @...@ words.
 [Unit]
 Description=Wanda bridge (Wanda's tools for the Claude connector)

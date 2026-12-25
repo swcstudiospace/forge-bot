@@ -4,7 +4,7 @@
 #
 #   spikes/asterinas-guest/run.sh WORK_DIR
 #
-# Needs Docker, Go, curl and /dev/kvm. Kata runs inside a PRIVILEGED container, which has root
+# Needs Docker, Bazel, curl and /dev/kvm. Kata runs inside a PRIVILEGED container, which has root
 # power over the machine while it runs: use it only where that is acceptable. Nothing is installed
 # on the host. Results are written to WORK_DIR/out; the exit status is 1 while any check fails.
 set -euo pipefail
@@ -23,11 +23,14 @@ verified() { echo "$digest  $work/$tarball" | sha256sum -c --quiet >/dev/null 2>
 if ! verified; then
   curl -fsSL --retry 3 -o "$work/$tarball" \
     "https://github.com/asterinas/kata-containers/releases/download/$release/$tarball"
-  verified || { echo "the Kata release does not match its pinned digest" >&2; exit 1; }
+  verified || {
+    echo "the Kata release does not match its pinned digest" >&2; exit 1
+  }
 fi
 
-# The guest runs Wanda's own executor tests, as a static binary.
-(cd "$repo/guest" && CGO_ENABLED=0 go test -c -trimpath -o "$work/image/executor.test" ./executor)
+# The guest runs Wanda's own executor tests, as a static binary built by the pinned Go SDK.
+(cd "$repo/guest" && CGO_ENABLED=0 GOTOOLCHAIN=local \
+  bazel run @rules_go//go -- test -c -trimpath -o "$work/image/executor.test" ./executor)
 cp "$here/guest.Dockerfile" "$work/image/Dockerfile"
 docker build -q -t wanda-spk02-guest:1 "$work/image"
 docker save -o "$work/guest.tar" wanda-spk02-guest:1

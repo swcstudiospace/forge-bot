@@ -68,18 +68,17 @@ defmodule Wanda.Core do
         {:error, :timeout}
 
       remaining ->
-        case CorePort.receive_frame(port, remaining) do
-          {:ok, ^probe} ->
-            {:ok, Enum.reverse(effects)}
-
-          {:ok, payload} ->
-            with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
-              collect(port, probe, [%{type: type, body: body} | effects], deadline)
-            end
-
-          {:error, reason} ->
-            {:error, reason}
-        end
+        received(CorePort.receive_frame(port, remaining), port, probe, effects, deadline)
     end
   end
+
+  defp received({:ok, probe}, _port, probe, effects, _deadline), do: {:ok, Enum.reverse(effects)}
+
+  defp received({:ok, payload}, port, probe, effects, deadline) do
+    with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
+      collect(port, probe, [%{type: type, body: body} | effects], deadline)
+    end
+  end
+
+  defp received({:error, reason}, _port, _probe, _effects, _deadline), do: {:error, reason}
 end

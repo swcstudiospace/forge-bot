@@ -96,6 +96,34 @@ defmodule Wanda.LeaseTest do
     assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
   end
 
+  # The claimant is held, by a `stat` that is a pipe, between reading the newest epoch and claiming
+  # the next, while a later one is taken.
+  test "a claimant that another has overtaken is not given the lease", %{dir: dir} do
+    proc = Path.join(dir, "proc")
+    boot = Path.join(proc, "sys/kernel/random")
+    File.mkdir_p!(boot)
+    File.write!(Path.join(boot, "boot_id"), "boot")
+    File.mkdir_p!(Path.join(proc, System.pid()))
+    stat = "1 (x) " <> String.duplicate("0 ", 30)
+    File.write!(Path.join([proc, System.pid(), "stat"]), stat)
+
+    holder = %{"os_pid" => "holder", "started" => "1", "boot" => "boot", "process" => "<0.1.0>"}
+    File.write!(Path.join(dir, "lease.1"), JSON.encode!(holder))
+    File.mkdir_p!(Path.join(proc, "holder"))
+    pipe = Path.join([proc, "holder", "stat"])
+    {_output, 0} = System.cmd("mkfifo", [pipe])
+
+    claimant = Task.async(fn -> Lease.acquire(dir, proc) end)
+
+    # The shell can open the pipe only once the claimant reads it.
+    script = ~s(exec 3>"$0" && : >"$1" && printf '%s' "$2" >&3)
+    args = ["-c", script, pipe, Path.join(dir, "lease.3"), stat]
+    {_output, 0} = System.cmd("/bin/sh", args)
+
+    assert Task.await(claimant, 30_000) == {:error, :locked}
+    refute File.exists?(Path.join(dir, "lease.2"))
+  end
+
   test "without /proc no lease is given", %{dir: dir} do
     assert Lease.acquire(dir, Path.join(dir, "no-proc")) == {:error, :no_proc}
     refute File.exists?(dir)

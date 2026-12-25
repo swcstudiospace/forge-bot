@@ -104,35 +104,26 @@ defmodule Wanda.Projection do
   def next(%__MODULE__{turn: nil} = state, _ends_turn),
     do: if(startable?(state), do: {:open, false, []}, else: :idle)
 
-  def next(%__MODULE__{turn: turn}, ends_turn) do
-    case turn.last do
-      nil ->
-        {:open, false, []}
+  def next(%__MODULE__{turn: turn}, ends_turn), do: after_row(turn.last, turn, ends_turn)
 
-      :input ->
-        {:open, true, []}
+  defp after_row(nil, _turn, _ends_turn), do: {:open, false, []}
+  defp after_row(:input, _turn, _ends_turn), do: {:open, true, []}
+  defp after_row({:note, reason}, _turn, _ends_turn), do: {:close, reason}
 
-      {:note, reason} ->
-        {:close, reason}
+  defp after_row(:assistant, %{batch: []} = turn, _ends_turn),
+    do: {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
 
-      :assistant when turn.batch == [] ->
-        {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
+  defp after_row(:assistant, turn, _ends_turn), do: {:open, true, unfinished(turn)}
 
-      :assistant ->
-        {:open, true, unfinished(turn)}
-
-      :result ->
-        case unfinished(turn) do
-          [] ->
-            if ended_by_tool?(turn, ends_turn),
-              do: {:close, "text_response"},
-              else: {:open, true, []}
-
-          calls ->
-            {:open, true, calls}
-        end
+  defp after_row(:result, turn, ends_turn) do
+    case unfinished(turn) do
+      [] -> after_results(ended_by_tool?(turn, ends_turn))
+      calls -> {:open, true, calls}
     end
   end
+
+  defp after_results(true = _ended_by_tool), do: {:close, "text_response"}
+  defp after_results(false), do: {:open, true, []}
 
   defp startable?(%__MODULE__{queue: queue, held: held, suspended: suspended}),
     do: queue != [] and not held and not suspended

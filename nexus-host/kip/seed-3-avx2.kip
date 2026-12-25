@@ -1,3 +1,4 @@
+// Origin: wanda
 MUTATE {
   CREATE EVIDENCE ?e {
     SET FIELDS { evidence_class: "observation", payload: "Texas estate server (baremetal-jxyc) CPU is Xeon E5-2697 v2 with no AVX2; verified during estate operations 2026-12-24. Rattle x86-64-v3 compiler runs under QEMU user-mode as a consequence.", observed_at: "2026-12-24T12:00:00.000Z" }

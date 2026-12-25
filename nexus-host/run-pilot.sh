@@ -25,12 +25,20 @@ LOG=${FORGE_NEXUS_LOG:-$HOME/forge-icp-stage/pilot-run.log}
 # committed Cargo.lock (`cargo build --release --locked`, a no-op when
 # fresh). With FORGE_NEXUS_HOST set the operator attests its provenance.
 if [ -z "${FORGE_NEXUS_HOST:-}" ]; then
-  command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo required to build forge-nexus-host with --locked (or set FORGE_NEXUS_HOST to a prebuilt binary)" >&2; exit 1; }
-  (cd "$SCRIPT_DIR" && cargo build --release --locked) || { echo "ERROR: cargo build --release --locked failed" >&2; exit 1; }
+  command -v cargo >/dev/null 2>&1 || {
+    echo "ERROR: cargo required to build forge-nexus-host with --locked (or set FORGE_NEXUS_HOST to a prebuilt binary)" >&2; exit 1
+  }
+  (cd "$SCRIPT_DIR" && cargo build --release --locked) || {
+    echo "ERROR: cargo build --release --locked failed" >&2; exit 1
+  }
 fi
 # A file, since a directory counts as executable too.
-[ -f "$H" ] && [ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host with cargo build --release --locked or set FORGE_NEXUS_HOST)" >&2; exit 1; }
-[ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
+[ -f "$H" ] && [ -x "$H" ] || {
+  echo "ERROR: host binary not executable: $H (build nexus-host with cargo build --release --locked or set FORGE_NEXUS_HOST)" >&2; exit 1
+}
+[ -d "$K" ] || {
+  echo "ERROR: KIP directory not found: $K" >&2; exit 1
+}
 # $D sanity guard BEFORE any destructive step (the rm -rf at the wipe
 # below): D is env-overridable via FORGE_NEXUS_DB, and a mistyped
 # override (/, $HOME, the repo/script directory, a system directory, a
@@ -59,8 +67,10 @@ fi
 # invocation cwd, making the /* checks below unreachable for it and
 # the rm -rf target cwd-dependent.
 case $D in
-  /*) ;;
-  *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
+/*) ;;
+*)
+  echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1
+  ;;
 esac
 if [ -n "$D" ]; then D=$(realpath -m "$D"); fi
 SCRIPT_DIR=$(realpath -m "$SCRIPT_DIR")
@@ -70,38 +80,53 @@ if [ -z "$LOG" ]; then
   echo "ERROR: FORGE_NEXUS_LOG must be a non-empty path" >&2; exit 1
 fi
 case $LOG in
-  /*) ;;
-  *) echo "ERROR: FORGE_NEXUS_LOG must be a non-empty absolute path (got: $LOG)" >&2; exit 1 ;;
+/*) ;;
+*)
+  echo "ERROR: FORGE_NEXUS_LOG must be a non-empty absolute path (got: $LOG)" >&2; exit 1
+  ;;
 esac
 LOG=$(realpath -m "$LOG")
 case $D in
-  /*) ;;
-  *) echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1 ;;
+/*) ;;
+*)
+  echo "ERROR: FORGE_NEXUS_DB must be a non-empty absolute path (got: $D)" >&2; exit 1
+  ;;
 esac
 case $D in
-  /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|"$HOME"|"$REPO_ROOT")
-    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is a system, home, or repo directory, not a pilot DB path" >&2; exit 1 ;;
-  "$REPO_ROOT"/*)
-    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside the repo directory $REPO_ROOT" >&2; exit 1 ;;
+/ | /bin | /boot | /dev | /etc | /home | /lib | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /var | "$HOME" | "$REPO_ROOT")
+  echo "ERROR: refusing: FORGE_NEXUS_DB=$D is a system, home, or repo directory, not a pilot DB path" >&2; exit 1
+  ;;
+"$REPO_ROOT"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside the repo directory $REPO_ROOT" >&2; exit 1
+  ;;
 esac
 # System-tree subdirectories (e.g. /etc/<path>) are refused too, not
 # just the exact entries above; /tmp/<path> scratch and the $HOME
 # subtree (the default $HOME/forge-icp-nexus/db) remain allowed.
 case $D in
-  /bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/opt/*|/proc/*|/root/*|/run/*|/sbin/*|/srv/*|/sys/*|/usr/*|/var/*|/home/*)
-    case $D in
-      "$HOME"/*) ;;
-      *) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside a system directory, not a pilot DB path" >&2; exit 1 ;;
-    esac ;;
+/bin/* | /boot/* | /dev/* | /etc/* | /lib/* | /opt/* | /proc/* | /root/* | /run/* | /sbin/* | /srv/* | /sys/* | /usr/* | /var/* | /home/*)
+  case $D in
+  "$HOME"/*) ;;
+  *)
+    echo "ERROR: refusing: FORGE_NEXUS_DB=$D is inside a system directory, not a pilot DB path" >&2; exit 1
+    ;;
+  esac
+  ;;
 esac
 case $REPO_ROOT in
-  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the repo directory $REPO_ROOT (rm -rf would delete it)" >&2; exit 1 ;;
+"$D"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the repo directory $REPO_ROOT (rm -rf would delete it)" >&2; exit 1
+  ;;
 esac
 case $SCRIPT_DIR in
-  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the script/repo directory $SCRIPT_DIR (rm -rf would delete it)" >&2; exit 1 ;;
+"$D"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of the script/repo directory $SCRIPT_DIR (rm -rf would delete it)" >&2; exit 1
+  ;;
 esac
 case $HOME in
-  "$D"/*) echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of \$HOME (rm -rf would delete it)" >&2; exit 1 ;;
+"$D"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_DB=$D is an ancestor of \$HOME (rm -rf would delete it)" >&2; exit 1
+  ;;
 esac
 if [ -e "$D" ] && [ ! -d "$D" ]; then
   echo "ERROR: FORGE_NEXUS_DB=$D exists and is not a directory" >&2; exit 1
@@ -113,37 +138,51 @@ fi
 # subtree (with the $HOME subtree, home of the default log, allowed),
 # and ancestors of the repo/script/$HOME.
 case $LOG in
-  /*) ;;
-  *) echo "ERROR: FORGE_NEXUS_LOG must be a non-empty absolute path (got: $LOG)" >&2; exit 1 ;;
+/*) ;;
+*)
+  echo "ERROR: FORGE_NEXUS_LOG must be a non-empty absolute path (got: $LOG)" >&2; exit 1
+  ;;
 esac
 case $LOG in
-  /|/bin|/boot|/dev|/etc|/home|/lib|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|"$HOME"|"$REPO_ROOT")
-    echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is a system, home, or repo directory, not a pilot log path" >&2; exit 1 ;;
-  "$REPO_ROOT"/*)
-    echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside the repo directory $REPO_ROOT" >&2; exit 1 ;;
+/ | /bin | /boot | /dev | /etc | /home | /lib | /opt | /proc | /root | /run | /sbin | /srv | /sys | /tmp | /usr | /var | "$HOME" | "$REPO_ROOT")
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is a system, home, or repo directory, not a pilot log path" >&2; exit 1
+  ;;
+"$REPO_ROOT"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside the repo directory $REPO_ROOT" >&2; exit 1
+  ;;
 esac
 case $LOG in
-  /bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/opt/*|/proc/*|/root/*|/run/*|/sbin/*|/srv/*|/sys/*|/usr/*|/var/*|/home/*)
-    case $LOG in
-      "$HOME"/*) ;;
-      *) echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside a system directory, not a pilot log path" >&2; exit 1 ;;
-    esac ;;
+/bin/* | /boot/* | /dev/* | /etc/* | /lib/* | /opt/* | /proc/* | /root/* | /run/* | /sbin/* | /srv/* | /sys/* | /usr/* | /var/* | /home/*)
+  case $LOG in
+  "$HOME"/*) ;;
+  *)
+    echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside a system directory, not a pilot log path" >&2; exit 1
+    ;;
+  esac
+  ;;
 esac
 case $REPO_ROOT in
-  "$LOG"/*) echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of the repo directory $REPO_ROOT" >&2; exit 1 ;;
+"$LOG"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of the repo directory $REPO_ROOT" >&2; exit 1
+  ;;
 esac
 case $SCRIPT_DIR in
-  "$LOG"/*) echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of the script/repo directory $SCRIPT_DIR" >&2; exit 1 ;;
+"$LOG"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of the script/repo directory $SCRIPT_DIR" >&2; exit 1
+  ;;
 esac
 case $HOME in
-  "$LOG"/*) echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of \$HOME" >&2; exit 1 ;;
+"$LOG"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is an ancestor of \$HOME" >&2; exit 1
+  ;;
 esac
 # The log is opened (truncating) only after the writer lock below; a
 # log inside $D would be deleted by the wipe, leaving tee writing to
 # an unlinked inode, so refuse it here during pre-flight.
 case $LOG in
-  "$D"|"$D"/*)
-    echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside FORGE_NEXUS_DB=$D (the wipe would delete it under tee)" >&2; exit 1 ;;
+"$D" | "$D"/*)
+  echo "ERROR: refusing: FORGE_NEXUS_LOG=$LOG is inside FORGE_NEXUS_DB=$D (the wipe would delete it under tee)" >&2; exit 1
+  ;;
 esac
 if [ -d "$LOG" ]; then
   echo "ERROR: FORGE_NEXUS_LOG=$LOG is an existing directory, not a log file path" >&2; exit 1
@@ -163,13 +202,15 @@ check_home_path() {
   case $2 in "$HOME"/*) ;; *) return 0 ;; esac
   local rel=${2#"$HOME"/} comp
   local -a _parts=()
-  IFS='/' read -ra _parts <<< "$rel"
+  IFS='/' read -ra _parts <<<"$rel"
   if [ "${#_parts[@]}" -lt "$3" ]; then
     echo "ERROR: refusing: $1=$2 is under \$HOME but fewer than $3 levels deep; use a dedicated path such as \$HOME/forge-icp-nexus/db" >&2; exit 1
   fi
   for comp in "${_parts[@]}"; do
     case $comp in
-      .*) echo "ERROR: refusing: $1=$2 contains dotfile/sensitive component '$comp' under \$HOME" >&2; exit 1 ;;
+    .*)
+      echo "ERROR: refusing: $1=$2 contains dotfile/sensitive component '$comp' under \$HOME" >&2; exit 1
+      ;;
     esac
   done
 }
@@ -191,7 +232,9 @@ mkdir -p "$(dirname "$D")"
 # holder dies, so there is never a stale lock to reclaim. Neither file is unlinked,
 # which would let a newcomer lock a different inode. The writer lock sits beside $D,
 # keeps two run-pilot runs apart and is held to the end.
-command -v flock >/dev/null 2>&1 || { echo "ERROR: flock is required to lock the pilot DB" >&2; exit 1; }
+command -v flock >/dev/null 2>&1 || {
+  echo "ERROR: flock is required to lock the pilot DB" >&2; exit 1
+}
 WRITER_LOCKFILE="$(dirname "$D")/.forge-nexus-host-writer.lock"
 exec {WRITER_LOCK_FD}>>"$WRITER_LOCKFILE"
 if ! flock -n "$WRITER_LOCK_FD"; then
@@ -217,54 +260,54 @@ sys.exit(handles.get(sys.argv[1]) != sys.argv[2])' "$1" "$2" <<<"$3"; then
 }
 
 run_pilot_body() {
-echo "$LOG_HEADER"
-mkdir -p "$D"
-# The pilot server holds an OS lock on this file while it runs (and forge-nexus-host
-# takes the same one), so holding it across the wipe keeps both out.
-exec {SERVER_LOCK_FD}>>"$D/.anda-nexus-writer.lock"
-if ! flock -n "$SERVER_LOCK_FD"; then
-  echo "ERROR: $D/.anda-nexus-writer.lock is held: the pilot server appears to be running; stop it first" >&2
-  exit 1
-fi
-find "$D" -mindepth 1 -maxdepth 1 ! -name .anda-nexus-writer.lock ! -name "$MARKER" -exec rm -rf -- {} +
-: > "$D/$MARKER"
-# Released so bootstrap can take it; a server winning that instant makes bootstrap fail closed.
-exec {SERVER_LOCK_FD}>&-
-"$H" bootstrap --db "$D"
+  echo "$LOG_HEADER"
+  mkdir -p "$D"
+  # The pilot server holds an OS lock on this file while it runs (and forge-nexus-host
+  # takes the same one), so holding it across the wipe keeps both out.
+  exec {SERVER_LOCK_FD}>>"$D/.anda-nexus-writer.lock"
+  if ! flock -n "$SERVER_LOCK_FD"; then
+    echo "ERROR: $D/.anda-nexus-writer.lock is held: the pilot server appears to be running; stop it first" >&2
+    exit 1
+  fi
+  find "$D" -mindepth 1 -maxdepth 1 ! -name .anda-nexus-writer.lock ! -name "$MARKER" -exec rm -rf -- {} +
+  : >"$D/$MARKER"
+  # Released so bootstrap can take it; a server winning that instant makes bootstrap fail closed.
+  exec {SERVER_LOCK_FD}>&-
+  "$H" bootstrap --db "$D"
 
-echo "=== actor concepts ==="
-n=1
-for a in forge cosmo ove; do
-  out=$("$H" probe --db "$D" --as system --file "$K/actor-$a.kip")
+  echo "=== actor concepts ==="
+  n=1
+  for a in forge cosmo ove; do
+    out=$("$H" probe --db "$D" --as system --file "$K/actor-$a.kip")
+    echo "$out"
+    check_handle "$a" "C-$n" "$out"
+    n=$((n + 1))
+  done
+
+  echo "=== bindings (class=self, assurance=verified) ==="
+  "$H" bind --db "$D" --principal forge --actor C-1
+  "$H" bind --db "$D" --principal cosmo --actor C-2
+  "$H" bind --db "$D" --principal ove --actor C-3
+
+  echo "=== taxonomy classes ==="
+  out=$("$H" probe --db "$D" --as system --file "$K/classes.kip")
   echo "$out"
-  check_handle "$a" "C-$n" "$out"
-  n=$((n + 1))
-done
+  for i in 1 2 3 4 5; do check_handle "c$i" "C-$((i + 3))" "$out"; done
 
-echo "=== bindings (class=self, assurance=verified) ==="
-"$H" bind --db "$D" --principal forge --actor C-1
-"$H" bind --db "$D" --principal cosmo --actor C-2
-"$H" bind --db "$D" --principal ove   --actor C-3
+  echo "=== draft predicates ==="
+  for p in must-satisfy classified-as has-gate-state runs-on lacks-capability; do
+    "$H" probe --db "$D" --as system --file "$K/def-$p.kip"
+  done
 
-echo "=== taxonomy classes ==="
-out=$("$H" probe --db "$D" --as system --file "$K/classes.kip")
-echo "$out"
-for i in 1 2 3 4 5; do check_handle "c$i" "C-$((i + 3))" "$out"; done
-
-echo "=== draft predicates ==="
-for p in must-satisfy classified-as has-gate-state runs-on lacks-capability; do
-  "$H" probe --db "$D" --as system --file "$K/def-$p.kip"
-done
-
-echo "=== seed assertions (as forge) ==="
-for i in 1 2 3 4; do
-  case $i in
-    1) f=seed-1-canonical-order;; 2) f=seed-2-branch-protection;;
-    3) f=seed-3-avx2;; 4) f=seed-4-review-runners;;
-  esac
-  echo "-- $f --"
-  "$H" probe --db "$D" --as forge --file "$K/$f.kip" --params "$K/seed-$i.params.json"
-done
-echo "=== PILOT RUN DONE ==="
+  echo "=== seed assertions (as forge) ==="
+  for i in 1 2 3 4; do
+    case $i in
+    1) f=seed-1-canonical-order ;; 2) f=seed-2-branch-protection ;;
+    3) f=seed-3-avx2 ;; 4) f=seed-4-review-runners ;;
+    esac
+    echo "-- $f --"
+    "$H" probe --db "$D" --as forge --file "$K/$f.kip" --params "$K/seed-$i.params.json"
+  done
+  echo "=== PILOT RUN DONE ==="
 }
 run_pilot_body 2>&1 | tee "$LOG"

@@ -11,7 +11,6 @@ elixir_test(
     tests = ["test/session_test.exs"],
 )
 
-# One session from a prompt to a result, with its tools in the guest executor (Phase 7).
 # The coding tools against a guest and the core that decides edits (Phase 8).
 elixir_test(
     name = "coding_tools_test",
@@ -24,6 +23,7 @@ elixir_test(
     tests = ["test/coding_tools_test.exs"],
 )
 
+# One session from a prompt to a result, with its tools in the guest executor (Phase 7).
 elixir_test(
     name = "guest_session_test",
     size = "medium",
@@ -47,11 +47,6 @@ elixir_test(
 elixir_test(
     name = "format_test",
     size = "small",
-    data = [
-        "test/coding_tools_test.exs",
-        "test/guest_session_test.exs",
-        "test/policy_session_test.exs",
-        "test/session_test.exs",
-    ],
+    data = glob(["test/**/*.exs"]),
     tests = ["//toolchain:format_check.exs"],
 )

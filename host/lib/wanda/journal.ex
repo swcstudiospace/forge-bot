@@ -51,13 +51,8 @@ defmodule Wanda.Journal do
          {:ok, fd} <- :file.open(file, [:read, :write, :raw, :binary]) do
       case ready(fd, dir, file, size, bytes) do
         :ok ->
-          seq =
-            case List.last(commits) do
-              nil -> 0
-              last -> last.seq + 1
-            end
-
-          {:ok, %__MODULE__{fd: fd, lease: lease, size: size, seq: seq}, commits}
+          journal = %__MODULE__{fd: fd, lease: lease, size: size, seq: next_seq(commits)}
+          {:ok, journal, commits}
 
         {:error, reason} ->
           _ = :file.close(fd)
@@ -146,18 +141,20 @@ defmodule Wanda.Journal do
       true ->
         <<payload::binary-size(^size), later::binary>> = rest
 
-        if :erlang.crc32(payload) == crc do
-          # A payload that passes its checksum was written whole, so a bad one is no torn write.
-          with {:ok, commit} <- decode(payload, length_of(commits)),
-               do: parse(later, at + @header + size, [commit | commits])
-        else
-          torn(later, at, commits)
-        end
+        if :erlang.crc32(payload) == crc,
+          do: whole(payload, later, at, commits),
+          else: torn(later, at, commits)
     end
   end
 
   # Less than a header: the last write was cut.
   defp parse(_short, at, commits), do: {:ok, Enum.reverse(commits), at}
+
+  # A payload that passes its checksum was written whole, so a bad one is no torn write.
+  defp whole(payload, later, at, commits) do
+    with {:ok, commit} <- decode(payload, length_of(commits)),
+         do: parse(later, at + @header + byte_size(payload), [commit | commits])
+  end
 
   # Only the last frame can be one that a crash left half written.
   defp torn(behind, at, commits) do
@@ -181,6 +178,9 @@ defmodule Wanda.Journal do
     with :ok <- cut(fd, dir, file, size, bytes),
          do: if(size == 0, do: sync_path(dir), else: :ok)
   end
+
+  # The number of the commit that follows these, oldest first.
+  defp next_seq(commits), do: commits |> Enum.reverse() |> length_of()
 
   # The commits read so far, newest first.
   defp length_of([]), do: 0

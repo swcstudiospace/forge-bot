@@ -1,6 +1,6 @@
 # The executor protocol, version 1
 
-How the host and the program that runs a session's tools talk. The design is in [SPEC.md](SPEC.md) section 11; this page is what Phases 7 and 8 built: `guest/` (Go, linked statically, no dependency outside its standard library) and the host's `Wanda.Guest`.
+How the host and the program that runs a session's tools talk. The design is in [SPEC.md](SPEC.md) section 11; this page is what Phases 7 to 9 built: `guest/` (Go, linked statically, no dependency outside its standard library) and the host's `Wanda.Guest`.
 
 ## Where it runs
 

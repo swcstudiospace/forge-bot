@@ -1,6 +1,6 @@
 # Wanda specification
 
-- **Status:** draft for owner review, written 22 December 2026 (Sydney). No Wanda code exists yet.
+- **Status:** draft for owner review, written 22 December 2026 (Sydney). Phases 1 and 3 to 9 of the roadmap are built; [README.md](../README.md) says where it stands.
 - **Plan:** [`.planning/ROADMAP.md`](../.planning/ROADMAP.md). **Requirements:** [`.planning/REQUIREMENTS.md`](../.planning/REQUIREMENTS.md).
 - **Evidence:** claims about source code come from reading it, not from running it.
 
@@ -27,7 +27,7 @@ Model provider implementations, terminal and web product UIs, chat channels (Tel
 | Evot | `cebe8a5e` | **No licence file** | **Ideas only.** Re-implement behaviour in our own words. Its engine derives from yoagent (MIT); copy from yoagent if code is wanted. |
 | Rattle | `3237c1496` | per its repository | Toolchain and `std`. |
 
-Wanda is proposed as AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
+Wanda is AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
 
 Much of Omega Prime's earlier "three agent port" is not wired into its live loop (21 modules are imported only by tests). Treat those as a behaviour catalogue and port from the MIT originals.
 
@@ -315,6 +315,6 @@ The guest has no public address. A separate public address, where one is used, i
 
 ## 17. Open decisions for the owner
 
-1. **Licence:** AGPL-3.0 as proposed.
+1. **Licence:** AGPL-3.0 (see [LICENSE](../LICENSE)).
 2. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
 3. **Host install:** permission to install Kata and Nomad on the server, which needs root.

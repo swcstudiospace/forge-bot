@@ -1,4 +1,11 @@
+# Origin: wanda
 name: CI
+
+# The jobs run the pull request's own code. What contains it is partly outside this file:
+# - A fork pull request from any outside contributor waits for a maintainer's approval
+#   (repository Actions settings, approval policy "all_external_contributors").
+# - The job token can only read (`permissions` below) and checkout does not keep it.
+# - Every job runs on a GitHub-hosted runner, a new VM that is deleted afterwards.
 
 on:
   pull_request:
@@ -9,44 +16,74 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a pull request's older run is cancelled. Each commit on main keeps its own group, so that
+  # every merge gets verified.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
-    # Branch protection requires this check by name, so it also fails when the Bazel, host or attestation
-    # job did not succeed. `always()`, because a skipped required check counts as passed.
+    # Branch protection requires this check by name, so it fails unless every other job succeeded.
+    # `always()`, because a skipped required check counts as passed.
     name: Plan check
-    needs: [bazel, nexus-host, attestation]
+    needs: [checks, bazel, nexus-host, attestation]
     if: always()
-    # GitHub-hosted, like the Bazel job: the pull request's code runs here too.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - name: Require the Bazel and host tests
+      - name: Require the plan checks and the tests
         env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
           BAZEL_RESULT: ${{ needs.bazel.result }}
           HOST_RESULT: ${{ needs.nexus-host.result }}
           ATTESTATION_RESULT: ${{ needs.attestation.result }}
-        run: test "$BAZEL_RESULT" = success && test "$HOST_RESULT" = success && test "$ATTESTATION_RESULT" = success
+        run: |
+          echo "plan checks: $CHECKS_RESULT, Bazel: $BAZEL_RESULT, nexus host: $HOST_RESULT, attestation: $ATTESTATION_RESULT"
+          test "$CHECKS_RESULT" = success && test "$BAZEL_RESULT" = success &&
+            test "$HOST_RESULT" = success && test "$ATTESTATION_RESULT" = success
+
+  # Apart from Plan check, so that these answer without waiting for Bazel.
+  checks:
+    name: Plan and provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The parent too: it is the base, whose sources.toml says what may be ported.
+          # The parent too: it is the base, whose gate scripts and sources.toml judge this change.
           fetch-depth: 2
-      - run: python3 -I scripts/check_plan.py
-      - name: Provenance check
+      # The scripts need tomllib, which an older system Python lacks.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.18"
+      - name: Plan and provenance checks
         run: |
           set -euo pipefail
-          python3 -I scripts/test_check_provenance.py
           git rev-parse --verify --quiet 'HEAD^1' >/dev/null
+          # The scripts come from the base, so a change cannot weaken the gate that judges it. Their
+          # copies sit one directory below the root, as scripts/ does, which is how they find it.
+          gate="$(mktemp -d "$PWD/.gate-XXXXXX")"
+          for script in check_plan.py check_provenance.py test_check_provenance.py; do
+            if git cat-file -e "HEAD^1:scripts/$script" 2>/dev/null; then
+              git show "HEAD^1:scripts/$script" >"$gate/$script"
+            else
+              # Only the change that adds a script has none in its base.
+              cp "scripts/$script" "$gate/$script"
+            fi
+          done
+          python3 -I "$gate/check_plan.py"
+          python3 -I "$gate/test_check_provenance.py"
           cleared=()
           # Only the change that adds the gate has no manifest in its base. After that a missing one fails.
           if git cat-file -e 'HEAD^1:scripts/check_provenance.py' 2>/dev/null; then
             git show 'HEAD^1:sources.toml' > "$RUNNER_TEMP/cleared.toml"
             cleared=(--cleared "$RUNNER_TEMP/cleared.toml")
           fi
-          python3 -I scripts/check_provenance.py "${cleared[@]}"
+          python3 -I "$gate/check_provenance.py" "${cleared[@]}"
+      # Tests a change to the gate itself. Last, as it runs the pull request's code.
+      - name: Test this change's gate scripts
+        run: python3 -I scripts/test_check_provenance.py
       - name: Test the pilot script and the deploy parsers
         run: |
           set -euo pipefail
@@ -57,6 +94,8 @@ jobs:
     name: Nexus host test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,9 +126,7 @@ jobs:
 
   bazel:
     name: Bazel test
-    # A GitHub-hosted runner, whatever CI_RUNNER says. It runs the pull request's own code on a new VM
-    # that is deleted afterwards, the job token can only read, and an outside contributor's run waits
-    # for a maintainer's approval. 24.04 has the glibc that the build needs.
+    # 24.04 has the glibc that the build needs.
     runs-on: ubuntu-24.04
     # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests: a
     # cold run takes about a quarter of an hour.
@@ -103,6 +140,9 @@ jobs:
         env:
           BAZELISK_VERSION: "1.31.0"
           BAZELISK_SHA256: "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+          # The release's own checksum of bazel-<version>-linux-x86_64, for the version in
+          # .bazelversion. Change them together: a mismatch fails the build.
+          BAZEL_SHA256: "f7d70d1e2a3d34957b5dfe9c6af5951d86067c3ae0da424bbd8418c01fad7685"
         run: |
           set -euo pipefail
           asset="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
@@ -111,10 +151,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          # Bazelisk verifies only what it downloads, so it gets an empty cache of its own.
+          echo "BAZELISK_VERIFY_SHA256=$BAZEL_SHA256" >> "$GITHUB_ENV"
+          echo "BAZELISK_HOME=$RUNNER_TEMP/bazelisk-home" >> "$GITHUB_ENV"
       - run: toolchain/fetch-rattle.sh
       # The compiler this repository publishes for the pinned commit, checked against its digest. Without
       # it the job fails, so it never passes with core/ left out.
       - name: Use the Rattle compiler
         run: toolchain/use-release-rattle.sh
       # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
-      - run: toolchain/test.sh
+      - run: toolchain/test.sh --config=ci
+      - name: Keep the test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bazel-testlogs
+          path: bazel-testlogs/
+          if-no-files-found: ignore

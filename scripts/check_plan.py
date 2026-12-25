@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Origin: wanda
-"""Fail when the plan is inconsistent: requirement traceability, links, secrets."""
+"""Fail when the plan is inconsistent: required files, requirement traceability, links, secrets."""
 
 from __future__ import annotations
 
@@ -8,8 +8,11 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
+# What a public repository has to state: its licence and notices, where to report, who reviews.
+REQUIRED = ("LICENSE", "NOTICE", "SECURITY.md", ".github/CODEOWNERS")
 SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}"
     r"|sk-(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20}|sk-[A-Za-z0-9]{20}"
@@ -23,7 +26,18 @@ PRIVATE = re.compile(
     r"|[\w.+-]+@(?!users\.noreply\.github\.com\b|anthropic\.com\b)(?:[\w-]+\.)+[A-Za-z]{2,}\b"
 )
 REGISTRY_MODULE = re.compile(r"/modules/[A-Za-z0-9_.+-]+/[0-9][A-Za-z0-9_.+-]*/")
-LINK = re.compile(r"\]\((?!https?:|mailto:|#)([^)#]+)")
+# A link destination is <bracketed>, or has no space and at most one level of parentheses.
+TARGET = r"<[^<>\n]*>|(?:[^\s()]|\([^\s()]*\))+"
+INLINE_LINK = re.compile(rf"\]\([ \t]*\n?[ \t]*({TARGET})")
+REFERENCE_LINK = re.compile(
+    rf"""^ {{0,3}}\[(?!\^)[^\]\n]+\]:[ \t]*({TARGET})(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$""",
+    re.M,
+)
+SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:|//")
+FENCE = re.compile(r"[ \t]*(`{3,}(?=[^`]*$)|~{3,})(.*)")
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.S)
+HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$|^([^#\s].*)\n {0,3}(?:=+|-+)[ \t]*$", re.M)
+HTML_ANCHOR = re.compile(r"""<a\s[^>]*?\b(?:id|name)=["']([^"']+)""")
 
 
 def read(path: str) -> str:
@@ -43,7 +57,12 @@ def traceability() -> list[str]:
     errors: list[str] = []
     numbers: list[int] = []
     for block in re.split(r"^#### Phase ", roadmap, flags=re.M)[1:]:
-        number = int(block.split(":", 1)[0])
+        heading = re.match(r"(\d+):", block)
+        if not heading:
+            title = block.split("\n", 1)[0]
+            errors.append(f"phase heading is not '#### Phase N: name': {title!r}")
+            continue
+        number = int(heading[1])
         numbers.append(number)
         found = re.search(r"\*\*Requirements\*\*: \[(.*?)\]", block)
         depends = re.search(r"\*\*Depends on\*\*: (.*)", block)
@@ -71,14 +90,84 @@ def traceability() -> list[str]:
 
 def files() -> list[Path]:
     """Only what git would publish: tracked files and new ones it does not ignore."""
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT, check=True, capture_output=True,
-    ).stdout.decode().split("\0")
+    listed = (
+        subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode()
+        .split("\0")
+    )
     return [ROOT / name for name in listed if name]
 
 
-def links_and_secrets() -> list[str]:
+def required_files() -> list[str]:
+    return [f"{name}: required file is missing" for name in REQUIRED if not (ROOT / name).is_file()]
+
+
+def outside_fences(text: str) -> str:
+    """The Markdown with its fenced code blocks blanked: nothing in them is a link or a heading."""
+    kept: list[str] = []
+    fence = ""
+    for line in text.split("\n"):
+        found = FENCE.match(line)
+        if fence:
+            if found and found[1].startswith(fence) and not found[2].strip():
+                fence = ""
+            kept.append("")
+        elif found:
+            fence = found[1]
+            kept.append("")
+        else:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def anchors(text: str) -> set[str]:
+    """The fragments that GitHub gives this Markdown: heading slugs and explicit HTML anchors."""
+    body = outside_fences(text)
+    found = set(HTML_ANCHOR.findall(body))
+    seen: dict[str, int] = {}
+    for atx, setext in HEADING.findall(body):
+        title = re.sub(r"!?\[([^\]]*)\]\([^)]*\)|<[^>]*>", r"\1", atx or setext)
+        slug = re.sub(r"[^\w\- ]", "", title.strip().lower()).replace(" ", "-")
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        found.add(f"{slug}-{count}" if count else slug)
+    return found
+
+
+def broken_links(path: Path, text: str) -> list[str]:
+    """What is wrong with the links of one Markdown file."""
+    body = CODE_SPAN.sub("", outside_fences(text))
+    errors: list[str] = []
+    for target in INLINE_LINK.findall(body) + REFERENCE_LINK.findall(body):
+        target = target.removeprefix("<").removesuffix(">")
+        if SCHEME.match(target):
+            continue
+        file, _, anchor = target.partition("#")
+        file = unquote(file)
+        if not file:
+            destination = path
+        elif file.startswith("/"):
+            # GitHub reads a leading slash as the root of the repository.
+            destination = ROOT / file.lstrip("/")
+        else:
+            destination = path.parent / file
+        if not destination.resolve().is_relative_to(ROOT.resolve()) or not destination.exists():
+            errors.append(f"broken link {target}")
+        elif (
+            anchor
+            and destination.suffix.lower() == ".md"
+            and unquote(anchor) not in anchors(destination.read_text(encoding="utf-8", errors="replace"))
+        ):
+            errors.append(f"broken anchor {target}")
+    return errors
+
+
+def scan_files() -> list[str]:
     errors: list[str] = []
     for path in files():
         name = path.relative_to(ROOT)
@@ -94,16 +183,12 @@ def links_and_secrets() -> list[str]:
             text = REGISTRY_MODULE.sub("/modules/", text)
         errors += [f"{name}: private detail {found!r}" for found in PRIVATE.findall(text)]
         if path.suffix == ".md":
-            errors += [
-                f"{name}: broken link {target}"
-                for target in LINK.findall(text)
-                if not (path.parent / target).exists()
-            ]
+            errors += [f"{name}: {error}" for error in broken_links(path, text)]
     return errors
 
 
 def main() -> int:
-    errors = traceability() + links_and_secrets()
+    errors = required_files() + traceability() + scan_files()
     for error in errors:
         print(error)
     print("plan check:", "FAIL" if errors else "ok")

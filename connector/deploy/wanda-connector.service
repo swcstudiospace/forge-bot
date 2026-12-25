@@ -1,3 +1,4 @@
+# Origin: wanda
 # The face of the Wanda connector to Claude: sign-in and MCP. It holds the sign-in secrets and can
 # reach no file of the work tree; it asks the bridge over a socket. See ../README.md.
 [Unit]

@@ -7,8 +7,9 @@ Every code file says where it came from in a comment among its first five lines:
     Origin: wanda                  written here
     Origin: <source>:<path>        ported from <path> of a source in sources.toml
 
-The gate fails closed: a code file without that line, or one it cannot read, is an error. A code
-file is one with a known suffix, in any case, a Bazel file, or a script that starts with `#!`.
+The gate fails closed: a code file without that line, or one it cannot read, is an error. Every
+file is code unless its suffix, in any case, or its name is on the short list of data files, and
+a script that starts with `#!` is code whatever it is called.
 
 It checks what a file declares, not where its text really came from: review has to catch a port
 declared as `wanda`. With `--cleared`, only sources in that manifest (the base branch's) may be
@@ -24,10 +25,39 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-CODE = frozenset(
-    ".antt .bazel .bzl .c .cc .cjs .cpp .erl .ex .exs .go .h .hrl .js .jsx .lua .mjs .nix .proto .py .rs .rt .sh .sql .tf .ts .tsx".split()
+# A list of what is not code, so that a new kind of file is checked until someone decides otherwise.
+NOT_CODE = frozenset(
+    {
+        ".gif",
+        ".ico",
+        ".jpeg",
+        ".jpg",
+        ".json",
+        ".jsonl",
+        ".lock",
+        ".md",
+        ".mod",
+        ".png",
+        ".sum",
+        ".svg",
+        ".toml",
+        ".webp",
+    }
 )
-CODE_NAMES = frozenset({"build", "workspace"})
+# Data files that have no suffix.
+NOT_CODE_NAMES = frozenset(
+    {
+        ".bazelignore",
+        ".bazelversion",
+        ".editorconfig",
+        ".gitattributes",
+        ".gitignore",
+        "CODEOWNERS",
+        "LICENSE",
+        "NOTICE",
+        "RATTLE_COMMIT",
+    }
+)
 # Read by the build from the workspace itself, so a committed one would run in CI.
 PER_HOST = frozenset({"user.bazelrc", "local", ".rattle"})
 HEAD_LINES = 5
@@ -68,7 +98,7 @@ def load_sources(text: str) -> tuple[dict[str, dict], list[str]]:
 
 
 def is_code(path: Path) -> bool:
-    if path.suffix.lower() in CODE or path.name.lower() in CODE_NAMES:
+    if path.suffix.lower() not in NOT_CODE and path.name not in NOT_CODE_NAMES:
         return True
     with path.open("rb") as file:
         return file.read(2) == b"#!"
@@ -79,6 +109,11 @@ def origin_of(text: str) -> str | None:
         if found := ORIGIN.match(line):
             return found[1]
     return None
+
+
+def names_url(notice: str, url: str) -> bool:
+    """Whether the URL stands in the notice as a whole word, not as the start of a longer one."""
+    return any(word.lstrip("(<[\"'").rstrip(".,;:)>]\"'/") == url.rstrip("/") for word in notice.split())
 
 
 def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | None:
@@ -96,7 +131,7 @@ def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | No
     for excluded in source.get("excluded", []):
         if PurePosixPath(path).is_relative_to(excluded):
             return f"{name}: {excluded} is excluded from porting"
-    if str(source.get("url")) not in notice:
+    if not names_url(notice, str(source.get("url"))):
         return f"{name} is not named in NOTICE"
     return None
 
@@ -131,7 +166,9 @@ def listed(root: Path) -> list[str]:
     """Only what git would publish: tracked files and new ones it does not ignore."""
     output = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=root, check=True, capture_output=True,
+        cwd=root,
+        check=True,
+        capture_output=True,
     ).stdout.decode()
     return [name for name in output.split("\0") if name]
 

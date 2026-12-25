@@ -1,3 +1,4 @@
+// Origin: wanda
 MUTATE {
   CREATE CONCEPT ?c1 {TYPE "Topic" NAME "class: codebase invariant"}
   CREATE CONCEPT ?c2 {TYPE "Topic" NAME "class: recurring defect pattern"}

@@ -6,7 +6,7 @@ One bot that rebuilds Omega Prime from the ground up and merges the agent logic 
 
 ## Build and test
 
-Needs x86-64 Linux with glibc 2.39 or newer, [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, Git, and `qemu-x86_64` on a processor without AVX2.
+Needs x86-64 Linux with glibc 2.39 or newer, [Bazelisk](https://github.com/bazelbuild/bazelisk) installed as `bazel`, Git, `curl`, Python 3.11 or newer for the repository checks, and `qemu-x86_64` on a processor without AVX2.
 
 ```sh
 toolchain/fetch-rattle.sh                     # the pinned Rattle source, into .rattle
@@ -17,6 +17,14 @@ toolchain/test.sh                             # every test on this host
 Rattle publishes no compiler binary. Build one from the pinned commit as its README says, which takes hours. CI's Bazel job runs on a GitHub-hosted runner, so it builds, proves and tests `core/` too. It downloads the compiler from this repository's release `rattle-<commit>` (asset `rattle-x86_64-linux`) and checks it against the SHA-256 in [toolchain/use-release-rattle.sh](toolchain/use-release-rattle.sh). Without that asset the job fails: building the compiler on a hosted runner does not fit its six hours. After changing `toolchain/RATTLE_COMMIT`, publish the new compiler and update the commit and digest there.
 
 Erlang/OTP and Elixir are downloaded at pinned versions. `MODULE.bazel.lock` is enforced: after editing `MODULE.bazel`, run `bazel mod deps --lockfile_mode=update`.
+
+CI's plan job runs these checks, which need no build:
+
+```sh
+python3 -I scripts/check_plan.py
+python3 -I scripts/test_check_provenance.py
+python3 -I scripts/check_provenance.py --cleared <(git show origin/main:sources.toml)
+```
 
 ## Merge gates
 
@@ -29,3 +37,7 @@ A pull request merges only with every check green and a Muse review of 5/5. Ever
 - [A guest for each session](docs/GUESTS.md)
 - [Roadmap: 6 milestones, 25 phases](.planning/ROADMAP.md)
 - [Requirements](.planning/REQUIREMENTS.md)
+
+## Licence
+
+Wanda is licensed under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0). Code taken from other sources keeps its notice in [NOTICE](NOTICE). Report vulnerabilities as [SECURITY.md](SECURITY.md) says.

@@ -1,0 +1,7 @@
+# Origin: wanda
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action, GitHub's own included, is pinned to a commit.
+        "*": hash-pin

@@ -1,3 +1,4 @@
+// Origin: wanda
 MUTATE {
   CREATE EVIDENCE ?e {
     SET FIELDS { evidence_class: "observation", payload: "Delta Forge W5 gate proof (2026-12-24): the Forge review leg posts scored verdicts from GitHub-hosted runners; estate CI migrated to GitHub-hosted runners and the Texas self-hosted runner was stopped.", observed_at: "2026-12-24T09:54:00.000Z" }

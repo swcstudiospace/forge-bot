@@ -77,30 +77,31 @@ defmodule Wanda.Executor.Guest.Text do
     common = common_end(lines)
 
     {done, rest, _at, placed, _shift, _previous} =
-      Enum.reduce(changes, {[], lines, 0, [], 0, nil}, fn {first, last, new},
-                                                          {done, rest, at, placed, shift,
-                                                           previous} ->
-        {kept, rest} = Enum.split(rest, first - at)
-        {replaced, rest} = Enum.split(rest, last - first)
-
-        previous = List.last(kept) || previous
-        ending = end_of(List.first(replaced) || previous || List.first(rest), common)
-        new = Enum.map(new, &{strip(&1, ending), ending})
-
-        # A new last line of a file that ended without a newline ends without one too.
-        new =
-          if rest == [] and not final and new != [],
-            do: List.update_at(new, -1, fn {content, _ending} -> {content, ""} end),
-            else: new
-
-        placed = [{first + shift, length(new)} | placed]
-        shift = shift + length(new) - (last - first)
-        {[new, kept | done], rest, last, placed, shift, List.last(new) || previous}
-      end)
+      Enum.reduce(changes, {[], lines, 0, [], 0, nil}, &change(&1, &2, common, final))
 
     all = Enum.concat(Enum.reverse([rest | done]))
     {%{text | lines: close(all, common)}, Enum.reverse(placed)}
   end
+
+  # One step of `splice/2`: the lines before the change are kept and its own take the place of
+  # those it replaces.
+  defp change({first, last, new}, {done, rest, at, placed, shift, previous}, common, final) do
+    {kept, rest} = Enum.split(rest, first - at)
+    {replaced, rest} = Enum.split(rest, last - first)
+
+    previous = List.last(kept) || previous
+    ending = end_of(List.first(replaced) || previous || List.first(rest), common)
+    new = Enum.map(new, &{strip(&1, ending), ending})
+    # A new last line of a file that ended without a newline ends without one too.
+    new = if rest == [] and not final, do: unended(new), else: new
+
+    placed = [{first + shift, length(new)} | placed]
+    shift = shift + length(new) - (last - first)
+    {[new, kept | done], rest, last, placed, shift, List.last(new) || previous}
+  end
+
+  defp unended(lines),
+    do: List.update_at(lines, -1, fn {content, _ending} -> {content, ""} end)
 
   # A line that was the last one and had no end gets one when a line now follows it.
   defp close([], _common), do: []
@@ -166,14 +167,18 @@ defmodule Wanda.Executor.Guest.Text do
     else
       lines = Enum.map(lines, &String.trim_trailing/1)
 
-      with {:ok, starts} <- starts(lines, wanted, count) do
-        same = fn tail -> if List.starts_with?(tail, wanted), do: &{:ok, &1} end
+      with {:ok, starts} <- starts(lines, wanted, count),
+           do: matched(starts, lines, wanted, count)
+    end
+  end
 
-        case search(starts, lines, 0, same, []) do
-          {:error, :not_found} -> indented(starts, lines, wanted, count)
-          found -> counted(found, count)
-        end
-      end
+  # As they are first, and only then with another indentation.
+  defp matched(starts, lines, wanted, count) do
+    same = fn tail -> if List.starts_with?(tail, wanted), do: &{:ok, &1} end
+
+    case search(starts, lines, 0, same, []) do
+      {:error, :not_found} -> indented(starts, lines, wanted, count)
+      found -> counted(found, count)
     end
   end
 

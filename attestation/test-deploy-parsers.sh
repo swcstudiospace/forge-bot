@@ -10,18 +10,20 @@ cd "$(dirname "$0")" || exit
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 PARSERS="$TMP_DIR/parsers.sh"
-: > "$PARSERS"
+: >"$PARSERS"
 for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller icp_binary_ok; do
   awk -v fn="$fn" '
     $0 ~ ("^" fn "\\(\\)") { in_fn = 1 }
     in_fn { print }
     in_fn && /^\}/ { exit }
-  ' deploy-mainnet.sh >> "$PARSERS"
+  ' deploy-mainnet.sh >>"$PARSERS"
 done
 # shellcheck disable=SC1090
 . "$PARSERS"
 for fn in principal_crc_ok canonical_principal parse_ledger_e8s icp_version_token extract_canister_id fresh_canister_replies verify_sole_controller icp_binary_ok; do
-  declare -F "$fn" >/dev/null || { echo "FAIL: $fn not found in deploy-mainnet.sh" >&2; exit 1; }
+  declare -F "$fn" >/dev/null || {
+    echo "FAIL: $fn not found in deploy-mainnet.sh" >&2; exit 1
+  }
 done
 
 fails=0
@@ -35,11 +37,17 @@ check_eq() {
 }
 check_ok() {
   local desc=$1; shift
-  if "$@" >/dev/null 2>&1; then echo "ok: $desc"; else echo "FAIL: $desc (expected success)" >&2; fails=$((fails + 1)); fi
+  if "$@" >/dev/null 2>&1; then echo "ok: $desc"; else
+    echo "FAIL: $desc (expected success)" >&2
+    fails=$((fails + 1))
+  fi
 }
 check_fail() {
   local desc=$1; shift
-  if "$@" >/dev/null 2>&1; then echo "FAIL: $desc (expected failure)" >&2; fails=$((fails + 1)); else echo "ok: $desc"; fi
+  if "$@" >/dev/null 2>&1; then
+    echo "FAIL: $desc (expected failure)" >&2
+    fails=$((fails + 1))
+  else echo "ok: $desc"; fi
 }
 
 FORGE_P="6wokf-jbqo4-irvo6-suiuh-t25ys-5rg2q-csssc-ntumn-opc2f-fur7d-lqe"
@@ -103,35 +111,35 @@ check_fail "non-zero count refused" fresh_canister_replies '(10 : nat64)' "(\"$Z
 check_fail "non-genesis root refused" fresh_canister_replies '(0 : nat64)' "(\"${ZERO_ROOT%0}1\")"
 
 # verify_sole_controller against a stub icp-cli replaying a status fixture.
-cat > "$TMP_DIR/fake-icp" <<'EOS'
+cat >"$TMP_DIR/fake-icp" <<'EOS'
 #!/bin/sh
 cat "$FAKE_STATUS_FILE"
 EOS
 chmod +x "$TMP_DIR/fake-icp"
 # The sourced functions read these.
 export ICP_CLI="$TMP_DIR/fake-icp" CANISTER_ID="$LEDGER_ID" OVE_PRINCIPAL="$FORGE_P"
-printf 'Controllers:\n  %s\n  updated_at: 2026-01-01\nModule hash: abc\n' "$FORGE_P" > "$TMP_DIR/status-block"
+printf 'Controllers:\n  %s\n  updated_at: 2026-01-01\nModule hash: abc\n' "$FORGE_P" >"$TMP_DIR/status-block"
 export FAKE_STATUS_FILE="$TMP_DIR/status-block"
 check_ok "sole controller block ends at indented non-principal line" verify_sole_controller
-printf 'Controller: %s\n  updated_at: 2026-01-01\n' "$FORGE_P" > "$TMP_DIR/status-inline"
+printf 'Controller: %s\n  updated_at: 2026-01-01\n' "$FORGE_P" >"$TMP_DIR/status-inline"
 export FAKE_STATUS_FILE="$TMP_DIR/status-inline"
 check_ok "sole controller inline header ignores indented lines" verify_sole_controller
-printf 'Controllers:\n  %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-two"
+printf 'Controllers:\n  %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" >"$TMP_DIR/status-two"
 export FAKE_STATUS_FILE="$TMP_DIR/status-two"
 check_fail "sole controller block with two controllers refused" verify_sole_controller
-printf 'Controller: %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-inline-two"
+printf 'Controller: %s\n  %s\n' "$FORGE_P" "$LEDGER_ID" >"$TMP_DIR/status-inline-two"
 export FAKE_STATUS_FILE="$TMP_DIR/status-inline-two"
 check_fail "a second controller after an inline header is refused" verify_sole_controller
-printf 'Controllers:\n  %s, %s\n' "$FORGE_P" "$LEDGER_ID" > "$TMP_DIR/status-one-line"
+printf 'Controllers:\n  %s, %s\n' "$FORGE_P" "$LEDGER_ID" >"$TMP_DIR/status-one-line"
 export FAKE_STATUS_FILE="$TMP_DIR/status-one-line"
 check_fail "two controllers on one continuation line refused" verify_sole_controller
-printf 'Controller: %sABC\n' "$FORGE_P" > "$TMP_DIR/status-glued"
+printf 'Controller: %sABC\n' "$FORGE_P" >"$TMP_DIR/status-glued"
 export FAKE_STATUS_FILE="$TMP_DIR/status-glued"
 check_fail "sole controller with glued text refused" verify_sole_controller
 
 # icp_binary_ok: only the binary whose hash is pinned may run.
-printf 'genuine' > "$TMP_DIR/icp-genuine"
-printf 'trojan' > "$TMP_DIR/icp-trojan"
+printf 'genuine' >"$TMP_DIR/icp-genuine"
+printf 'trojan' >"$TMP_DIR/icp-trojan"
 ICP_CLI_SHA256=$(sha256sum "$TMP_DIR/icp-genuine" | cut -d' ' -f1)
 export ICP_CLI_SHA256
 check_ok "pinned icp binary accepted" icp_binary_ok "$TMP_DIR/icp-genuine"

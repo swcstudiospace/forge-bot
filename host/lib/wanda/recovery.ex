@@ -12,6 +12,7 @@ defmodule Wanda.Recovery do
   use Task, restart: :transient
 
   alias Wanda.{Host, Journal, Projection}
+  alias Wanda.Host.Config
 
   require Logger
 
@@ -21,7 +22,7 @@ defmodule Wanda.Recovery do
   def start_link(config), do: Task.start_link(__MODULE__, :run, [config])
 
   @doc false
-  def run(config) do
+  def run(%Config{} = config) do
     now = System.os_time(:millisecond)
 
     for session <- sessions(config.root), interrupted?(config, session, now) do

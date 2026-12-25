@@ -59,7 +59,7 @@ defmodule Wanda.Policy do
   # reads them, and again only if it goes and comes back.
   defp report(source, problems) do
     before = Process.put({__MODULE__, source}, problems) || []
-    for {level, message} <- problems -- before, do: Logger.log(level, message)
+    Enum.each(problems -- before, fn {level, message} -> Logger.log(level, message) end)
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)
@@ -67,18 +67,17 @@ defmodule Wanda.Policy do
 
   defp guarded(module, opts) do
     case module.rules(opts) do
-      {:ok, rules} when is_map(rules) ->
-        if Enum.all?(rules, fn {name, decision} -> is_binary(name) and decision in @decisions end),
-           do: {:ok, rules},
-           else: {:error, :malformed}
-
-      {:error, reason} ->
-        {:error, reason}
-
-      _other ->
-        {:error, :malformed}
+      {:ok, rules} when is_map(rules) -> well_formed(rules)
+      {:error, reason} -> {:error, reason}
+      _other -> {:error, :malformed}
     end
   catch
     kind, reason -> {:error, {kind, reason}}
   end
+
+  defp well_formed(rules) do
+    if Enum.all?(rules, &rule?/1), do: {:ok, rules}, else: {:error, :malformed}
+  end
+
+  defp rule?({name, decision}), do: is_binary(name) and decision in @decisions
 end

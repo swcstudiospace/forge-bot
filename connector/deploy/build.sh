@@ -6,7 +6,9 @@
 set -euo pipefail
 
 out="${1:?usage: connector/deploy/build.sh OUTPUT_DIR}"
-[[ $(id -u) -ne 0 ]] || { echo "run this as yourself, not with sudo" >&2; exit 1; }
+[[ $(id -u) -ne 0 ]] || {
+  echo "run this as yourself, not with sudo" >&2; exit 1
+}
 connector="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 mkdir -p "$out"
 # With links followed, so that a link cannot lead the output into the repository.

@@ -11,10 +11,11 @@ defmodule Wanda.Warden do
 
   use GenServer, restart: :temporary
 
+  alias Wanda.Host.Config
   alias Wanda.{Journal, Lease, Session}
 
   @doc false
-  def start_link({config, id}),
+  def start_link({%Config{} = config, id}),
     do: GenServer.start_link(__MODULE__, {config, id}, name: name(config, id))
 
   @doc false

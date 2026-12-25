@@ -24,34 +24,13 @@ defmodule Wanda.Host do
 
   import Bitwise, only: [band: 2]
 
+  alias Wanda.Host.Config
   alias Wanda.{Journal, Projection, Recovery, Warden}
 
-  @defaults %{
-    tools: [],
-    max_model_calls: 50,
-    max_journal_bytes: 268_435_456,
-    approver: {Wanda.Host.Refuse, nil},
-    questioner: {Wanda.Host.Silent, nil},
-    policy: nil,
-    hooks: {nil, nil},
-    hook_points: [],
-    max_failures: 5,
-    stable_ms: 30_000,
-    backoff: {250, 30_000},
-    recover_every_ms: 200,
-    recover_within_ms: 86_400_000,
-    timeouts: %{
-      model: 600_000,
-      tool: 1_800_000,
-      hook: 60_000,
-      approval: 86_400_000,
-      question: 86_400_000
-    },
-    tap: &__MODULE__.no_tap/3
-  }
-
   @required [:name, :root, :core, :provider, :executor]
-  @options @required ++ [:work_tree | Map.keys(@defaults)]
+  # Every field of the config but those that the host works out itself.
+  @options Map.keys(Config.__struct__()) --
+             [:__struct__, :registry, :events, :sessions, :ends_turn]
   @classes ~w(read write execute external)
   @decisions ~w(allow ask deny)
 
@@ -91,7 +70,7 @@ defmodule Wanda.Host do
   end
 
   @impl true
-  def init(config) do
+  def init(%Config{} = config) do
     File.mkdir_p!(config.root)
 
     children = [
@@ -189,7 +168,7 @@ defmodule Wanda.Host do
   end
 
   @doc false
-  def ensure(config, session) do
+  def ensure(%Config{} = config, session) do
     case DynamicSupervisor.start_child(config.sessions, {Warden, {config, session}}) do
       {:ok, warden} -> {:ok, warden}
       {:error, {:already_started, warden}} -> {:ok, warden}
@@ -258,24 +237,28 @@ defmodule Wanda.Host do
     with [_ | _] = missing <- @required -- Map.keys(given),
          do: refuse("missing options: #{inspect(missing)}")
 
-    config = Map.merge(@defaults, given)
-    check_core(config.core)
-    check_tools(config.tools)
-    check_work_tree(config)
-    check_policy(config)
-    check_core_place(config)
-    name = config.name
+    name = given.name
 
-    Map.merge(config, %{
+    own = %{
       registry: Module.concat(name, Registry),
       events: Module.concat(name, Events),
-      sessions: Module.concat(name, Sessions),
-      ends_turn:
-        for(%{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool),
-      timeouts: timeouts(config.timeouts)
-    })
+      sessions: Module.concat(name, Sessions)
+    }
+
+    config = struct!(Config, Map.merge(given, own))
+    check_core(config.core)
+    check_tools(config.tools)
+    check_work_tree(given)
+    check_policy(config)
+    check_core_place(config)
+
+    ends_turn =
+      for %{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool
+
+    %{config | ends_turn: ends_turn, timeouts: timeouts(config.timeouts)}
   end
 
+  @spec refuse(String.t()) :: no_return()
   defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)
 
   # A core that cannot be started would fail every session at its first turn.
@@ -287,14 +270,20 @@ defmodule Wanda.Host do
 
     unless executable?(executable), do: refuse("no core at #{executable} that can be run")
 
-    # Under QEMU the core is the last argument (`Wanda.Core.command/1`), and QEMU too runs only
-    # an executable file.
-    with "qemu-" <> _ <- Path.basename(executable),
-         false <- executable?(List.last(args, "")),
-         do: refuse("no core behind #{executable}: #{inspect(args)}")
+    check_behind_qemu(executable, args)
   end
 
   defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
+
+  # Under QEMU the core is the last argument (`Wanda.Core.command/1`), and QEMU too runs only an
+  # executable file.
+  defp check_behind_qemu(executable, args) do
+    if String.starts_with?(Path.basename(executable), "qemu-") and
+         not executable?(List.last(args, "")),
+       do: refuse("no core behind #{executable}: #{inspect(args)}")
+
+    :ok
+  end
 
   defp executable?(path) do
     match?(
@@ -336,13 +325,15 @@ defmodule Wanda.Host do
 
   defp timeouts(given) do
     unless is_map(given), do: refuse("timeouts is a map")
+    defaults = Config.default_timeouts()
+
     # Only the kinds of the defaults are taken, each with a positive time or `:infinity`.
     for {kind, within} <- given,
-        not (is_map_key(@defaults.timeouts, kind) and
+        not (is_map_key(defaults, kind) and
                (within == :infinity or (is_integer(within) and within > 0))),
         do: refuse("not a timeout: #{inspect({kind, within})}")
 
-    Map.merge(@defaults.timeouts, given)
+    Map.merge(defaults, given)
   end
 
   defp check_work_tree(%{work_tree: tree}) when not is_binary(tree),
@@ -351,11 +342,11 @@ defmodule Wanda.Host do
   defp check_work_tree(_config), do: :ok
 
   # The tools write anywhere in the work tree, so rules kept there are the model's to change.
-  defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
+  defp check_policy(%Config{policy: {Wanda.Policy.JsonFile, path}} = config) do
     if not is_binary(path), do: refuse("the policy file's path must be a string")
 
     case config do
-      %{work_tree: tree} ->
+      %{work_tree: tree} when is_binary(tree) ->
         refuse_in_tree("the policy file", path, tree)
 
       %{executor: {Wanda.Executor.Guest, opts}} ->
@@ -370,10 +361,11 @@ defmodule Wanda.Host do
   defp check_policy(_other_policy_or_none), do: :ok
 
   # The core binary, which under QEMU is one of the arguments.
-  defp check_core_place(%{work_tree: tree, core: {executable, args}}) do
-    for path <- [executable | args],
-        File.regular?(path),
-        do: refuse_in_tree("the core", path, tree)
+  defp check_core_place(%Config{work_tree: tree, core: {executable, args}})
+       when is_binary(tree) do
+    [executable | args]
+    |> Enum.filter(&File.regular?/1)
+    |> Enum.each(&refuse_in_tree("the core", &1, tree))
   end
 
   defp check_core_place(_config), do: :ok

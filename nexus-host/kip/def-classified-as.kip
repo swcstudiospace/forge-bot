@@ -1,3 +1,4 @@
+// Origin: wanda
 DEFINE PREDICATE "classified_as" {
   description: "The subject memory item belongs to the object taxonomy class (codebase invariant, recurring defect pattern, repo convention, tooling fact, gate state). Forge x ICP pilot.",
   subject: {concept_types: ["Topic"]},

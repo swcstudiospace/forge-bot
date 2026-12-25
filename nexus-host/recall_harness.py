@@ -18,6 +18,7 @@ assertion and OFF surfaces nothing.
 Usage: recall_harness.py [--url http://127.0.0.1:8094] [--key-file PATH]
 Exit 0 on PASS, 1 on FAIL.
 """
+
 import argparse
 import http.client
 import json
@@ -36,7 +37,7 @@ QUERIES = [
     'FIND(?p.id) WHERE { ?s CONCEPT {name: "canonical_order (Cosmo trading data layer)"} '
     '?p PROPOSITION (?s, "must_satisfy", ?o) }',
     # Sanity: total assertion count in the space.
-    'FIND(COUNT(?a)) WHERE { ?a ASSERTION {} }',
+    "FIND(COUNT(?a)) WHERE { ?a ASSERTION {} }",
 ]
 
 # PASS requires the structural query (index 1) to succeed and surface the
@@ -48,8 +49,7 @@ SEEDED_PROPOSITION_ID = "P-1"
 
 def structural_hit(status: object, result: object) -> bool:
     """True iff the structural query succeeded and surfaced P-1 exactly."""
-    return (status == "succeeded" and isinstance(result, list)
-            and SEEDED_PROPOSITION_ID in result)
+    return status == "succeeded" and isinstance(result, list) and SEEDED_PROPOSITION_ID in result
 
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -71,7 +71,8 @@ def validate_url(url: str) -> None:
     if parsed.hostname not in LOOPBACK_HOSTS:
         raise ValueError(
             f"refusing to send bearer API key to non-loopback host "
-            f"{parsed.hostname!r}; the pilot server is loopback (http://127.0.0.1:8094)")
+            f"{parsed.hostname!r}; the pilot server is loopback (http://127.0.0.1:8094)"
+        )
 
 
 def check_key_file_permissions(path: str) -> None:
@@ -79,8 +80,8 @@ def check_key_file_permissions(path: str) -> None:
     mode = Path(path).stat().st_mode
     if mode & 0o077:
         raise PermissionError(
-            f"key file {path} is group/other accessible (mode {mode & 0o777:04o}); "
-            "chmod 600 it (0600 custody required)")
+            f"key file {path} is group/other accessible (mode {mode & 0o777:04o}); chmod 600 it (0600 custody required)"
+        )
 
 
 def load_off_corpus(path=None) -> list:
@@ -104,7 +105,8 @@ def load_off_corpus(path=None) -> list:
             raise RuntimeError(
                 "off corpus path was explicitly supplied as empty "
                 "(--off-corpus-file/$FORGE_LOCAL_MEMORY_FILE); "
-                "refusing to treat it as the default store")
+                "refusing to treat it as the default store"
+            )
         corpus_path, explicit = Path(path), True
     elif "FORGE_LOCAL_MEMORY_FILE" in os.environ:
         corpus_path = Path(os.environ["FORGE_LOCAL_MEMORY_FILE"])
@@ -113,13 +115,13 @@ def load_off_corpus(path=None) -> list:
         corpus_path, explicit = DEFAULT_OFF_CORPUS_PATH, False
     if not corpus_path.is_file():
         if corpus_path.exists() or corpus_path.is_symlink():
-            raise RuntimeError(
-                f"off corpus {corpus_path} exists but is not a file")
+            raise RuntimeError(f"off corpus {corpus_path} exists but is not a file")
         if explicit:
             raise RuntimeError(
                 f"off corpus {corpus_path} was explicitly supplied "
                 f"(--off-corpus-file/$FORGE_LOCAL_MEMORY_FILE) but does not exist; "
-                f"refusing to treat a missing store as empty")
+                f"refusing to treat a missing store as empty"
+            )
         return []
     try:
         text = corpus_path.read_text()
@@ -161,15 +163,18 @@ def _off_haystacks(p) -> list:
     # ({subject_id, predicate_id, ...} or {proposition:{...}}) still
     # surfaces instead of silently PASSing OFF on unknown fields.
     out = []
+
     def walk(v):
         if isinstance(v, str):
             out.append(v)
         elif isinstance(v, dict):
             for k, val in v.items():
-                walk(k); walk(val)
+                walk(k)
+                walk(val)
         elif isinstance(v, (list, tuple)):
             for val in v:
                 walk(val)
+
     walk(p)
     return out
 
@@ -188,21 +193,32 @@ def kip(url: str, key: str, command: str) -> dict:
     # construction raise ValueError: fail as a RuntimeError verdict.
     if any(ord(c) < 32 or ord(c) > 126 for c in key):
         raise RuntimeError("/kip request failed: bearer key contains CR/LF or non-ASCII characters")
-    body = json.dumps({
-        "method": "execute_kip",
-        "params": {"kip": "2.0", "operations": [{"command": command}]},
-    }).encode()
+    body = json.dumps(
+        {
+            "method": "execute_kip",
+            "params": {"kip": "2.0", "operations": [{"command": command}]},
+        }
+    ).encode()
     try:
         req = urllib.request.Request(
-            url.rstrip("/") + "/kip", data=body, method="POST",
-            headers={"Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json"})
+            url.rstrip("/") + "/kip",
+            data=body,
+            method="POST",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        )
         opener = urllib.request.build_opener(_NoRedirectHandler())
         with opener.open(req, timeout=15) as resp:
             return json.loads(resp.read())
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-            OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError,
-            http.client.HTTPException) as e:
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        http.client.HTTPException,
+    ) as e:
         raise RuntimeError(f"/kip request failed: {e}") from e
 
 
@@ -237,8 +253,7 @@ def run_off_query(query: str, corpus: list) -> list:
         term = m.group(1)
         # Match free text and structured fields (subject/predicate/
         # object/name): a leaked structured proposition must surface.
-        return [_off_entry_id(p) for p in corpus
-                if any(term in h for h in _off_haystacks(p))]
+        return [_off_entry_id(p) for p in corpus if any(term in h for h in _off_haystacks(p))]
     if "COUNT" in query and "ASSERTION" in query:
         # Sanity count only: it counts unrelated local entries too, so
         # it must never count as recall surfacing (returning the count
@@ -250,9 +265,11 @@ def run_off_query(query: str, corpus: list) -> list:
         name = m.group(1)
         pred_m = re.search(r'"([^"]+)"\s*,\s*\?', query)
         pred = pred_m.group(1) if pred_m else "must_satisfy"
-        return [_off_entry_id(p) for p in corpus
-                if any(name in h for h in _off_haystacks(p))
-                and any(pred in h or h == pred for h in _off_haystacks(p))]
+        return [
+            _off_entry_id(p)
+            for p in corpus
+            if any(name in h for h in _off_haystacks(p)) and any(pred in h or h == pred for h in _off_haystacks(p))
+        ]
     return []
 
 
@@ -260,9 +277,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8094")
     ap.add_argument("--key-file", default=None)
-    ap.add_argument("--off-corpus-file", default=None,
-                    help="feature-off local memory store (JSON list); "
-                         "default $FORGE_LOCAL_MEMORY_FILE or ~/.forge/local-memory.json")
+    ap.add_argument(
+        "--off-corpus-file",
+        default=None,
+        help="feature-off local memory store (JSON list); "
+        "default $FORGE_LOCAL_MEMORY_FILE or ~/.forge/local-memory.json",
+    )
     args = ap.parse_args()
 
     try:
@@ -298,9 +318,11 @@ def main() -> int:
             off_hits.append(hits)
     if off_errors:
         print(f"off queries failed to execute: {off_errors}")
-    print(f"surfaced: {off_hits} (queries run against off-corpus "
-          f"{args.off_corpus_file or os.environ.get('FORGE_LOCAL_MEMORY_FILE', DEFAULT_OFF_CORPUS_PATH)}: "
-          f"{len(off_corpus)} entries, {off_queries_run} queries run)")
+    print(
+        f"surfaced: {off_hits} (queries run against off-corpus "
+        f"{args.off_corpus_file or os.environ.get('FORGE_LOCAL_MEMORY_FILE', DEFAULT_OFF_CORPUS_PATH)}: "
+        f"{len(off_corpus)} entries, {off_queries_run} queries run)"
+    )
     print()
     print("=== RECALL ON (pilot Nexus, HTTP /kip) ===")
     if not args.key_file:
@@ -339,13 +361,15 @@ def main() -> int:
         return 1
     print()
     surfaced_ids = [r for r in on_hits if isinstance(r, list) and r and isinstance(r[0], str)]
-    passed = (structural_hit(structural_status, structural_result)
-              and off_queries_run == len(QUERIES)
-              and not off_hits and not off_errors)
+    passed = (
+        structural_hit(structural_status, structural_result)
+        and off_queries_run == len(QUERIES)
+        and not off_hits
+        and not off_errors
+    )
     print(f"ON surfaced proposition id sets: {surfaced_ids}")
     print(f"OFF surfaced: {off_hits}")
-    print("VERDICT:", "PASS — recall-on surfaces seeded memory; recall-off surfaces nothing"
-          if passed else "FAIL")
+    print("VERDICT:", "PASS — recall-on surfaces seeded memory; recall-off surfaces nothing" if passed else "FAIL")
     return 0 if passed else 1
 
 

@@ -4,6 +4,7 @@ defmodule Wanda.RecoveryTest do
 
   import ExUnit.CaptureLog
 
+  alias Wanda.Host.Config
   alias Wanda.{Journal, Lease, Recovery}
 
   setup_all do
@@ -24,8 +25,14 @@ defmodule Wanda.RecoveryTest do
     # A supervisor that has room for no session, so that every start fails.
     sessions = start_supervised!({DynamicSupervisor, max_children: 0})
 
-    config = %{
+    config = %Config{
+      name: :recovery_test,
       root: root,
+      core: {"unused", []},
+      provider: {:unused, nil},
+      executor: {:unused, nil},
+      registry: :unused,
+      events: :unused,
       sessions: sessions,
       recover_every_ms: 0,
       recover_within_ms: 60_000

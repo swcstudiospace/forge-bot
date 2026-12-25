@@ -4,6 +4,7 @@
 
 Run: python3 -m unittest test_run_pilot -v   (from nexus-host/)
 """
+
 import fcntl
 import os
 import shutil
@@ -34,8 +35,13 @@ class WipeGuardTests(unittest.TestCase):
         self.host.chmod(0o755)
 
     def run_pilot(self, **extra):
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home),
-               "FORGE_NEXUS_HOST": str(self.host), "FORGE_NEXUS_DB": str(self.db), **extra}
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.home),
+            "FORGE_NEXUS_HOST": str(self.host),
+            "FORGE_NEXUS_DB": str(self.db),
+            **extra,
+        }
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
 
     def fake_host(self, cosmo="C-2"):

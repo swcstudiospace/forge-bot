@@ -229,7 +229,7 @@ defmodule Wanda.Executor.Guest.Commands do
   end
 
   defp flush(output, emit) do
-    for {name, held} <- output["cut"], held != "", do: emit.({name, held})
+    Enum.each(output["cut"], fn {name, held} -> if held != "", do: emit.({name, held}) end)
   end
 
   # What a command wrote need not be text, and a result has to be.

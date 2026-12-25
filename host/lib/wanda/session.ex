@@ -19,6 +19,7 @@ defmodule Wanda.Session do
   use GenServer, restart: :temporary
 
   alias Wanda.{Clarify, Core, Journal, Lease, Policy, Projection}
+  alias Wanda.Host.Config
 
   require Logger
 
@@ -48,7 +49,7 @@ defmodule Wanda.Session do
   ]
 
   @doc false
-  def start_link({config, id, warden}),
+  def start_link({%Config{} = config, id, warden}),
     do: GenServer.start_link(__MODULE__, {config, id, warden})
 
   @impl true
@@ -73,7 +74,7 @@ defmodule Wanda.Session do
           {:stop, :gave_up}
 
         state.projection.failures > config.max_failures ->
-          commit(state, [%{"kind" => "gave_up"}])
+          _ = commit(state, [%{"kind" => "gave_up"}])
           {:stop, :gave_up}
 
         true ->
@@ -460,7 +461,8 @@ defmodule Wanda.Session do
     |> Enum.reduce(state, fn {ref, {:approval, id, task}}, state ->
       # An earlier refusal may have ended the turn, and the rest with it.
       if is_map_key(state.tasks, ref) do
-        Task.shutdown(task, :brutal_kill)
+        # An answer that may have come is dropped: plan mode refuses the call whatever it said.
+        _ = Task.shutdown(task, :brutal_kill)
         finished(:approval, id, false, %{state | tasks: Map.delete(state.tasks, ref)})
       else
         state
@@ -535,13 +537,16 @@ defmodule Wanda.Session do
   defp start_task(state, kind, meta, work) do
     task = Task.async(work)
 
-    # A timer that outlives its task finds no task and is ignored.
-    case Map.fetch!(state.config.timeouts, kind) do
-      :infinity -> :ok
-      within -> Process.send_after(self(), {:task_timeout, task.ref}, within)
-    end
-
+    time_limit(task, Map.fetch!(state.config.timeouts, kind))
     %{state | tasks: Map.put(state.tasks, task.ref, {kind, meta, task})}
+  end
+
+  defp time_limit(_task, :infinity), do: :ok
+
+  # A timer that outlives its task finds no task and is ignored.
+  defp time_limit(task, within) do
+    _timer = Process.send_after(self(), {:task_timeout, task.ref}, within)
+    :ok
   end
 
   defp late(_state, :model, _meta), do: "the provider did not answer in time"
@@ -653,7 +658,10 @@ defmodule Wanda.Session do
 
   # A call that is cut here may have had effects, which the core's row says.
   defp stop_tasks(state) do
-    for {_ref, {_kind, _meta, task}} <- state.tasks, do: Task.shutdown(task, :brutal_kill)
+    Enum.each(state.tasks, fn {_ref, {_kind, _meta, task}} ->
+      Task.shutdown(task, :brutal_kill)
+    end)
+
     %{state | tasks: %{}}
   end
 

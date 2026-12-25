@@ -17,7 +17,7 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/ebin" "$stage/core" "$stage/guest" "$stage/home"
 
 HOME="$stage/home" LANG=C.UTF-8 PATH="$erl_bin:$elixir_bin:/usr/bin:/bin" \
-	elixirc --warnings-as-errors -o "$stage/ebin" "$@"
+  elixirc --warnings-as-errors -o "$stage/ebin" "$@"
 
 cp -RL "$(dirname "$erl_bin")" "$stage/otp"
 cp -RL "$(dirname "$elixir_bin")" "$stage/elixir"
