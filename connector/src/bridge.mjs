@@ -127,7 +127,11 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
     if (!(await ready()) || !socket) return unreachable();
     // No wait between this check and the write, so it holds for the bridge that gets the call.
     if (allowed && !allowed(hello.access)) {
-      return { ok: false, status: 'not_executed', content: 'Wanda allows more than when you signed in. Sign in again to use it.' };
+      return {
+        ok: false,
+        status: 'not_executed',
+        content: 'Wanda allows more than when you signed in. Sign in again to use it.',
+      };
     }
     if (signal?.aborted) return { ok: false, status: 'not_executed', content: 'cancelled before it ran' };
     const id = ++nextId;

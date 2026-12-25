@@ -47,7 +47,10 @@ test('a call gets its own answer, and the tools and access are the bridge’s', 
   assert.deepEqual([a.content, b.content], ['a', 'b']);
   assert.equal(bridge.access(), 'edit');
   assert.deepEqual(bridge.tools(), DECLARED);
-  assert.deepEqual(fake.calls.map((c) => c.op), ['call', 'call']);
+  assert.deepEqual(
+    fake.calls.map((c) => c.op),
+    ['call', 'call'],
+  );
 });
 
 test('a caller that goes away cancels its call', async (t) => {

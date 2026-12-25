@@ -228,7 +228,7 @@ defmodule Wanda.Bridge.Calls do
   end
 
   defp finish(%{current: current} = state, result) do
-    if current.timer, do: Process.cancel_timer(current.timer)
+    _ = if current.timer, do: Process.cancel_timer(current.timer)
 
     result =
       if state.notice, do: Map.put(result, "notice", state.notice), else: result
@@ -338,9 +338,10 @@ defmodule Wanda.Bridge.Calls do
 
   # A journal holds what was read and run, so only the newest few are kept.
   defp prune(state, oldest_kept) do
-    for number <- numbers(state),
-        number < oldest_kept,
-        do: File.rm_rf(Path.join(state, name(number)))
+    for number <- numbers(state), number < oldest_kept do
+      # What cannot be removed now is tried again at the next new session.
+      _ = File.rm_rf(Path.join(state, name(number)))
+    end
 
     :ok
   end
@@ -368,16 +369,16 @@ defmodule Wanda.Bridge.Calls do
 
   defp numbers(state) do
     case File.ls(state) do
-      {:ok, entries} ->
-        Enum.flat_map(entries, fn entry ->
-          case Regex.run(~r/\Abridge-([1-9][0-9]{0,8})\z/, entry) do
-            [_all, number] -> [String.to_integer(number)]
-            nil -> []
-          end
-        end)
+      {:ok, entries} -> Enum.flat_map(entries, &numbered/1)
+      {:error, _none} -> []
+    end
+  end
 
-      {:error, _none} ->
-        []
+  # The number of a session's directory, or nothing for another entry.
+  defp numbered(entry) do
+    case Regex.run(~r/\Abridge-([1-9][0-9]{0,8})\z/, entry) do
+      [_all, number] -> [String.to_integer(number)]
+      nil -> []
     end
   end
 end

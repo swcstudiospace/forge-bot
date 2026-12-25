@@ -248,7 +248,7 @@ fn validate_args(args: &[String]) -> Result<()> {
             .iter()
             .any(|k| tok.starts_with(&format!("{k}=")))
         {
-            let v = tok.splitn(2, '=').nth(1).unwrap_or("");
+            let v = tok.split_once('=').map_or("", |(_, v)| v);
             if v.is_empty() || v.starts_with("--") {
                 bail!("missing value for {tok:?} (empty or flag-like value)");
             }
@@ -465,7 +465,7 @@ async fn main() -> Result<()> {
             let session = if as_who == "system" {
                 nexus.system_session()
             } else {
-                nexus.session(AuthContext::principal(&principal_id(&as_who)))
+                nexus.session(AuthContext::principal(principal_id(&as_who)))
             };
             let response = session
                 .execute(command, &request, &request.operations[0])

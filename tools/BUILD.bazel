@@ -10,6 +10,7 @@ _GATES = {
         "actionlint",
         "shellcheck",
     ],
+    "biome": ["biome"],
     "buildifier": ["buildifier"],
     "gitleaks": ["gitleaks"],
     "ruff_check": ["ruff"],
@@ -44,8 +45,10 @@ sh_binary(
         "$(rootpath @ruff//:ruff)",
         "$(rootpath @shfmt//:shfmt)",
         "$(rootpath @buildifier//:buildifier)",
+        "$(rootpath @biome//:biome)",
     ],
     data = [
+        "@biome",
         "@buildifier",
         "@ruff",
         "@shfmt",

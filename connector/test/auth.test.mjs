@@ -7,13 +7,16 @@ import test from 'node:test';
 import { covers, createAuth } from '../src/auth.mjs';
 import { CLAUDE_CALLBACK } from '../src/config.mjs';
 import { hashPassword } from '../src/secrets.mjs';
-import { PASSWORD, fakeBridge, startConnector, testConfig } from './helpers.mjs';
+import { fakeBridge, PASSWORD, startConnector, testConfig } from './helpers.mjs';
 
 test('an unsigned call is refused and points at the sign-in metadata', async (t) => {
   const c = await startConnector(t);
   const refused = await c.rpc('nonsense', 'tools/list');
   assert.equal(refused.status, 401);
-  assert.match(refused.headers.get('www-authenticate'), /resource_metadata="http:\/\/127\.0\.0\.1:8790\/\.well-known\/oauth-protected-resource\/mcp"/);
+  assert.match(
+    refused.headers.get('www-authenticate'),
+    /resource_metadata="http:\/\/127\.0\.0\.1:8790\/\.well-known\/oauth-protected-resource\/mcp"/,
+  );
   const resource = await (await fetch(`${c.base}/.well-known/oauth-protected-resource/mcp`)).json();
   assert.equal(resource.resource, c.config.mcpUrl);
   const server = await (await fetch(`${c.base}/.well-known/oauth-authorization-server`)).json();
@@ -70,7 +73,11 @@ test('a wrong password, a reused code and a wrong verifier are all refused', asy
   };
   const badVerifier = await c.token({ ...exchange, code_verifier: 'x'.repeat(43) });
   assert.equal(badVerifier.status, 400);
-  assert.equal((await c.token({ ...exchange, code_verifier: first.verifier })).status, 400, 'a failed try spends the code');
+  assert.equal(
+    (await c.token({ ...exchange, code_verifier: first.verifier })).status,
+    400,
+    'a failed try spends the code',
+  );
 });
 
 test('a code exchanges once', async (t) => {
@@ -115,7 +122,11 @@ test('tokens are only issued for the MCP address, and only to Claude', async () 
     /redirect_uri not allowed/,
   );
   await assert.rejects(
-    provider.authorize(who, { redirectUri: CLAUDE_CALLBACK, codeChallenge: 'c', resource: new URL(config.origin) }, res),
+    provider.authorize(
+      who,
+      { redirectUri: CLAUDE_CALLBACK, codeChallenge: 'c', resource: new URL(config.origin) },
+      res,
+    ),
     /wrong resource/,
   );
 });
@@ -131,7 +142,15 @@ test('a new password ends sessions, and sessions survive a restart', async (t) =
 test('a damaged state file stops the start', () => {
   const config = testConfig();
   fs.mkdirSync(config.stateDir, { recursive: true });
-  for (const bad of ['null', '[]', '{"access": 3}', '{"lastTotpStep": "9"}', '{"access": {"k": 1}}', '{"used": {"k": {}}}', '{']) {
+  for (const bad of [
+    'null',
+    '[]',
+    '{"access": 3}',
+    '{"lastTotpStep": "9"}',
+    '{"access": {"k": 1}}',
+    '{"used": {"k": {}}}',
+    '{',
+  ]) {
     fs.writeFileSync(path.join(config.stateDir, 'oauth-state.json'), bad);
     assert.throws(() => createAuth(config), /state file|cannot read/, bad);
   }
@@ -156,7 +175,8 @@ test('deny sends Claude an access_denied error', async (t) => {
 test('refresh tokens rotate, and using one twice ends the session', async (t) => {
   const c = await startConnector(t);
   const { client, tokens } = await c.signIn();
-  const refresh = (value) => c.token({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: value });
+  const refresh = (value) =>
+    c.token({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: value });
 
   const next = await (await refresh(tokens.refresh_token)).json();
   assert.notEqual(next.refresh_token, tokens.refresh_token);
@@ -192,7 +212,12 @@ test('guessing the authenticator code from many addresses is capped', async (t) 
 
 const withHost = (base, host) =>
   new Promise((resolve, reject) => {
-    http.get(`${base}/health`, { headers: { host } }, (res) => resolve((res.resume(), res.statusCode))).on('error', reject);
+    http
+      .get(`${base}/health`, { headers: { host } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      })
+      .on('error', reject);
   });
 
 test('requests under another name are turned away', async (t) => {
@@ -264,7 +289,12 @@ test('a parallel burst with a leaked password stays under the shared cap', async
       method: 'POST',
       redirect: 'manual',
       headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': `2001:db8::2:${i}` },
-      body: new URLSearchParams({ request_id: requestId, password: PASSWORD, totp: 'nope', action: 'approve' }).toString(),
+      body: new URLSearchParams({
+        request_id: requestId,
+        password: PASSWORD,
+        totp: 'nope',
+        action: 'approve',
+      }).toString(),
     });
   const answers = await Promise.all(Array.from({ length: 30 }, (_, i) => from(i)));
   assert.equal(answers.filter((a) => a.status === 200).length, 10);
@@ -274,7 +304,8 @@ test('a replay long after the spent token expired still ends the session', async
   let time = Date.now();
   const c = await startConnector(t, { clock: () => time });
   const { tokens } = await c.signIn();
-  const refresh = (value) => c.token({ grant_type: 'refresh_token', client_id: c.client.client_id, refresh_token: value });
+  const refresh = (value) =>
+    c.token({ grant_type: 'refresh_token', client_id: c.client.client_id, refresh_token: value });
   let current = tokens;
   for (let i = 0; i < 3; i += 1) {
     time += 20 * 24 * 3600 * 1000;
@@ -295,7 +326,11 @@ test('a bridge that allows more than a sign-in was shown needs a new one', async
   while (c.bridge.access() !== 'work') await new Promise((resolve) => setTimeout(resolve, 20));
 
   assert.equal((await c.rpc(tokens.access_token, 'tools/list')).status, 401);
-  const refreshed = await c.token({ grant_type: 'refresh_token', client_id: client.client_id, refresh_token: tokens.refresh_token });
+  const refreshed = await c.token({
+    grant_type: 'refresh_token',
+    client_id: client.client_id,
+    refresh_token: tokens.refresh_token,
+  });
   assert.equal((await refreshed.json()).error, 'invalid_grant');
   const again = await c.signIn(1);
   assert.equal((await c.rpc(again.tokens.access_token, 'tools/list')).status, 200);

@@ -1,11 +1,12 @@
 // Origin: cosmo:cosmo-connector/src/app.mjs
 // The HTTP app: OAuth endpoints, the owner's sign-in page and a stateless
 // Streamable HTTP MCP endpoint at /mcp.
-import express from 'express';
+
+import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
+import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
-import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
+import express from 'express';
 import { createAuth, SCOPE } from './auth.mjs';
 import { registerTools } from './tools.mjs';
 
@@ -95,7 +96,10 @@ export function createApp(config, { bridge, auth, log = console.error }) {
 
   const limit = requestLimit(MCP_REQUESTS_PER_MINUTE);
   app.post('/mcp', bearer, limit, express.json({ limit: '1mb' }), async (req, res) => {
-    const server = new Server({ name: 'wanda', version: '1.0.0' }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
+    const server = new Server(
+      { name: 'wanda', version: '1.0.0' },
+      { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+    );
     // A caller that goes away takes its call with it.
     const gone = new AbortController();
     cancelNamed(req.body);
@@ -113,12 +117,16 @@ export function createApp(config, { bridge, auth, log = console.error }) {
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
       log('MCP request failed:', error?.message ?? error);
-      if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
+      if (!res.headersSent)
+        res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
     }
   });
 
   const notAllowed = (_req, res) =>
-    res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null });
+    res
+      .status(405)
+      .set('Allow', 'POST')
+      .json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null });
   app.get('/mcp', bearer, notAllowed);
   app.delete('/mcp', bearer, notAllowed);
 

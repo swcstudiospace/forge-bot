@@ -7,6 +7,7 @@
 /tools/          @SomeRandmGuyy
 # What the gates check against: a change here changes what passes.
 /.credo.exs      @SomeRandmGuyy
+/biome.json      @SomeRandmGuyy
 /.editorconfig   @SomeRandmGuyy
 /.gitleaks.toml  @SomeRandmGuyy
 /.shellcheckrc   @SomeRandmGuyy

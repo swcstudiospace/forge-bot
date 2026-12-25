@@ -14,7 +14,11 @@ test('setup writes secrets only its owner reads, which the front then accepts', 
   const shown = execFileSync(process.execPath, [setup, 'https://wanda.example.com', file], { encoding: 'utf8' });
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   const env = Object.fromEntries(
-    fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+    fs
+      .readFileSync(file, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
   );
   const config = loadConfig(env);
   assert.equal(config.mcpUrl, 'https://wanda.example.com/mcp');
