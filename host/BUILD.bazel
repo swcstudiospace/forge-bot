@@ -30,6 +30,27 @@ elixir_test(
 )
 
 elixir_test(
+    name = "guests_test",
+    size = "small",
+    srcs = [":lib"],
+    data = ["//guest:wanda-executor"],
+    tests = ["test/guests_test.exs"],
+)
+
+# Against a Nomad that runs on this machine, so only when asked for by name.
+elixir_test(
+    name = "guests_live_test",
+    size = "large",
+    srcs = [":lib"],
+    tags = [
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+    tests = ["test/guests_live_test.exs"],
+)
+
+elixir_test(
     name = "journal_test",
     size = "small",
     srcs = [":lib"],
@@ -55,6 +76,20 @@ elixir_test(
     size = "small",
     srcs = [":lib"],
     tests = ["test/projection_test.exs"],
+)
+
+elixir_test(
+    name = "recovery_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/recovery_test.exs"],
+)
+
+elixir_test(
+    name = "tool_layer_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/tool_layer_test.exs"],
 )
 
 elixir_test(

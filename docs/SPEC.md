@@ -10,7 +10,7 @@ Wanda is one bot: a ground-up rebuild of Omega Prime that merges the agent logic
 
 ### 1.1 In scope
 
-The logic that makes an agent run: the turn loop, input queues, tools, edit engine, policy and approvals, context and compaction, sessions and recovery, skills and memory, subagents, goals and schedules, the plugin harness, the guest machine, the adapter to the Session Provider, and the Phoenix surface the Space connects to.
+The logic that makes an agent run: the turn loop, input queues, tools, edit engine, policy and approvals, context and compaction, sessions and recovery, skills and memory, subagents, goals and schedules, the plugin harness, the guest machine, the MCP server that serves them to Claude Duet (section 13), and the Phoenix surface the Space connects to.
 
 ### 1.2 Out of scope
 
@@ -34,12 +34,12 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
 ## 3. Architecture
 
 ```
- KanbanOS ──► Omega Prime Space (React) ──► Session Provider bridge (Muse)
+ KanbanOS ──► Omega Prime Space (React) ──► Claude Duet (drives the loop, over MCP)
                        │                              │
                        ▼                              ▼
  ┌──────────────────────── Wanda host (Elixir / OTP) ──────────────────────────┐
  │ Phoenix API + Channels   Session supervisors   Journal   Timers   Plugins   │
- │ SessionProvider adapter  Policy enforcement    Mailboxes Jobs     Secrets   │
+ │ MCP tool server          Policy enforcement    Mailboxes Jobs     Secrets   │
  └──────┬───────────────────────────┬───────────────────────────┬──────────────┘
         │ port, length-framed       │ vsock / exec, framed      │ port, MCP, HTTP
         ▼                           ▼                           ▼
@@ -55,7 +55,7 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
 | **Core** | Rattle | Turn state machine, call/result pairing, batch planning, guards, budgets, compaction planning, edit matching, policy decisions | Open a socket to a model, hold a secret, start a process, keep the only copy of state |
 | **Host** | Elixir on Erlang/OTP | Sessions, supervision, the journal, timers, queues, subagent trees, plugin processes, secrets, network | Run a tool command |
 | **Guest** | A small static executor, in Go ([EXECUTOR.md](EXECUTOR.md)) | Shell, files, search, language tools, background jobs | Hold a credential |
-| **Adapters** | Elixir | Session Provider, Space API, plugin transports | Contain agent logic |
+| **Adapters** | Elixir | MCP server, Space API, plugin transports | Contain agent logic |
 
 Why this split: Rattle has no TLS, JSON or way to start a process, a panic kills the process, and it is an unmaintained research preview. So the core is small, pure and crash-only, and everything it needs from the world is a message. OTP supplies restarts but not durable recovery rules, so those are Wanda's own (section 8).
 
@@ -217,9 +217,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 - **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
-- **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
-- **Work tree:** one per session, snapshottable, discarded on request.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, fails a write to `memory.max`, does not enforce a process limit, has no `/proc/net`, and lacks some system calls. Limit resources at the virtual machine. The guest job sets no hard CPU limit, so a guest has one virtual CPU, which bounds it whatever its kernel enforces.
+- **Network:** guests have none by default. The host drives them over exec (`nomad alloc exec`, [GUESTS.md](GUESTS.md)). A task that needs network gets an isolated per-guest network and an allow-list.
+- **Work tree:** one per session, snapshottable, discarded on request. Snapshots are not built yet.
 
 ### 11.1 Executor protocol v1
 
@@ -253,40 +253,26 @@ Plugins attach to the **host**, never to the core. They run as their own OS proc
 
 A shim loads existing Claude Code style hook files. A conformance suite runs every plugin against a fake host before it may attach to a live one.
 
-## 13. Session Provider, the Space and KanbanOS
+## 13. Claude Duet, the Space and KanbanOS
 
-### 13.1 The Session Provider
+### 13.1 Who drives
 
-The owner runs a Session Provider: a service on the Muse virtual machine that provides sessions, runs their seats on the Muse app pool and dials out to KanbanOS. KanbanOS asks, and the provider answers where it lives. Its ledger (Databend) and event flow (NATS JetStream) are on the KanbanOS side, reached through tunnels. It reports its link up and traffic flowing, with reply latency still well above its one-second budget.
-
-This comes from the provider's own description, relayed by the owner on 22 December 2026. Its source is not in any repository reviewed for this specification, so its protocol is **not verified**. Phase 2 starts by reading that source and putting it under version control.
-
-The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.agent.spawnTask` and `ctx.inference.complete`, which it does not use.
-
-### 13.2 The seam
-
-```
-behaviour Wanda.SessionProvider
-  open(session_ref, meta)         -> {:ok, provider_session}
-  turn(provider_session, request) -> stream of delta | tool_calls | done | error
-  cancel(provider_session, turn)
-  resume(provider_session, after_seq)
-```
-
-One versioned envelope: `{v, type, session_id, turn_id, seq, idempotency_key, sent_at, payload}`. Persist before acknowledging. State lives outside the socket, because the link can drop. Adapters: a scripted fake (tests), the Session Provider, and a Space action path.
-
-### 13.3 Two modes
+The owner decided on 24 December 2026 that **Claude Duet drives** the turn loop and Wanda serves its tools to it over MCP. Wanda therefore needs no model provider, and Phase 2, a round trip through a Session Provider, is dropped.
 
 | Mode | Who runs the loop | What Wanda uses |
 |---|---|---|
-| **Wanda drives** (the goal) | Wanda's core; Muse answers one model step at a time | Every part of this specification |
-| **Muse drives** (fallback) | A Muse seat; Wanda serves tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
+| **Claude Duet drives** (chosen) | Claude Duet, calling Wanda's tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
+| Wanda drives | Wanda's core; a `Wanda.Provider` answers one model step at a time | Every part of this specification |
 
-The provider is described as running whole seats on Muse, which is the second mode. "Wanda drives" needs a single-step request that it is not yet known to offer. Phase 2 settles this. If only the second mode works, this section and Phases 5 and 11 change.
+The core loop (section 5) and its `Wanda.Provider` seam stay: tests drive them with a scripted model, and a provider can be added without changing them.
 
-### 13.4 Phoenix surface
+The earlier plan asked a Session Provider on the Muse virtual machine for model work. Its source was never read, so its protocol was never verified. The one attempt to send a prompt through the Muse bridge, on 24 December 2026, was queued after about four minutes and never claimed; the bridge takes three requests in flight and ten an hour.
 
-Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 2. Every event is authorised on the server.
+The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.agent.spawnTask` and `ctx.inference.complete`, which it does not use.
+
+### 13.2 Phoenix surface
+
+Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 22. Every event is authorised on the server.
 
 ## 14. Build, quality and merge gates
 
@@ -320,7 +306,6 @@ The guest has no public address. A separate public address, where one is used, i
 
 | Risk | Answer |
 |---|---|
-| Muse cannot be asked for single steps | Phase 2 first; "Muse drives" fallback |
 | Boundary and Waypoint are unpatched | Private network only, pinned, replaceable |
 | Asterinas fails on this CPU or workload | Phase 3 first; Linux guest by configuration |
 | Rattle is unmaintained and needs AVX2 | Small core, pinned revision, language-neutral protocol, user-mode QEMU |
@@ -330,7 +315,6 @@ The guest has no public address. A separate public address, where one is used, i
 
 ## 17. Open decisions for the owner
 
-1. **Session Provider:** access to its source on the Muse machine.
-2. **Licence:** AGPL-3.0 as proposed.
-3. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
-4. **Host install:** permission to install Kata and Nomad on the server, which needs root.
+1. **Licence:** AGPL-3.0 as proposed.
+2. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
+3. **Host install:** permission to install Kata and Nomad on the server, which needs root.

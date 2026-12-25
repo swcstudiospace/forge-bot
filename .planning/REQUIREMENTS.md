@@ -13,7 +13,7 @@
 
 ### Risk spikes
 
-- [ ] **SPK-01**: One prompt reaches Muse through the Session Provider path and its reply returns to a program the owner controls, with the steps recorded
+- [x] **SPK-01**: Dropped on 24 December 2026: Claude Duet drives the loop, so no reply through a Session Provider is needed
 - [x] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
 
 ### Core
@@ -94,7 +94,7 @@
 
 | Feature | Reason |
 |---|---|
-| Model provider implementations | The Session Provider supplies model work |
+| Model provider implementations | Claude Duet drives the loop and supplies the model work |
 | Product UI, TUI | The Space and KanbanOS are the interfaces |
 | Telegram, Discord, X | Not agent logic |
 | Evot source code | No licence file |
@@ -104,7 +104,7 @@
 | Requirement | Phase | Status |
 |---|---|---|
 | FND-01, FND-02, FND-03 | 1 | Pending |
-| SPK-01 | 2 | Pending |
+| SPK-01 | 2 | Dropped |
 | SPK-02 | 3 | Done |
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |

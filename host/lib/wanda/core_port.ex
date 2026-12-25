@@ -14,8 +14,13 @@ defmodule Wanda.CorePort do
   @spec max_frame() :: pos_integer()
   def max_frame, do: @max_frame
 
-  @spec open(Path.t(), [String.t()]) :: {:ok, port()} | {:error, term()}
-  def open(executable, args \\ []) do
+  @doc "Starts a core. A `nil` executable is `Wanda.Core.command/1` finding no QEMU."
+  @spec open(Path.t() | nil, [String.t()]) :: {:ok, port()} | {:error, term()}
+  def open(executable, args \\ [])
+
+  def open(nil, _args), do: {:error, :no_qemu}
+
+  def open(executable, args) do
     options = [:binary, :exit_status, :use_stdio, packet: 4, args: args, env: unset_all()]
     {:ok, Port.open({:spawn_executable, executable}, options)}
   rescue
