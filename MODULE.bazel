@@ -1,7 +1,7 @@
 # Origin: rattle:rattle/MODULE.bazel
-"""Forge. Run toolchain/fetch-rattle.sh before the first build."""
+"""Wanda. Run toolchain/fetch-rattle.sh before the first build."""
 
-module(name = "forge")
+module(name = "wanda")
 
 bazel_dep(name = "rattle")
 local_path_override(
@@ -28,6 +28,9 @@ go_sdk.download(
     },
     version = "1.27.5",
 )
+
+# Runs go vet's analyzers as Go targets of this repository build, so a finding fails the build.
+go_sdk.nogo(nogo = "//guest:vet")
 
 beam_toolchain = use_repo_rule("//toolchain:beam.bzl", "beam_toolchain")
 

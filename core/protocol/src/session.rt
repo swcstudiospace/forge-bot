@@ -1,4 +1,4 @@
-// Origin: forge
+// Origin: wanda
 
 //! What the core answers to each frame. `echo` is its health check. Every other event goes to the
 //! turn loop, and each effect of the turn is one frame back.
@@ -7,9 +7,9 @@ use crate::body::{self, Body};
 use crate::effect::{self, refusal_name};
 use crate::envelope::{self, Envelope, Reject};
 use crate::json;
-use forge_edit::{Verdict, Why};
-use forge_turn::machine::Machine;
-use forge_turn::types::{Effect, Event, Refusal};
+use wanda_edit::{Verdict, Why};
+use wanda_turn::machine::Machine;
+use wanda_turn::types::{Effect, Event, Refusal};
 
 /// The largest payload of a frame, either way.
 pub const MAX_FRAME: usize = 1_048_576;
@@ -91,7 +91,7 @@ impl Session {
             Some(asked) => asked,
             None => return self.error(run_id, Reason::InvalidEvent),
         };
-        match forge_edit::check(asked.lines, &asked.shown, &asked.edits) {
+        match wanda_edit::check(asked.lines, &asked.shown, &asked.edits) {
             Verdict::Accepted => self.frame(b"edit.accepted", run_id, b"{}"),
             Verdict::Refused { why, edit, line } => {
                 let reason: &[u8] = match why {

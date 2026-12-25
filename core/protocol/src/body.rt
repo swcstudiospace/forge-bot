@@ -1,14 +1,14 @@
-// Origin: forge
+// Origin: wanda
 
 //! Reads the body of a frame as an event of the turn loop. It is strict: a field that is missing,
 //! mistyped, repeated or unknown makes the event invalid.
 
 use crate::envelope;
 use crate::json::{Kind, Node};
-use forge_edit::{MAX_EDITS, MAX_SHOWN, Span};
-use forge_turn::machine::MAX_ARGS;
-use forge_turn::types::{
-    Args, Call, Class, Config, Decision, Event, Input, Lane, Source, Tool, Unfinished,
+use wanda_edit::{MAX_EDITS, MAX_SHOWN, Span};
+use wanda_turn::machine::MAX_ARGS;
+use wanda_turn::types::{
+    Args, Call, Class, Config, Decision, Event, Input, Lane, Mode, Source, Tool, Unfinished,
 };
 
 /// The longest id or tool name, in bytes.
@@ -275,15 +275,15 @@ impl<'a> Reader<'a> {
             b"external" => Class::External,
             _ => return None,
         };
-        // A tool that the policy does not speak of is denied.
+        // What a tool that declares nothing may do follows from its class.
         let decision = match find(&members, b"decision") {
             Some(value) => match self.text(value)? {
-                b"allow" => Decision::Allow,
-                b"ask" => Decision::Ask,
-                b"deny" => Decision::Deny,
+                b"allow" => Some(Decision::Allow),
+                b"ask" => Some(Decision::Ask),
+                b"deny" => Some(Decision::Deny),
                 _ => return None,
             },
-            None => Decision::Deny,
+            None => None,
         };
         let interruptible = match find(&members, b"interruptible") {
             Some(value) => self.flag(value)?,
@@ -340,8 +340,15 @@ impl<'a> Reader<'a> {
     }
 
     fn open(self, at: usize) -> Option<Event> {
-        let known: &[&[u8]] =
-            &[b"tools", b"hooks", b"max_model_calls", b"unfinished", b"queued", b"resume"];
+        let known: &[&[u8]] = &[
+            b"tools",
+            b"hooks",
+            b"max_model_calls",
+            b"unfinished",
+            b"queued",
+            b"resume",
+            b"mode",
+        ];
         let members = self.object(at, known)?;
         let limit = self.number(find(&members, b"max_model_calls")?)?;
         // There is always a limit.
@@ -404,8 +411,27 @@ impl<'a> Reader<'a> {
             Ok(limit) => limit,
             Err(_) => return None,
         };
-        let config = Config { tools, before_model, before_tool, before_stop, max_model_calls };
+        let mode = match find(&members, b"mode") {
+            Some(value) => self.mode(value)?,
+            None => Mode::Work,
+        };
+        let config =
+            Config { tools, before_model, before_tool, before_stop, max_model_calls, mode };
         Some(Event::Open { config, unfinished, queued, resume })
+    }
+
+    fn mode(self, at: usize) -> Option<Mode> {
+        match self.text(at)? {
+            b"work" => Some(Mode::Work),
+            b"plan" => Some(Mode::Plan),
+            _ => None,
+        }
+    }
+
+    fn mode_set(self, at: usize) -> Option<Event> {
+        let members = self.object(at, &[b"mode"])?;
+        let mode = self.mode(find(&members, b"mode")?)?;
+        Some(Event::Mode { mode })
     }
 
     fn input(self, at: usize) -> Option<Event> {
@@ -524,6 +550,7 @@ pub fn read<'a>(payload: &'a [u8], nodes: &'a [Node], kind: &[u8], at: usize) ->
         b"journal.ack" => reader.journal_ack(at),
         b"approval.answer" => reader.approval(at),
         b"hook.result" => reader.hook_result(at),
+        b"mode" => reader.mode_set(at),
         b"cancel" => reader.bare(at, &[], Event::Cancel),
         _ => return Body::UnknownType,
     };

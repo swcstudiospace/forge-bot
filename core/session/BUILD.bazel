@@ -1,4 +1,4 @@
-# Origin: forge
+# Origin: wanda
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 # Whole turns through the host and the real core, killed at each commit (docs/SPEC.md section 8).
@@ -7,7 +7,7 @@ elixir_test(
     name = "session_test",
     size = "medium",
     srcs = ["//host:lib"],
-    data = ["//core/main:forge_core"],
+    data = ["//core/main:wanda_core"],
     tests = ["test/session_test.exs"],
 )
 
@@ -18,8 +18,8 @@ elixir_test(
     size = "medium",
     srcs = ["//host:lib"],
     data = [
-        "//core/main:forge_core",
-        "//guest:forge-executor",
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
     ],
     tests = ["test/coding_tools_test.exs"],
 )
@@ -29,10 +29,19 @@ elixir_test(
     size = "medium",
     srcs = ["//host:lib"],
     data = [
-        "//core/main:forge_core",
-        "//guest:forge-executor",
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
     ],
     tests = ["test/guest_session_test.exs"],
+)
+
+# The policy, plan mode and questions, through the host and the core (Phase 9).
+elixir_test(
+    name = "policy_session_test",
+    size = "medium",
+    srcs = ["//host:lib"],
+    data = ["//core/main:wanda_core"],
+    tests = ["test/policy_session_test.exs"],
 )
 
 elixir_test(
@@ -41,6 +50,7 @@ elixir_test(
     data = [
         "test/coding_tools_test.exs",
         "test/guest_session_test.exs",
+        "test/policy_session_test.exs",
         "test/session_test.exs",
     ],
     tests = ["//toolchain:format_check.exs"],

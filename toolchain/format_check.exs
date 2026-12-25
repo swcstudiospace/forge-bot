@@ -1,5 +1,5 @@
-# Origin: forge
-defmodule Forge.FormatTest do
+# Origin: wanda
+defmodule Wanda.FormatTest do
   use ExUnit.Case, async: true
 
   @files Path.wildcard("**/*.{ex,exs}") |> Enum.reject(&String.starts_with?(&1, "external/"))

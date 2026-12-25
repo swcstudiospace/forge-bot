@@ -1,10 +1,10 @@
-# Origin: forge
-defmodule Forge.SessionTest.Provider do
+# Origin: wanda
+defmodule Wanda.SessionTest.Provider do
   @moduledoc """
   A model that reads the context and nothing else: it asks for one call to `tool` after each
   input, and says `done` once a result has come back.
   """
-  @behaviour Forge.Provider
+  @behaviour Wanda.Provider
 
   @impl true
   def reply(context, _nudge, emit, opts) do
@@ -24,9 +24,9 @@ defmodule Forge.SessionTest.Provider do
   end
 end
 
-defmodule Forge.SessionTest.Executor do
+defmodule Wanda.SessionTest.Executor do
   @moduledoc "Records each call that runs, and does with it what the test asked for."
-  @behaviour Forge.Executor
+  @behaviour Wanda.Executor
 
   @impl true
   def run(call, _emit, opts) do
@@ -34,7 +34,7 @@ defmodule Forge.SessionTest.Executor do
 
     # What the journal held when the call started.
     if dir = opts[:journal] do
-      {:ok, commits} = Forge.Journal.read(dir)
+      {:ok, commits} = Wanda.Journal.read(dir)
       send(opts[:report], {:held, Enum.flat_map(commits, & &1.entries)})
     end
 
@@ -46,7 +46,7 @@ defmodule Forge.SessionTest.Executor do
       :wait ->
         send(opts[:report], {:running, self(), call})
         id = call.id
-        receive do: ({:forge_interrupt, ^id} -> {:ok, "interrupted"})
+        receive do: ({:wanda_interrupt, ^id} -> {:ok, "interrupted"})
 
       :big ->
         {:ok, String.duplicate("x", 20_000)}
@@ -57,31 +57,31 @@ defmodule Forge.SessionTest.Executor do
   end
 end
 
-defmodule Forge.SessionTest.Rewrite do
+defmodule Wanda.SessionTest.Rewrite do
   @moduledoc false
-  @behaviour Forge.Hooks
+  @behaviour Wanda.Hooks
 
   @impl true
   def invoke(:before_tool, %{args: args}, _opts), do: {:cont, Map.put(args, "path", "b")}
 end
 
-defmodule Forge.SessionTest.Approve do
+defmodule Wanda.SessionTest.Approve do
   @moduledoc false
-  @behaviour Forge.Approver
+  @behaviour Wanda.Approver
 
   @impl true
   def approve?(_call, answer), do: answer
 end
 
-defmodule Forge.SessionTest do
+defmodule Wanda.SessionTest do
   @moduledoc """
   Whole turns through the host and the real core, and what is left of them when the core or the
   session is killed (SPEC sections 8.1 and 8.2).
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{Core, Host, Journal}
-  alias Forge.SessionTest.{Approve, Executor, Provider, Rewrite}
+  alias Wanda.{Core, Host, Journal}
+  alias Wanda.SessionTest.{Approve, Executor, Provider, Rewrite}
 
   @moduletag timeout: 280_000
   # The reports of the processes that the tests kill are shown only when a test fails.
@@ -113,7 +113,7 @@ defmodule Forge.SessionTest do
     defaults = [
       name: name,
       root: context.root,
-      core: Core.command(Path.expand("core/main/forge_core")),
+      core: Core.command(Path.expand("core/main/wanda_core")),
       tools: tools(),
       provider: {Provider, []},
       executor: {Executor, runs: context.runs},
@@ -192,8 +192,8 @@ defmodule Forge.SessionTest do
     :ok = Host.subscribe(host, @session)
 
     assert input(host, "u1") == :ok
-    assert_receive {:forge, @session, {:delta, "delta"}}, 30_000
-    assert_receive {:forge, @session, {:turn_ended, "text_response"}}, 30_000
+    assert_receive {:wanda, @session, {:delta, "delta"}}, 30_000
+    assert_receive {:wanda, @session, {:turn_ended, "text_response"}}, 30_000
     settled(host)
 
     # The reply's row and the call's start were durable before the call ran (SPEC 5.2 (5)).
@@ -206,7 +206,7 @@ defmodule Forge.SessionTest do
     {:ok, state} = Host.status(host, @session)
 
     assert [%{"content" => "do u1"}, _reply, %{"content" => "written"}, _answer] =
-             Forge.Projection.context(state)
+             Wanda.Projection.context(state)
 
     # The session comes to rest just after its turn has ended.
     eventually(fn -> of_kind(context, "rest") != [] end)
@@ -398,7 +398,7 @@ defmodule Forge.SessionTest do
     :ok = input(host, "s1", :steering)
 
     assert_receive {:running, task, call}, 30_000
-    send(task, {:forge_interrupt, call.id})
+    send(task, {:wanda_interrupt, call.id})
     settled(host)
 
     assert [%{"content" => "interrupted"} | _] = of_kind(context, "outcome")
@@ -475,11 +475,11 @@ defmodule Forge.SessionTest do
 
     # Whole frames, holding a call that no turn ever asked for. It sorts before the other.
     dir = Path.join(context.root, "a0")
-    {:ok, lease} = Forge.Lease.acquire(dir)
+    {:ok, lease} = Wanda.Lease.acquire(dir)
     {:ok, journal, []} = Journal.open(dir, lease)
     {:ok, journal, _commit} = Journal.commit(journal, [%{"kind" => "started", "id" => "x"}])
     Journal.close(journal)
-    Forge.Lease.release(lease)
+    Wanda.Lease.release(lease)
 
     {host, _pid} = host(context)
     settled(host)
@@ -527,13 +527,13 @@ defmodule Forge.SessionTest do
   end
 
   test "a session whose lease another holds is down until it is revived", context do
-    {:ok, lease} = Forge.Lease.acquire(Path.join(context.root, @session))
+    {:ok, lease} = Wanda.Lease.acquire(Path.join(context.root, @session))
     {host, _pid} = host(context)
 
     assert input(host, "u1") == {:error, :locked}
     assert Host.revive(host, @session) == {:error, :locked}
 
-    Forge.Lease.release(lease)
+    Wanda.Lease.release(lease)
     assert Host.revive(host, @session) == :ok
     assert input(host, "u1") == :ok
     settled(host)

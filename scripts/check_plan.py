@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Origin: forge
+# Origin: wanda
 """Fail when the plan is inconsistent: requirement traceability, links, secrets."""
 
 from __future__ import annotations

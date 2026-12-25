@@ -1,11 +1,12 @@
-// Origin: forge
+// Origin: wanda
 
 //! The turn's state machine. Each handler takes the phase that the event found and gives the phase
 //! that follows, and adds its effects to the ones that `step` returns.
 
+use crate::policy;
 use crate::types::{
-    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Point, Reason, Refusal, Row,
-    Source, Status, Tool, Unfinished, Why,
+    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Mode, Point, Reason, Refusal,
+    Row, Source, Status, Tool, Unfinished, Why,
 };
 
 /// The most inputs that may wait for their turn boundary.
@@ -237,6 +238,7 @@ impl Machine {
                 before_tool: false,
                 before_stop: false,
                 max_model_calls: 0,
+                mode: Mode::Work,
             },
             phase: Phase::New,
             queue: Vec::new(),
@@ -273,6 +275,14 @@ impl Machine {
                 Event::Open { .. } => self.refuse(Refusal::AlreadyOpen, phase),
                 Event::Input(input) => self.input(phase, input),
                 Event::Cancel => self.cancel(phase),
+                Event::Mode { mode } => {
+                    // What was refused in one mode may be asked for again in the other.
+                    if matches!(mode, Mode::Plan) != matches!(self.config.mode, Mode::Plan) {
+                        self.forget_batches();
+                    }
+                    self.config.mode = mode;
+                    phase
+                }
                 Event::JournalAck { n } => self.ack(phase, n),
                 Event::ModelDelta => match phase {
                     Phase::Model => {
@@ -393,6 +403,10 @@ impl Machine {
         for input in queued {
             if belongs(input.lane, wave) {
                 let Input { id, lane, source } = input;
+                // The operator has spoken: a batch that they ask for again is not a loop.
+                if matches!(source, Source::Operator) {
+                    self.forget_batches();
+                }
                 rows.push(Row::Input { id, lane, source });
             } else {
                 self.queue.push(input);
@@ -493,6 +507,11 @@ impl Machine {
         self.commit(slots)
     }
 
+    fn forget_batches(&mut self) {
+        self.previous = Vec::new();
+        self.repeats = 0;
+    }
+
     /// Notes the batch as it would run, after any hook, and says whether it came too often in a
     /// row.
     fn repeated(&mut self, slots: &[Slot]) -> bool {
@@ -507,6 +526,11 @@ impl Machine {
             self.repeats = 0;
         }
         self.repeats >= MAX_REPEATS
+    }
+
+    /// What the policy says about a call of `tool` now.
+    fn verdict(&self, tool: &Tool) -> Decision {
+        policy::resolve(tool.class, tool.decision, self.config.mode)
     }
 
     fn tool(&self, name: &[u8]) -> Option<&Tool> {
@@ -570,7 +594,7 @@ impl Machine {
                             slot.state = State::Done(Status::NotExecuted(Why::Repeated));
                         } else if !fits(tool, &slot.call.args) {
                             slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
-                        } else if matches!(tool.decision, Decision::Deny) {
+                        } else if matches!(self.verdict(tool), Decision::Deny) {
                             slot.state = State::Done(Status::NotExecuted(Why::Denied));
                         }
                     }
@@ -646,17 +670,24 @@ impl Machine {
         let mut closed = false;
         for slot in slots.iter_mut() {
             if !closed && matches!(slot.state, State::Waiting) {
-                let (read, ask, unknown, ends) = match self.tool(&slot.call.name) {
-                    Some(tool) => (
-                        matches!(tool.class, Class::Read),
-                        matches!(tool.decision, Decision::Ask),
-                        false,
-                        tool.ends_turn,
-                    ),
-                    None => (false, false, true, false),
+                let (read, ask, denied, unknown, ends) = match self.tool(&slot.call.name) {
+                    Some(tool) => {
+                        let verdict = self.verdict(tool);
+                        (
+                            matches!(tool.class, Class::Read),
+                            matches!(verdict, Decision::Ask),
+                            matches!(verdict, Decision::Deny),
+                            false,
+                            tool.ends_turn,
+                        )
+                    }
+                    None => (false, false, false, true, false),
                 };
                 if unknown {
                     slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
+                } else if denied {
+                    // The mode changed after the batch was judged.
+                    slot.state = State::Done(Status::NotExecuted(Why::Denied));
                 } else if started && !read {
                     closed = true;
                 } else {
@@ -752,7 +783,12 @@ impl Machine {
                 let mut known = false;
                 for slot in slots.iter_mut() {
                     if !known && matches!(slot.state, State::Asking) && same(&slot.call.id, &id) {
-                        slot.state = if approved {
+                        // An approval does not outlive the mode that it was asked in.
+                        let still = match self.tool(&slot.call.name) {
+                            Some(tool) => !matches!(self.verdict(tool), Decision::Deny),
+                            None => false,
+                        };
+                        slot.state = if approved && still {
                             State::Ready
                         } else {
                             State::Done(Status::NotExecuted(Why::Denied))

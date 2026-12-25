@@ -1,8 +1,8 @@
-# Origin: forge
-defmodule Forge.JournalTest do
+# Origin: wanda
+defmodule Wanda.JournalTest do
   use ExUnit.Case, async: true
 
-  alias Forge.{Journal, Lease}
+  alias Wanda.{Journal, Lease}
 
   setup do
     dir =

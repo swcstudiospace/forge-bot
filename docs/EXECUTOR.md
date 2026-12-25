@@ -1,10 +1,10 @@
 # The executor protocol, version 1
 
-How the host and the program that runs a session's tools talk. The design is in [SPEC.md](SPEC.md) section 11; this page is what Phases 7 and 8 built: `guest/` (Go, linked statically, no dependency outside its standard library) and the host's `Forge.Guest`.
+How the host and the program that runs a session's tools talk. The design is in [SPEC.md](SPEC.md) section 11; this page is what Phases 7 and 8 built: `guest/` (Go, linked statically, no dependency outside its standard library) and the host's `Wanda.Guest`.
 
 ## Where it runs
 
-The executor serves one work tree: `forge-executor --root DIR`, with the token in `FORGE_EXECUTOR_TOKEN`. In this phase the host starts it as a child process. **That is a stand-in, not a sandbox.** File requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself. The containment is the guest machine of Phase 10.
+The executor serves one work tree: `wanda-executor --root DIR`, with the token in `WANDA_EXECUTOR_TOKEN`. In this phase the host starts it as a child process. **That is a stand-in, not a sandbox.** File requests cannot leave the tree, but a command can do whatever the host's user can, the journals included. Run nothing in it that you would not run yourself. The containment is the guest machine of Phase 10.
 
 ## Frames
 
@@ -39,7 +39,7 @@ Error codes: `bad_request`, `busy`, `conflict`, `exec_failed`, `internal`, `kill
 
 While a command runs, its output comes as `{"id","type":"stdout" or "stderr","seq","data_b64"}`, with `seq` counting both streams from 1, and all of it before the final frame. A `job_wait` frame also says at which byte of its stream it starts, as `offset` (left out for 0). The host ends the connection on a frame that is out of order or cannot be read. Output past a stream's limit is read and dropped, and the result says so.
 
-A command runs in a session of its own, with `/dev/null` as its input and an environment built for it: `PATH`, `HOME` (the work tree), `LANG`, `TMPDIR` and what `env` adds. Nothing of the host's is passed on. `argv[0]` is looked up in the executor's fixed `PATH`; there is no shell unless `argv` names one. When the command ends, runs out of time or is killed, so is every process that it started: each one in the session, whichever process group it moved to, as the command that `timeout` runs does, and each one that still carries the request's `FORGE_REQUEST` variable, whichever session it moved to, as a daemon does. Where something still holds the output after the command exits, this happens two seconds later. Only a process that both starts a session of its own and clears its environment lives on until the machine goes.
+A command runs in a session of its own, with `/dev/null` as its input and an environment built for it: `PATH`, `HOME` (the work tree), `LANG`, `TMPDIR` and what `env` adds. Nothing of the host's is passed on. `argv[0]` is looked up in the executor's fixed `PATH`; there is no shell unless `argv` names one. When the command ends, runs out of time or is killed, so is every process that it started: each one in the session, whichever process group it moved to, as the command that `timeout` runs does, and each one that still carries the request's `WANDA_REQUEST` variable, whichever session it moved to, as a daemon does. Where something still holds the output after the command exits, this happens two seconds later. Only a process that both starts a session of its own and clears its environment lives on until the machine goes.
 
 ## Jobs
 
@@ -57,7 +57,7 @@ A path is relative to the work tree and at most 4,096 bytes. It is cleaned by it
 
 ## The host's tools
 
-`Forge.Executor.Guest` offers the model the tools below. `Forge.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does: an approval is of the command's text, not of the files that it runs.
+`Wanda.Executor.Guest` offers the model the tools below. `Wanda.Executor.Guest.tools/1` declares each with its effect class, decision, description and JSON schema; the core is given only what it uses. `shell` and `job_start` ask for approval unless the host says otherwise (SPEC section 7). `edit` and `write` are allowed; a host that approves commands one by one can make them ask too, since a change to a file can change what an approved command does: an approval is of the command's text, not of the files that it runs. The operator's rules replace any of these decisions, and plan mode runs only the reads ([HOST.md](HOST.md#policy-plan-mode-and-questions)).
 
 | Tool | Arguments | What it does |
 |---|---|---|
@@ -87,12 +87,11 @@ An edit keeps the byte order mark, a missing last line end and the end of every 
 
 ### Waiting and cancelling
 
-A call that the session cancels has its command killed, and so has one whose task or session dies. Steering does not interrupt a command: the core interrupts only reading tools. It does interrupt `job_wait`, which then gives what there is and leaves the job running. A job is not ended by a cancel of the turn: it ends by its time, `job_kill` or with the executor. A call that runs when the executor dies fails; a supervisor starts `Forge.Guest` again for the calls after it, and the jobs of the old one are gone.
+A call that the session cancels has its command killed, and so has one whose task or session dies. Steering does not interrupt a command: the core interrupts only reading tools. It does interrupt `job_wait`, which then gives what there is and leaves the job running. A job is not ended by a cancel of the turn: it ends by its time, `job_kill` or with the executor. A call that runs when the executor dies fails; a supervisor starts `Wanda.Guest` again for the calls after it, and the jobs of the old one are gone.
 
 ## What this does not do
 
-- One `Forge.Guest` serves every session that its host is configured with. Each session has its own jobs, but they share the work tree, the processes' user and the limits. A guest for each session, without a network unless granted, is Phase 10.
+- One `Wanda.Guest` serves every session that its host is configured with. Each session has its own jobs, but they share the work tree, the processes' user and the limits. A guest for each session, without a network unless granted, is Phase 10.
 - `resume`, which replays frames after a dropped connection, comes with a connection that can drop (Phase 10).
 - Nothing wakes a session when a job ends (the inbox of SPEC section 8.3).
 - The planner that decides edits is proved to end without panicking, like the rest of the core; that it accepts only shown lines is tested, not proved. That no path leaves the work tree is the executor's `os.Root`, not a proof.
-- Effect classes beyond each tool's own declaration, deny and ask rules and plan mode are Phase 9.

@@ -1,10 +1,10 @@
-# Origin: forge
-defmodule Forge.GuestTest do
+# Origin: wanda
+defmodule Wanda.GuestTest do
   @moduledoc "The guest's tools, against the real executor."
   use ExUnit.Case, async: true
 
-  alias Forge.Executor.Guest, as: Tools
-  alias Forge.Guest
+  alias Wanda.Executor.Guest, as: Tools
+  alias Wanda.Guest
 
   setup do
     base =
@@ -18,7 +18,7 @@ defmodule Forge.GuestTest do
     File.write!(Path.join(base, "secret"), "outside")
     on_exit(fn -> File.rm_rf!(base) end)
 
-    executor = Path.expand("guest/forge-executor")
+    executor = Path.expand("guest/wanda-executor")
     guest = start_supervised!({Guest, executor: executor, root: tree}, restart: :temporary)
     %{base: base, tree: tree, guest: guest}
   end
@@ -192,7 +192,7 @@ defmodule Forge.GuestTest do
 
     # What a caller does whose wait runs out just as the answer arrives.
     {:ok, id} = GenServer.call(context.guest, {:request, "job_start", fields})
-    assert_receive {:forge_guest, _guest, ^id, {:final, {:ok, _job}}}, 20_000
+    assert_receive {:wanda_guest, _guest, ^id, {:final, {:ok, _job}}}, 20_000
     pid = written_pid(Path.join(context.tree, "pid"))
     :ok = GenServer.call(context.guest, {:abandon, id})
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Origin: forge
+# Origin: wanda
 # Puts the pinned Rattle source at .rattle, where MODULE.bazel expects it, and refuses one that holds
 # anything but that commit.
 #   toolchain/fetch-rattle.sh                        fetch the pinned commit from GitHub

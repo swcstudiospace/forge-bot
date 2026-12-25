@@ -1,12 +1,12 @@
-# Forge specification
+# Wanda specification
 
-- **Status:** draft for owner review, written 22 December 2026 (Sydney). No Forge code exists yet.
+- **Status:** draft for owner review, written 22 December 2026 (Sydney). No Wanda code exists yet.
 - **Plan:** [`.planning/ROADMAP.md`](../.planning/ROADMAP.md). **Requirements:** [`.planning/REQUIREMENTS.md`](../.planning/REQUIREMENTS.md).
 - **Evidence:** claims about source code come from reading it, not from running it.
 
-## 1. What Forge is
+## 1. What Wanda is
 
-Forge is one bot: a ground-up rebuild of Omega Prime that merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. It runs for as long as its operator wants, survives crashes and restarts, runs tool calls on a machine of its own, and takes work from the Omega Prime Space and KanbanOS. KanbanOS stays the orchestration interface above it.
+Wanda is one bot: a ground-up rebuild of Omega Prime that merges the agent logic of Omega Prime, oh-my-pi, prime-agent, Hermes Agent and Evot. It runs for as long as its operator wants, survives crashes and restarts, runs tool calls on a machine of its own, and takes work from the Omega Prime Space and KanbanOS. KanbanOS stays the orchestration interface above it.
 
 ### 1.1 In scope
 
@@ -18,7 +18,7 @@ Model provider implementations, terminal and web product UIs, chat channels (Tel
 
 ## 2. Sources
 
-| Source | Pinned commit | Licence | How Forge may use it |
+| Source | Pinned commit | Licence | How Wanda may use it |
 |---|---|---|---|
 | Omega Prime | `861e2bf7` | AGPL-3.0 | Code and behaviour. It is the parity reference for the live loop only. |
 | oh-my-pi | `be147d6897` | MIT | Code with notices. **Do not** copy `crates/shell/src/bash` until its licence history has been checked. |
@@ -27,7 +27,7 @@ Model provider implementations, terminal and web product UIs, chat channels (Tel
 | Evot | `cebe8a5e` | **No licence file** | **Ideas only.** Re-implement behaviour in our own words. Its engine derives from yoagent (MIT); copy from yoagent if code is wanted. |
 | Rattle | `3237c1496` | per its repository | Toolchain and `std`. |
 
-Forge is proposed as AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
+Wanda is proposed as AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
 
 Much of Omega Prime's earlier "three agent port" is not wired into its live loop (21 modules are imported only by tests). Treat those as a behaviour catalogue and port from the MIT originals.
 
@@ -37,7 +37,7 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
  KanbanOS ──► Omega Prime Space (React) ──► Session Provider bridge (Muse)
                        │                              │
                        ▼                              ▼
- ┌──────────────────────── Forge host (Elixir / OTP) ──────────────────────────┐
+ ┌──────────────────────── Wanda host (Elixir / OTP) ──────────────────────────┐
  │ Phoenix API + Channels   Session supervisors   Journal   Timers   Plugins   │
  │ SessionProvider adapter  Policy enforcement    Mailboxes Jobs     Secrets   │
  └──────┬───────────────────────────┬───────────────────────────┬──────────────┘
@@ -57,7 +57,7 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
 | **Guest** | A small static executor, in Go ([EXECUTOR.md](EXECUTOR.md)) | Shell, files, search, language tools, background jobs | Hold a credential |
 | **Adapters** | Elixir | Session Provider, Space API, plugin transports | Contain agent logic |
 
-Why this split: Rattle has no TLS, JSON or way to start a process, a panic kills the process, and it is an unmaintained research preview. So the core is small, pure and crash-only, and everything it needs from the world is a message. OTP supplies restarts but not durable recovery rules, so those are Forge's own (section 8).
+Why this split: Rattle has no TLS, JSON or way to start a process, a panic kills the process, and it is an unmaintained research preview. So the core is small, pure and crash-only, and everything it needs from the world is a message. OTP supplies restarts but not durable recovery rules, so those are Wanda's own (section 8).
 
 ### 3.2 Toolchain constraint
 
@@ -207,7 +207,7 @@ One server gives restart recovery, not high availability. High availability need
 - **Skills:** `SKILL.md` folders; a name and short description in the prompt, full text on demand, never paginated.
 - **Learning review:** after a delivered reply, a restricted fork (memory, skill and read-only tools only) may patch or create a skill or memory entry. The operator's next message cancels it.
 - **Skill safety:** read before write, per-skill lock, content scan, lockable and pinnable skills, a content-addressed ledger with single-edit rollback.
-- **Curator:** deterministic ageing (stale, then archived, never deleted). Unlike Hermes, Forge records whether a session that used a skill succeeded, and has no archive quota.
+- **Curator:** deterministic ageing (stale, then archived, never deleted). Unlike Hermes, Wanda records whether a session that used a skill succeeded, and has no archive quota.
 
 ## 10. Subagents
 
@@ -215,9 +215,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 ## 11. Guest machine
 
-- **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. It has not been booted for Forge yet (Phase 3).
+- **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
 - **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
 - **Work tree:** one per session, snapshottable, discarded on request.
 
@@ -245,11 +245,11 @@ Plugins attach to the **host**, never to the core. They run as their own OS proc
 
 | Plugin | Attaches as | Failure policy | Upstream change needed |
 |---|---|---|---|
-| **Realm** (sandbox) | MCP tools and a sandbox backend | Closed | A `forge` host id. Its hardening checks read the host's `/proc`, so a virtual-machine backend needs its own checks |
-| **Substrate** (memory, coordination) | Remote HTTP and MCP client, never embedded | Open for events, closed for its memory gate | A `forge` surface |
-| **Ultrathink** (planning) | Port at `prompt.submit`, result delivered at the next turn boundary | Open | A `forge` host id (an unknown host gets an empty plan today) |
-| **Core** (GSD phase loop) | Skill, commands and the question queue | Per exit code | A Forge worker in place of `omp -p` |
-| **Swarm** (role agents) | Child sessions; its own app stays a separate node (it loads native code) | Closed gates | A `forge` runtime |
+| **Realm** (sandbox) | MCP tools and a sandbox backend | Closed | A `wanda` host id. Its hardening checks read the host's `/proc`, so a virtual-machine backend needs its own checks |
+| **Substrate** (memory, coordination) | Remote HTTP and MCP client, never embedded | Open for events, closed for its memory gate | A `wanda` surface |
+| **Ultrathink** (planning) | Port at `prompt.submit`, result delivered at the next turn boundary | Open | A `wanda` host id (an unknown host gets an empty plan today) |
+| **Core** (GSD phase loop) | Skill, commands and the question queue | Per exit code | A Wanda worker in place of `omp -p` |
+| **Swarm** (role agents) | Child sessions; its own app stays a separate node (it loads native code) | Closed gates | A `wanda` runtime |
 
 A shim loads existing Claude Code style hook files. A conformance suite runs every plugin against a fake host before it may attach to a live one.
 
@@ -266,7 +266,7 @@ The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.ag
 ### 13.2 The seam
 
 ```
-behaviour Forge.SessionProvider
+behaviour Wanda.SessionProvider
   open(session_ref, meta)         -> {:ok, provider_session}
   turn(provider_session, request) -> stream of delta | tool_calls | done | error
   cancel(provider_session, turn)
@@ -277,16 +277,16 @@ One versioned envelope: `{v, type, session_id, turn_id, seq, idempotency_key, se
 
 ### 13.3 Two modes
 
-| Mode | Who runs the loop | What Forge uses |
+| Mode | Who runs the loop | What Wanda uses |
 |---|---|---|
-| **Forge drives** (the goal) | Forge's core; Muse answers one model step at a time | Every part of this specification |
-| **Muse drives** (fallback) | A Muse seat; Forge serves tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
+| **Wanda drives** (the goal) | Wanda's core; Muse answers one model step at a time | Every part of this specification |
+| **Muse drives** (fallback) | A Muse seat; Wanda serves tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
 
-The provider is described as running whole seats on Muse, which is the second mode. "Forge drives" needs a single-step request that it is not yet known to offer. Phase 2 settles this. If only the second mode works, this section and Phases 5 and 11 change.
+The provider is described as running whole seats on Muse, which is the second mode. "Wanda drives" needs a single-step request that it is not yet known to offer. Phase 2 settles this. If only the second mode works, this section and Phases 5 and 11 change.
 
 ### 13.4 Phoenix surface
 
-Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Forge's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 2. Every event is authorised on the server.
+Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 2. Every event is authorised on the server.
 
 ## 14. Build, quality and merge gates
 
@@ -301,7 +301,7 @@ Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small
 
 The whole HashiCorp set is used.
 
-| Product | Use in Forge |
+| Product | Use in Wanda |
 |---|---|
 | Nomad | Schedules host, guests and plugins (`docker` driver with the Kata runtime; no bridge networking on guest tasks) |
 | Vault | Holds provider and plugin credentials; only the host reads them |
@@ -332,5 +332,5 @@ The guest has no public address. A separate public address, where one is used, i
 
 1. **Session Provider:** access to its source on the Muse machine.
 2. **Licence:** AGPL-3.0 as proposed.
-3. **Omega Prime's other roles:** whether Forge replaces its tool host or runs beside it.
-4. **Kata spike:** permission to install and boot the pinned Kata bundle on a server.
+3. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
+4. **Host install:** permission to install Kata and Nomad on the server, which needs root.
