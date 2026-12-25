@@ -540,7 +540,7 @@ impl Machine {
             }
         }
         None
-    }
+    } // `open` settles which tools there are, so `plan` and the steps after it agree.
 
     /// Makes one slot for each call, and settles the ones that can never run.
     fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
