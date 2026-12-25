@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -27,6 +28,8 @@ const (
 	// turn, such as the many reads that one reply of a model can ask for.
 	maxRunning = 32
 	maxHeld    = 256
+	// Every held request keeps its frame, so their bytes are bounded too. One frame always fits.
+	maxHeldBytes = 64 << 20
 	// How long a shutdown waits for the requests in hand once their commands are killed.
 	drainWithin = 10 * time.Second
 )
@@ -43,10 +46,16 @@ type Server struct {
 	token string
 	out   *frameWriter
 
-	mu    sync.Mutex
-	held  map[string]context.CancelCauseFunc
-	slots chan struct{}
-	work  sync.WaitGroup
+	// mu is never held across a write to the host, which may stall.
+	mu        sync.Mutex
+	held      map[string]context.CancelCauseFunc
+	heldBytes int
+	slots     chan struct{}
+	// The kills and refusals that are still being written.
+	replies chan struct{}
+	work    sync.WaitGroup
+	// How long a shutdown waits, drainWithin but for tests.
+	patience time.Duration
 	// The jobs, which outlive the requests that start them and end with the server.
 	jobs    jobs
 	serving context.Context
@@ -59,6 +68,9 @@ func New(dir, token string) (*Server, error) {
 	if token == "" {
 		return nil, errors.New("no token")
 	}
+	if err := checkProc("/proc"); err != nil {
+		return nil, err
+	}
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -67,14 +79,30 @@ func New(dir, token string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
-		root:  root,
-		dir:   absolute,
-		token: token,
-		held:  map[string]context.CancelCauseFunc{},
-		slots: make(chan struct{}, maxRunning),
-		jobs:  jobs{byID: map[string]*job{}, waiting: make(chan struct{}, maxWaiting)},
-	}, nil
+	server := &Server{
+		root:     root,
+		dir:      absolute,
+		token:    token,
+		held:     map[string]context.CancelCauseFunc{},
+		slots:    make(chan struct{}, maxRunning),
+		replies:  make(chan struct{}, maxHeld),
+		patience: drainWithin,
+		jobs:     jobs{byID: map[string]*job{}, waiting: make(chan struct{}, maxWaiting)},
+	}
+	// A staging file that a killed executor left would otherwise show as one of the tree's own.
+	server.sweep()
+	return server, nil
+}
+
+// checkProc fails where /proc is not there. A command's working directory is named through it, and
+// what a command started is found in it.
+func checkProc(proc string) error {
+	for _, name := range []string{"self/fd", "self/stat"} {
+		if _, err := os.Stat(filepath.Join(proc, name)); err != nil {
+			return fmt.Errorf("the executor needs /proc: %w", err)
+		}
+	}
+	return nil
 }
 
 // Close releases the work tree.
@@ -114,6 +142,9 @@ type greeting struct {
 //
 // It returns nil when the host closed its end, and an error when the host broke the protocol, when a
 // frame could not be written or when ctx was cancelled.
+//
+// Where it returns before r has ended, its reader stays blocked on r until r is closed or gives one
+// more frame, which is dropped. The caller closes r, or ends the process.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	s.out = &frameWriter{w: w, onError: func() { cancel(errors.New("the host is gone")) }}
@@ -173,7 +204,7 @@ func (s *Server) drain() {
 	}()
 	select {
 	case <-done:
-	case <-time.After(drainWithin):
+	case <-time.After(s.patience):
 		log.Print("requests were still running at shutdown")
 	}
 }
@@ -184,7 +215,8 @@ func (s *Server) greet(frame []byte) error {
 		V     int    `json:"v"`
 		Token string `json:"token"`
 	}
-	if err := decode(frame, &hello); err != nil || hello.Type != "hello" {
+	// A field that is not known is let be, so that a later host can say more about itself.
+	if err := json.Unmarshal(frame, &hello); err != nil || hello.Type != "hello" {
 		return errors.New("the first frame is not a hello")
 	}
 	reason := ""
@@ -201,43 +233,42 @@ func (s *Server) greet(frame []byte) error {
 }
 
 // accept takes one request. A frame that names no request cannot be answered, and an id that is in
-// use would be answered twice, so both end the connection.
+// use would be answered twice, so both end the connection. It never writes to the host itself: a
+// host that does not read must not keep a kill or a shutdown from being seen.
 func (s *Server) accept(ctx context.Context, frame []byte) error {
-	var named struct {
-		ID string          `json:"id"`
-		Op json.RawMessage `json:"op"`
-	}
-	if err := json.Unmarshal(frame, &named); err != nil || named.ID == "" || len(named.ID) > maxID {
+	head, exact, ok := envelope(frame)
+	if !ok || head.ID == "" || len(head.ID) > maxID {
 		return errors.New("a frame without a request id")
 	}
-	head := header{ID: named.ID}
-	// An op that is not a string is no op, which the request is told.
-	if err := json.Unmarshal(named.Op, &head.Op); err != nil {
-		head.Op = ""
-	}
 
+	size := len(frame)
 	requestCtx, cancel := context.WithCancelCause(ctx)
 	s.mu.Lock()
 	_, taken := s.held[head.ID]
-	full := len(s.held) >= maxHeld
-	if !taken && !full && head.Op != "kill" {
+	full := len(s.held) >= maxHeld || s.heldBytes+size > maxHeldBytes
+	run := !taken && !full && exact && head.Op != "kill"
+	if run {
 		// Before the next frame is read, so that a kill that follows finds the request.
 		s.held[head.ID] = cancel
+		s.heldBytes += size
 	}
 	s.mu.Unlock()
 
-	switch {
-	case taken:
+	if !run {
 		cancel(nil)
-		return fmt.Errorf("the id %q is in use", head.ID)
-	// A kill is answered at once, so that a full executor can still be told to stop something.
-	case head.Op == "kill":
-		cancel(nil)
-		result, failure := s.kill(frame)
-		return s.answer(head.ID, result, failure)
-	case full:
-		cancel(nil)
-		return s.answer(head.ID, nil, fail("busy", "too many requests at once"))
+		switch {
+		case taken:
+			return fmt.Errorf("the id %q is in use", head.ID)
+		case !exact:
+			s.reply(ctx, head.ID, nil, fail("bad_request", "a field name is not one of the protocol's"))
+		// A kill is answered at once, so that a full executor can still be told to stop something.
+		case head.Op == "kill":
+			result, failure := s.kill(frame)
+			s.reply(ctx, head.ID, result, failure)
+		default:
+			s.reply(ctx, head.ID, nil, fail("busy", "too many requests at once"))
+		}
+		return nil
 	}
 
 	s.work.Add(1)
@@ -245,20 +276,40 @@ func (s *Server) accept(ctx context.Context, frame []byte) error {
 		defer s.work.Done()
 		defer cancel(nil)
 		result, failure := s.inTurn(requestCtx, head, frame)
-		// The id is held until its answer is written, so that no two requests share it at a time, and
-		// free before the next frame that names it is looked at.
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := s.answer(head.ID, result, failure); err != nil {
-			log.Printf("request %q: the answer was not sent: %v", head.ID, err)
-		}
-		delete(s.held, head.ID)
+		// The id is held until its answer is the next to be written, and let go before the host can
+		// see that answer, so that it is free before the next frame that names it is looked at.
+		s.answer(head.ID, result, failure, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			delete(s.held, head.ID)
+			s.heldBytes -= size
+		})
 	}()
 	return nil
 }
 
-func (s *Server) answer(id string, result any, failure *opError) error {
-	return s.out.send(final{ID: id, Type: "final", OK: failure == nil, Result: result, Error: failure})
+// reply answers a request that is not held, without holding up the reading of frames. Only when the
+// host has left as many replies unread as requests are held does it wait, until ctx is done.
+func (s *Server) reply(ctx context.Context, id string, result any, failure *opError) {
+	select {
+	case s.replies <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	s.work.Add(1)
+	go func() {
+		defer s.work.Done()
+		defer func() { <-s.replies }()
+		s.answer(id, result, failure, nil)
+	}()
+}
+
+// answer writes a request's final frame. It calls first, if any, just before the write.
+func (s *Server) answer(id string, result any, failure *opError, first func()) {
+	message := final{ID: id, Type: "final", OK: failure == nil, Result: result, Error: failure}
+	if err := s.out.sendAfter(message, first); err != nil {
+		log.Printf("request %q: the answer was not sent: %v", id, err)
+	}
 }
 
 // inTurn waits for one of the places of the requests that run, and then does the request.
@@ -281,7 +332,7 @@ func (s *Server) inTurn(ctx context.Context, head header, frame []byte) (any, *o
 func (s *Server) perform(ctx context.Context, head header, frame []byte) (result any, failure *opError) {
 	defer func() {
 		if panicked := recover(); panicked != nil {
-			log.Printf("request %q: %v", head.ID, panicked)
+			log.Printf("request %q: %v\n%s", head.ID, panicked, debug.Stack())
 			result, failure = nil, fail("internal", "the executor failed")
 		}
 	}()
