@@ -290,7 +290,10 @@ fn load_identity(path: &Path) -> Result<Secp256k1Identity> {
     file.read_to_string(&mut pem)
         .with_context(|| format!("read identity {}", path.display()))?;
     // Split so that the repository's secret scan does not take the marker for a key.
-    if pem.trim_start().starts_with(concat!("-----BEGIN ", "PRIVATE KEY-----")) {
+    if pem
+        .trim_start()
+        .starts_with(concat!("-----BEGIN ", "PRIVATE KEY-----"))
+    {
         let key = k256::SecretKey::from_pkcs8_pem(pem.trim_start())
             .map_err(|error| anyhow!("load identity {}: {error}", path.display()))?;
         return Ok(Secp256k1Identity::from_private_key(key));
@@ -423,19 +426,54 @@ fn arg<'a>(args: &'a [String], name: &str) -> Result<&'a str> {
         .with_context(|| format!("missing argument {name}\n{USAGE}"))
 }
 
+/// Takes only the command's own flags, each once and followed by a value that is no flag, so that a
+/// missing value is never read from the next flag.
+fn check_flags(args: &[String], allowed: &[&str]) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for pair in args.chunks(2) {
+        let name = pair[0].as_str();
+        ensure!(allowed.contains(&name), "unknown argument {name}\n{USAGE}");
+        ensure!(!seen.contains(&name), "{name} is given twice\n{USAGE}");
+        ensure!(
+            pair.get(1).is_some_and(|value| !value.starts_with("--")),
+            "{name} needs a value\n{USAGE}"
+        );
+        seen.push(name);
+    }
+    Ok(())
+}
+
 async fn run(args: &[String]) -> Result<()> {
+    let flags = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
         Some("submit") => {
+            check_flags(flags, &["--data-dir", "--file"])?;
             let data_dir = Path::new(arg(args, "--data-dir")?);
             let id = submit(data_dir, Path::new(arg(args, "--file")?))?;
             println!("queued {id}");
         }
         Some("pending") => {
+            check_flags(flags, &["--data-dir"])?;
             let data_dir = Path::new(arg(args, "--data-dir")?);
             println!("pending={}", pending_files(data_dir)?.len());
         }
-        Some("flush") => println!("{}", flush(args).await),
-        Some("verify") => verify(args).await?,
+        Some("flush") => {
+            check_flags(flags, &["--data-dir", "--url", "--canister", "--identity"])?;
+            println!("{}", flush(args).await);
+        }
+        Some("verify") => {
+            check_flags(
+                flags,
+                &[
+                    "--url",
+                    "--canister",
+                    "--identity",
+                    "--index",
+                    "--findings-hash",
+                ],
+            )?;
+            verify(args).await?;
+        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
@@ -504,6 +542,21 @@ mod tests {
 
     fn args(line: &[&str]) -> Vec<String> {
         line.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_command_takes_only_its_flags_each_once_with_a_value() {
+        let dir = TempDir::new("flags");
+        let data = dir.0.to_str().unwrap();
+        for line in [
+            &["pending", "--data-dir"][..],
+            &["pending", "--data-dir", "--url"],
+            &["pending", "--data-dir", data, "--data-dir", data],
+            &["pending", "--data-dir", data, "--url", "http://127.0.0.1"],
+        ] {
+            assert!(run(&args(line)).await.is_err(), "{line:?}");
+        }
+        run(&args(&["pending", "--data-dir", data])).await.unwrap();
     }
 
     #[test]
@@ -665,10 +718,18 @@ mod tests {
         // Throwaway keys made here, so that no key sits in the source: both forms load.
         let key = k256::SecretKey::from_slice(&[1; 32]).unwrap();
         let chmod = |mode| fs::set_permissions(&pem, fs::Permissions::from_mode(mode)).unwrap();
-        fs::write(&pem, key.to_sec1_pem(Default::default()).unwrap().as_bytes()).unwrap();
+        fs::write(
+            &pem,
+            key.to_sec1_pem(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
         chmod(0o600);
         load_identity(&pem).unwrap();
-        fs::write(&pem, key.to_pkcs8_pem(Default::default()).unwrap().as_bytes()).unwrap();
+        fs::write(
+            &pem,
+            key.to_pkcs8_pem(Default::default()).unwrap().as_bytes(),
+        )
+        .unwrap();
         load_identity(&pem).unwrap();
         for mode in [0o640, 0o604, 0o620] {
             chmod(mode);
