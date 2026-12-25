@@ -29,7 +29,7 @@ defmodule Wanda.SessionTest.Executor do
   @behaviour Wanda.Executor
 
   @impl true
-  def run(call, _emit, opts) do
+  def run(call, emit, opts) do
     Agent.update(opts[:runs], &[call | &1])
 
     # What the journal held when the call started.
@@ -51,9 +51,60 @@ defmodule Wanda.SessionTest.Executor do
       :big ->
         {:ok, String.duplicate("x", 20_000)}
 
+      :crash ->
+        raise "the executor broke"
+
+      :emit ->
+        send(opts[:report], {:running, self(), call})
+        receive do: (:go -> :ok)
+        emit.("chunk")
+        send(opts[:report], :emitted)
+        {:ok, "written"}
+
       _run ->
         {:ok, "written"}
     end
+  end
+end
+
+defmodule Wanda.SessionTest.SlowContext do
+  @moduledoc "An executor whose `context/3` waits for the test."
+  @behaviour Wanda.Executor
+
+  @impl true
+  def context(_call, _messages, test) do
+    send(test, {:context, self()})
+    receive do: (:go -> :seen)
+  end
+
+  @impl true
+  def run(call, _emit, _opts), do: {:ok, Atom.to_string(call.context)}
+end
+
+defmodule Wanda.SessionTest.BrokenContext do
+  @moduledoc "An executor whose `context/3` raises."
+  @behaviour Wanda.Executor
+
+  @impl true
+  def context(_call, _messages, _opts), do: raise("the context broke")
+
+  @impl true
+  def run(_call, _emit, test) do
+    send(test, :ran)
+    {:ok, "written"}
+  end
+end
+
+defmodule Wanda.SessionTest.Questioner do
+  @moduledoc false
+  @behaviour Wanda.Questioner
+
+  @impl true
+  def ask(_question, :crash), do: raise("the questioner broke")
+
+  def ask(_question, {:wait, test}) do
+    send(test, :question)
+    Process.sleep(:infinity)
   end
 end
 
@@ -70,6 +121,11 @@ defmodule Wanda.SessionTest.Approve do
   @behaviour Wanda.Approver
 
   @impl true
+  def approve?(_call, {:wait, test}) do
+    send(test, :approval)
+    Process.sleep(:infinity)
+  end
+
   def approve?(_call, answer), do: answer
 end
 
@@ -80,8 +136,17 @@ defmodule Wanda.SessionTest do
   """
   use ExUnit.Case, async: true
 
-  alias Wanda.{Core, Host, Journal}
-  alias Wanda.SessionTest.{Approve, Executor, Provider, Rewrite}
+  alias Wanda.{Clarify, Core, Host, Journal, Lease}
+
+  alias Wanda.SessionTest.{
+    Approve,
+    BrokenContext,
+    Executor,
+    Provider,
+    Questioner,
+    Rewrite,
+    SlowContext
+  }
 
   @moduletag timeout: 280_000
   # The reports of the processes that the tests kill are shown only when a test fails.
@@ -131,6 +196,31 @@ defmodule Wanda.SessionTest do
     Supervisor.stop(pid)
   catch
     :exit, _already -> :ok
+  end
+
+  test "a warden busy loading its session is waited for, not given up on", context do
+    {host, _pid} = host(context)
+    assert input(host, "a") == :ok
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+    # As a warden stands while Session.start_link reads a long journal.
+    :ok = :sys.suspend(warden)
+    waiting = Task.async(fn -> input(host, "b") end)
+    # The call has reached the warden, so the pause below is spent waiting on it.
+    eventually(fn -> Process.info(warden, :message_queue_len) != {:message_queue_len, 0} end)
+    Process.sleep(6_000)
+    :ok = :sys.resume(warden)
+    assert Task.await(waiting, 30_000) == :ok
+  end
+
+  test "a revive whose warden dies with it in hand says so", context do
+    {host, _pid} = host(context)
+    assert input(host, "a") == :ok
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+    :ok = :sys.suspend(warden)
+    reviving = Task.async(fn -> Host.revive(host, @session) end)
+    eventually(fn -> Process.info(warden, :message_queue_len) != {:message_queue_len, 0} end)
+    Process.exit(warden, :kill)
+    assert Task.await(reviving) == {:error, :interrupted}
   end
 
   defp input(host, id, lane \\ :steering),
@@ -385,13 +475,40 @@ defmodule Wanda.SessionTest do
 
     :ok = Host.suspend(host, @session)
     :ok = input(host, "u2")
+    # A later input with a queued id takes its place.
+    other = %{id: "u2", lane: :steering, source: :operator, content: "other"}
+    assert Host.input(host, @session, other) == :ok
     Process.sleep(100)
-    assert {:ok, %{turn: nil, queue: [%{"id" => "u2"}]}} = Host.status(host, @session)
+
+    assert {:ok, %{turn: nil, queue: [%{"id" => "u2", "content" => "other"}]}} =
+             Host.status(host, @session)
 
     :ok = Host.resume(host, @session)
     settled(host)
     assert length(runs(context)) == 2
     assert_sound(context)
+  end
+
+  test "a retry of an input that the open turn took before a crash is dropped", context do
+    dir = Path.join(context.root, @session)
+    File.mkdir_p!(dir)
+    {:ok, lease} = Lease.acquire(dir)
+    {:ok, journal, _commits} = Journal.open(dir, lease)
+    row = %{"id" => "u1", "lane" => "steering", "source" => "operator"}
+
+    entries = [
+      Map.merge(row, %{"kind" => "accepted", "content" => "do u1"}),
+      %{"kind" => "turn_started", "run_id" => "s1.1"},
+      Map.put(row, "kind", "input")
+    ]
+
+    {:ok, journal, _commit} = Journal.commit(journal, entries)
+    Journal.close(journal)
+    Lease.release(lease)
+
+    {host, _pid} = host(context, provider: {Provider, block: true})
+    assert input(host, "u1") == :ok
+    assert length(of_kind(context, "accepted")) == 1
   end
 
   test "a hook's rewrite is what is journalled and run", context do
@@ -510,6 +627,311 @@ defmodule Wanda.SessionTest do
     assert input(host, "u1") == :ok
     settled(host)
     assert_sound(context)
+  end
+
+  test "a retry of an input that a turn took is not delivered again", context do
+    {host, _pid} = host(context)
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert input(host, "u1") == :ok
+    Process.sleep(100)
+    settled(host)
+    assert length(of_kind(context, "accepted")) == 1
+    assert length(runs(context)) == 1
+  end
+
+  test "revive makes no session, and a suspend or resume that changes nothing writes nothing",
+       context do
+    {host, _pid} = host(context)
+    assert Host.revive(host, "nobody") == {:error, :unknown_session}
+    refute File.exists?(Path.join(context.root, "nobody"))
+
+    :ok = input(host, "u1")
+    settled(host)
+    :ok = Host.resume(host, @session)
+    :ok = Host.suspend(host, @session)
+    :ok = Host.suspend(host, @session)
+    assert of_kind(context, "resumed") == []
+    assert length(of_kind(context, "suspended")) == 1
+  end
+
+  test "a model that never answers is given up on", context do
+    {host, _pid} =
+      host(context, provider: {Provider, block: true}, timeouts: %{model: 100})
+
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "provider_failed"}], of_kind(context, "turn_ended"))
+    end)
+  end
+
+  test "a call that never returns is killed and may have had effects", context do
+    {host, _pid} =
+      host(context,
+        executor: {Executor, runs: context.runs, mode: :block, report: self()},
+        timeouts: %{tool: 200}
+      )
+
+    :ok = input(host, "u1")
+    assert_receive {:running, task, _call}, 30_000
+    monitor = Process.monitor(task)
+    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, 30_000
+    settled(host)
+
+    assert [%{"ok" => false, "content" => content}] = of_kind(context, "outcome")
+    assert content == "the call did not finish in time, and may have had effects"
+    assert_sound(context)
+  end
+
+  test "an approval that is never answered is a refusal", context do
+    {host, _pid} =
+      host(context,
+        tools: tools(%{"decision" => "ask"}),
+        approver: {Approve, {:wait, self()}},
+        timeouts: %{approval: 100}
+      )
+
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"status" => "not_executed"}] = of_kind(context, "result")
+    assert runs(context) == []
+  end
+
+  test "plan mode refuses an approval that is open", context do
+    {host, _pid} =
+      host(context, tools: tools(%{"decision" => "ask"}), approver: {Approve, {:wait, self()}})
+
+    :ok = input(host, "u1")
+    assert_receive :approval, 30_000
+    :ok = Host.mode(host, @session, :plan)
+    settled(host)
+
+    assert [%{"status" => "not_executed"}] = of_kind(context, "result")
+    assert runs(context) == []
+  end
+
+  test "only a tool that may write is said to have had effects when it crashes", context do
+    for {tool, content} <- [
+          {"write", "the executor failed, and the call may have had effects"},
+          {"wait", "the tool failed"}
+        ] do
+      root = Path.join(context.root, tool)
+      {:ok, runs} = Agent.start_link(fn -> [] end)
+      context = %{context | root: root, runs: runs}
+
+      {host, pid} =
+        host(context,
+          provider: {Provider, tool: tool},
+          executor: {Executor, runs: runs, mode: :crash}
+        )
+
+      :ok = input(host, "u1")
+      settled(host)
+      assert [%{"ok" => false, "content" => ^content}] = of_kind(context, "outcome")
+      stop(pid)
+    end
+  end
+
+  defp clarifying(context, questioner) do
+    host(context,
+      tools: [Clarify.declaration()],
+      provider: {Provider, calls: [%{name: "clarify", args: %{"question" => "which?"}}]},
+      questioner: {Questioner, questioner}
+    )
+  end
+
+  test "a questioner that crashes is not reported as the executor", context do
+    {host, _pid} = clarifying(context, :crash)
+    :ok = input(host, "u1")
+    settled(host)
+
+    assert [%{"ok" => false, "content" => "the question could not be put to the operator"}] =
+             of_kind(context, "outcome")
+  end
+
+  test "a new message sets an open question aside", context do
+    {host, _pid} = clarifying(context, {:wait, self()})
+    :ok = input(host, "u1")
+    assert_receive :question, 30_000
+    :ok = input(host, "s1", :steering)
+
+    eventually(fn ->
+      match?(
+        [%{"content" => "set aside: a new message arrived before an answer"} | _],
+        of_kind(context, "outcome")
+      )
+    end)
+  end
+
+  test "a task that emits output waits for the session to take it", context do
+    {host, _pid} =
+      host(context, executor: {Executor, runs: context.runs, mode: :emit, report: self()})
+
+    :ok = Host.subscribe(host, @session)
+    :ok = input(host, "u1")
+    assert_receive {:running, task, _call}, 30_000
+    {:links, [session | _]} = Process.info(task, :links)
+
+    :sys.suspend(session)
+    send(task, :go)
+    refute_receive :emitted, 200
+    :sys.resume(session)
+
+    assert_receive :emitted, 30_000
+    assert_receive {:wanda, @session, {:output, _id, "chunk"}}, 30_000
+    settled(host)
+  end
+
+  test "a slow context does not block the session", context do
+    {host, _pid} = host(context, executor: {SlowContext, self()})
+    :ok = input(host, "u1")
+    assert_receive {:context, task}, 30_000
+
+    assert Host.suspend(host, @session) == :ok
+    send(task, :go)
+
+    eventually(fn ->
+      match?([%{"content" => "seen"}], of_kind(context, "outcome"))
+    end)
+  end
+
+  test "a call whose context cannot be built did not run", context do
+    {host, _pid} = host(context, executor: {BrokenContext, self()})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        :ok = input(host, "u1")
+        settled(host)
+      end)
+
+    assert log =~ "the context of a call failed: RuntimeError"
+
+    content = "the context of the call could not be built, so it did not run"
+    assert [%{"ok" => false, "content" => ^content}] = of_kind(context, "outcome")
+    refute_received :ran
+  end
+
+  test "a core that cannot be started ends the turn and gives nothing up", context do
+    File.mkdir_p!(context.root)
+    core = Path.join(context.root, "not-a-program")
+    File.write!(core, "")
+    File.chmod!(core, 0o755)
+    {host, _pid} = host(context, core: {core, []})
+    # It can no longer be run, after the host has started with it.
+    File.chmod!(core, 0o644)
+
+    :ok = input(host, "u1")
+
+    eventually(fn ->
+      match?([%{"reason" => "incomplete_response"}], of_kind(context, "turn_ended"))
+    end)
+
+    assert length(of_kind(context, "busy")) == 1
+    assert {:ok, %{gave_up: false, queue: [%{"id" => "u1"}]}} = Host.status(host, @session)
+  end
+
+  test "options that no session could run with are refused at start", context do
+    tree = Path.join(context.root, "tree")
+    File.mkdir_p!(tree)
+    File.ln_s!(tree, Path.join(context.root, "link"))
+    guest = {Wanda.Executor.Guest, guest: :none}
+    inside = {Wanda.Policy.JsonFile, Path.join(context.root, "link/policy.json")}
+
+    # Kernel path is tree/policy.json (link -> tree/sub, then ".."), though the
+    # lexical path x/policy.json looks outside the tree.
+    File.mkdir_p!(Path.join(tree, "sub"))
+    File.mkdir_p!(Path.join(context.root, "x"))
+    File.ln_s!(Path.join(tree, "sub"), Path.join(context.root, "x/link"))
+    via_dotdot = {Wanda.Policy.JsonFile, Path.join(context.root, "x/link/../policy.json")}
+    # Same, through a relative symlink target containing "..".
+    File.ln_s!("../tree/sub", Path.join(context.root, "x/link_rel"))
+    via_rel_dotdot = {Wanda.Policy.JsonFile, Path.join(context.root, "x/link_rel/../policy.json")}
+    # A link inside the tree leads out again, so the tools could point it elsewhere.
+    File.mkdir_p!(Path.join(context.root, "safe"))
+    File.ln_s!(Path.join(context.root, "safe"), Path.join(tree, "out"))
+    File.ln_s!(Path.join(tree, "out"), Path.join(context.root, "via"))
+    through_tree = {Wanda.Policy.JsonFile, Path.join(context.root, "via/policy.json")}
+
+    # A directory in the tree that `..` leads out of: the tools could put a link in its place.
+    via_tree_dir = {Wanda.Policy.JsonFile, Path.join(tree, "sub/../../policy.json")}
+
+    File.write!(Path.join(tree, "core"), "")
+    File.chmod!(Path.join(tree, "core"), 0o755)
+    not_runnable = Path.join(context.root, "not-runnable")
+    File.write!(not_runnable, "")
+    core_inside = {Path.join(context.root, "link/core"), []}
+    # As under QEMU, where the core is an argument.
+    core_argument = {Path.expand("core/main/wanda_core"), [Path.join(tree, "core")]}
+    qemu = Path.join(context.root, "qemu-x86_64")
+    File.write!(qemu, "")
+    File.chmod!(qemu, 0o755)
+    no_core_behind = {qemu, ["-cpu", "max", "/nonexistent/wanda_core"]}
+    core_behind_not_runnable = {qemu, ["-cpu", "max", not_runnable]}
+    loop = Path.join(context.root, "loop")
+    File.ln_s!(loop, loop)
+    looped = {Wanda.Policy.JsonFile, Path.join(loop, "policy.json")}
+
+    assert %{restart: :temporary} = Wanda.Session.child_spec([])
+
+    # One more than the core takes in a list.
+    too_many = for n <- 1..257, do: %{"name" => "t#{n}", "class" => "read"}
+
+    for {opts, message} <- [
+          {[tools: too_many], ~r/at most 256/},
+          {[tools: tools(%{"required" => List.duplicate("a", 257)})], ~r/not a tool/},
+          {[max_failure: 1], ~r/unknown options/},
+          {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
+          {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
+          {[core: {nil, []}], ~r/qemu/},
+          {[core: no_core_behind], ~r/no core behind/},
+          {[core: {not_runnable, []}], ~r/no core at .* that can be run/},
+          {[core: core_behind_not_runnable], ~r/no core behind/},
+          {[work_tree: :tree], ~r/work_tree must be a path/},
+          {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
+          {[tools: [%{"name" => "x"}]], ~r/not a tool/},
+          {[timeouts: %{models: 1}], ~r/not a timeout/},
+          {[timeouts: %{model: 0}], ~r/not a timeout/},
+          {[timeouts: %{model: "soon"}], ~r/not a timeout/},
+          {[policy: inside, work_tree: tree], ~r/inside the work tree/},
+          {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
+          {[policy: via_rel_dotdot, work_tree: tree], ~r/inside the work tree/},
+          {[policy: through_tree, work_tree: tree], ~r/inside the work tree/},
+          {[policy: via_tree_dir, work_tree: tree], ~r/inside the work tree/},
+          {[policy: inside, work_tree: nil], ~r/work_tree must be a path/},
+          {[policy: inside, executor: guest], ~r/give work_tree/},
+          {[core: core_inside, work_tree: tree], ~r/the core .* inside the work tree/},
+          {[core: core_argument, work_tree: tree], ~r/the core .* inside the work tree/},
+          {[policy: looped, work_tree: tree], ~r/too many links/},
+          {[tools: tools() ++ [hd(tools())]], ~r/tools named twice: \["write"\]/}
+        ] do
+      assert_raise ArgumentError, message, fn -> host(context, opts) end
+    end
+
+    assert_raise ArgumentError, ~r/missing options/, fn ->
+      Host.start_link(name: :incomplete, root: context.root)
+    end
+
+    # A tool carrying an extra metadata key is tolerated, as before.
+    {extra_host, extra_pid} = host(context, tools: tools(%{"vendor" => "x"}))
+    assert is_atom(extra_host)
+    stop(extra_pid)
+
+    # Atom keys nested in parameters encode through JSON, so they are accepted.
+    atom_params = %{
+      "required" => ["path"],
+      "parameters" => %{
+        type: "object",
+        properties: %{path: %{"type" => "string"}},
+        required: ["path"]
+      }
+    }
+
+    {atom_host, atom_pid} = host(context, tools: tools(atom_params))
+    assert is_atom(atom_host)
+    stop(atom_pid)
   end
 
   test "what the host cannot take is refused before it is journalled", context do

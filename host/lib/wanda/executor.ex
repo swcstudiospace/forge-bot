@@ -18,8 +18,8 @@ defmodule Wanda.Executor do
 
   @doc """
   What one call needs from the model's context, which is oldest first and ends with the reply that
-  asked for the call. It runs in the session before the call does, and what it gives is the call's
-  `:context`. It must only read.
+  asked for the call. It runs in the call's task before `run/3`, and what it gives is the call's
+  `:context`. It must only read. If it fails, the call fails and `run/3` is not called.
   """
   @callback context(call :: map(), messages :: [map()], opts :: term()) :: term()
 
