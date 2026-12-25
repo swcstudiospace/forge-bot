@@ -70,6 +70,22 @@ defmodule Wanda.JournalTest do
     assert File.read!(file) == damaged
   end
 
+  test "a damaged length does not take the later commits with it", context do
+    context |> written(3) |> Journal.close()
+    file = Journal.path(context.dir)
+    <<_length::32, rest::binary>> = bytes = File.read!(file)
+
+    # A length that reaches past the end of the file, and one that reaches exactly to it.
+    for length <- [byte_size(bytes), byte_size(bytes) - 8] do
+      damaged = <<length::32>> <> rest
+      File.write!(file, damaged)
+
+      assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+      assert Journal.read(context.dir) == {:error, :corrupt}
+      assert File.read!(file) == damaged
+    end
+  end
+
   test "a journal whose commits do not follow each other is refused", context do
     context |> written(2) |> Journal.close()
     file = Journal.path(context.dir)
