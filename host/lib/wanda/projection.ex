@@ -9,9 +9,16 @@ defmodule Wanda.Projection do
 
   alias Wanda.Journal
 
+  require Logger
+
+  # The kinds of entry that this version reads.
+  @kinds ~w(accepted turn_started input assistant started outcome result note turn_ended busy rest
+            stable gave_up revived mode suspended resumed)
+
   defstruct queue: [],
             turn: nil,
             turns: 0,
+            admitted: MapSet.new(),
             messages: [],
             held: false,
             mode: "work",
@@ -39,6 +46,7 @@ defmodule Wanda.Projection do
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
+          admitted: MapSet.t(String.t()),
           messages: [map()],
           held: boolean(),
           mode: String.t(),
@@ -63,7 +71,10 @@ defmodule Wanda.Projection do
   def load(commits) do
     {:ok, build(commits)}
   rescue
-    _no_session -> {:error, :corrupt}
+    # Only the kind of the error is logged: its message can hold what the session holds.
+    error ->
+      Logger.error("a journal does not add up to a session: #{inspect(error.__struct__)}")
+      {:error, :corrupt}
   end
 
   @spec apply_commit(t(), Journal.commit()) :: t()
@@ -177,6 +188,7 @@ defmodule Wanda.Projection do
     %{
       state
       | queue: without(state.queue, id),
+        admitted: MapSet.put(state.admitted, id),
         messages: [message | state.messages],
         turn: %{state.turn | last: :input}
     }
@@ -246,6 +258,10 @@ defmodule Wanda.Projection do
 
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
+
+  # A kind that this version does not know, such as one a newer host wrote before it was rolled
+  # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.
+  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end

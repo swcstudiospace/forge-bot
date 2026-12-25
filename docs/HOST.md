@@ -14,14 +14,30 @@ Wanda.Host (rest_for_one)
 └── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is. A provider or an executor that emits waits until the session has taken what it emitted.
+
+## Options
+
+`Wanda.Host.start_link/1` raises for an unknown or missing option, for a tool that the core would refuse, for a `work_tree` that is not a path, and for a core that is not there or is not executable (including a machine without AVX2 and without `qemu-x86_64`).
+
+Each task has a time limit, set by `timeouts`. One that runs out is killed and counts as failed.
+
+| Task | Default | When it runs out |
+|---|---|---|
+| `model` | 10 minutes | The turn ends `provider_failed` |
+| `tool` | 30 minutes | The call failed and may have had effects |
+| `hook` | 1 minute | The hook says stop |
+| `approval` | 24 hours | The call is refused |
+| `question` | 24 hours | The model is told that no answer came |
+
+A tool's own limits, such as those of a command in the guest, are shorter than the `tool` limit and are the ones meant to apply.
 
 ## Policy, plan mode and questions
 
 What a call may do is decided by the core ([PROTOCOL.md](PROTOCOL.md#the-policy)). The host gives it three things as each turn opens.
 
 - **The declarations.** Each tool declares its effect class and may declare a decision.
-- **The operator's rules** (`policy`, a `Wanda.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Wanda.Policy.JsonFile` reads them from a file, named by an absolute path. When they cannot be read, within 2 s, every tool is denied for that turn.
+- **The operator's rules** (`policy`, a `Wanda.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Wanda.Policy.JsonFile` reads them from a file, named by an absolute path, which must be outside the tree that the tools can change: give that tree as `work_tree`, and a policy file inside it is refused at start, as is a core binary inside it. With the guest executor on this machine (`guest`), `work_tree` is required. When they cannot be read, within 2 s, every tool is denied for that turn.
 - **The mode.** `Wanda.Host.mode/3` puts a session in plan mode or takes it out. The change is journalled before it holds, so it outlives a restart. It holds at once for every call that has not started, and an approval that is open when plan mode starts is refused. A call or a background job that is already running is not ended.
 
 `clarify` (`Wanda.Clarify`) is the host's own tool: the model puts a question, the configured `Wanda.Questioner` answers it, and the executor never sees it. It is a pure wait, so a new message from the operator sets it aside. A question is not a permission, and an answer allows nothing. With no questioner, the model is told that no one is there.
@@ -43,7 +59,7 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 | `gave_up`, `revived`, `suspended`, `resumed` | |
 | `mode` | The operator changes the mode, before the core is told |
 
-The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). `parent` is kept so that the log can become a tree when branching is built.
+The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). A `kind` that the fold does not know, as after a rollback to an older host, is ignored. An input whose id a turn has already taken is answered `:ok` and dropped, so a caller that got `interrupted` can send it again. `parent` is kept so that the log can become a tree when branching is built.
 
 ## One writer
 
@@ -58,16 +74,21 @@ A session holds a lease: a file `lease.<epoch>`, made with a hard link so that o
 | `assistant` with calls that have no result | Reports them in `unfinished`, then asks the model |
 | `assistant` without calls, or `note`, or a successful tool that ends the turn | Ends the turn |
 
+Hooks and approvals are not journalled before they run. After a crash they are run again, so a hook with a side effect can have it twice, and an operator can be asked to approve the same call twice.
+
 A call that started is never run again. It is reported `unknown`, or `ok` or `failed` if its outcome was journalled. A call that had not started is reported `skipped`.
 
 ## Restarts
 
-A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Wanda.Host.revive/2` does. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused.
+A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Wanda.Host.revive/2` does. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused, and a session that was never made is `unknown_session`.
+
+If no core can be started as a turn opens, the turn ends `incomplete_response` and the queue waits for the next input; this is not counted towards giving the session up. A turn that has calls without a result is retried instead, since only a core can settle them.
 
 At boot, only a journal that shows unfinished work from the last 24 hours starts its session, one at a time.
 
 ## What this does not do
 
+- A step of the core is not preempted: while one runs, for at most 30 s, requests to the session wait.
 - The repeat, cut and nudge counts of a turn start again when it is taken up.
 - A turn that is taken up at its limit of model calls may make one more request.
 - Model deltas go from the provider to the subscribers and do not pass through the core.
