@@ -1,0 +1,17 @@
+# W1 — Phase 0 local replica spike
+
+Programme: Forge × ICP — Verdict Attestation + Cognitive Nexus.
+Spec: `~/workspace/forge-icp-design/DESIGN-NOTE.md` (Muse VM), decisions D1–D5.
+
+Realm gate: muse-ssh binding PROVEN for this workspace 2026-12-24 (receipt in
+the sota-realm-bound evidence set, Forge-binding-receipt-2026-12-24). The
+provisioner ran `realm up` because the sandbox was `unbound` (self-report,
+SPE-48130 rule).
+
+Exit proof required: canister answers on a local replica on Texas, verification
+drill on three sample verdicts receipted, cargo tests green.
+
+Components live under `attestation/` in this repo (branch
+`feat/forge-icp-attestation-spike`): canister crate, outbox client, candid
+interface, build script. Toolchain: icp-cli 1.11.0 (checksum-verified install
+in `~/bin` on Texas), Rust 1.100.1, wasm32-unknown-unknown.

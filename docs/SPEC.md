@@ -68,7 +68,7 @@ Rattle emits x86-64-v3 code. On a host whose CPU has no AVX2 a Rattle binary can
 The core is a deterministic function: **events in, effects out**. Given the same snapshot and event sequence it produces the same effects, which is what makes replay and testing possible.
 
 - **Transport:** Erlang port over stdio, 4-byte big-endian length prefix (`packet: 4`), one JSON object per frame, at most 1 MiB. Larger content goes by reference to a spill file.
-- **Envelope:** `{v, seq, type, run_id, body}`. `v` is checked on the first frame; an unknown version ends the process with a reason.
+- **Envelope:** `{v, seq, type, run_id, body}`. `v` is checked on every frame; an unknown version ends the process with a reason.
 - **NIFs are not used.** A fault in native code would take down the whole BEAM.
 
 | Events (host to core) | Effects (core to host) |
@@ -84,7 +84,7 @@ The core is a deterministic function: **events in, effects out**. Given the same
 
 **Turn end reasons** are a closed enum: `text_response` (the only one that counts as completed), `interrupted`, `stopped_by_hook`, `budget_exhausted`, `iteration_limit`, `output_limit`, `incomplete_response`, `policy_refused`, `approval_refused`, `provider_failed`, `goal_completed`, `goal_paused`, `goal_budget_exhausted`, `goal_stale`.
 
-The JSON parser is total: every input gives a value or an error, never a panic. It is the first property to prove.
+The JSON parser is total: every input gives a value or an error, never a panic. Building it proves that. Whether it accepts exactly the right inputs is tested, not proved.
 
 ## 5. The turn loop
 
@@ -102,7 +102,7 @@ The JSON parser is total: every input gives a value or an error, never a panic. 
 
 ### 5.2 Invariants
 
-Each gets a conformance test; the pure ones are proof targets.
+Each gets a conformance test. None of them is proved: the proofs show only that the core does not panic and that each of its functions ends (section 14).
 
 1. Every tool call has exactly one result row, in call order, including calls that were skipped, denied, cancelled or truncated.
 2. "Not executed" and "failed" are different states. A call that started and was cut is marked "may have had effects".
@@ -111,10 +111,10 @@ Each gets a conformance test; the pure ones are proof targets.
 5. The assistant call row is durable **before** the first tool starts.
 6. An assistant call row is never separated from its results, by compaction or anything else.
 7. A turn never ends on a tool row.
-8. Arguments are validated against the schema after any hook rewrote them; history, approval and execution see the same arguments.
+8. Arguments are validated after any hook rewrote them; history, approval and execution see the same arguments. The core's validation is a presence check: an object with every name the tool requires. Types and ranges are checked by the executor, so an operator can be asked about a call that it then refuses.
 9. Queued steering never kills a tool that has side effects; only pure waits are interruptible.
 10. A message leaves its queue only when it is admitted. An abort strands no input.
-11. A closed or slow event consumer never aborts a run.
+11. A closed or slow event consumer never aborts a run. The transcript checks the core's half, that nothing waits for an answer to an event. The host's half has no test.
 12. A recovered call of unknown outcome is reported as unknown and never replayed automatically.
 
 ### 5.3 Input lanes
@@ -122,7 +122,7 @@ Each gets a conformance test; the pure ones are proof targets.
 | Lane | Delivered | Effect |
 |---|---|---|
 | Steering | Next batch boundary | Ends interruptible waits |
-| Aside | Step boundary | Ends interruptible waits; may drop itself if stale |
+| Aside | Step boundary | Ends interruptible waits. Meant to drop itself if stale; today the core treats it exactly as steering and drops nothing |
 | Follow-up | When the agent would stop | None |
 | Continuation | After follow-up | Produced by goals and autonomy |
 
@@ -217,9 +217,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 - **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
-- **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
-- **Work tree:** one per session, snapshottable, discarded on request.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, fails a write to `memory.max`, does not enforce a process limit, has no `/proc/net`, and lacks some system calls. Limit resources at the virtual machine. The guest job sets no hard CPU limit, so a guest has one virtual CPU, which bounds it whatever its kernel enforces.
+- **Network:** guests have none by default. The host drives them over exec (`nomad alloc exec`, [GUESTS.md](GUESTS.md)). A task that needs network gets an isolated per-guest network and an allow-list.
+- **Work tree:** one per session, snapshottable, discarded on request. Snapshots are not built yet.
 
 ### 11.1 Executor protocol v1
 
@@ -293,7 +293,7 @@ Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small
 - **Bazel 9 (bzlmod)** builds the Rattle core, the executor and images. The Phoenix release is one sealed `mix release` action with vendored dependencies; finer-grained Elixir rules are trialled on a small app first.
 - **Pinned everything:** toolchains, sources, images by digest, a committed lockfile.
 - **Tests:** conformance transcripts run against the core with a scripted model; parity transcripts against Omega Prime's live loop with its external engine routing off; property and fuzz tests for the parser, edit matcher and protocol; fault injection (kill the core, host or guest at each journal boundary).
-- **Proofs:** JSON parser totality, call/result pairing, batch planning, path containment in the edit matcher. Unproved builds are labelled as such.
+- **Proofs:** proved today is totality (no panic, every function ends) of the parser and protocol, the turn loop and the edit check. Call/result pairing, batch planning and path containment in the edit matcher are targets, checked only by tests. Unproved builds are labelled as such.
 - **Merge rule:** work on a branch, open a pull request, merge to `main` only with every check green and a Muse review score of 5 out of 5. The score never replaces the tests.
 - **Supply chain:** dependency licence check, secret scan, SBOM and build provenance.
 

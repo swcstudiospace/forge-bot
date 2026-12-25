@@ -1,13 +1,11 @@
 # Origin: wanda
 name: CI
 
-# The Bazel job runs the pull request's own code. What contains it is partly outside this file:
+# The jobs run the pull request's own code. What contains it is partly outside this file:
 # - A fork pull request from any outside contributor waits for a maintainer's approval
 #   (repository Actions settings, approval policy "all_external_contributors").
 # - The job token can only read (`permissions` below) and checkout does not keep it.
-# - The machine must be thrown away after the job. A GitHub-hosted runner is; a self-hosted pool
-#   has to be set up that way, and no step here can prove it, as a pull request can edit this file.
-# - CI_RUNNER moves jobs to another pool, so only organisation owners should be able to set it.
+# - Every job runs on a GitHub-hosted runner, a new VM that is deleted afterwards.
 
 on:
   pull_request:
@@ -25,27 +23,29 @@ concurrency:
 
 jobs:
   plan:
-    # Branch protection requires this check by name, so it fails unless both other jobs succeeded.
+    # Branch protection requires this check by name, so it fails unless every other job succeeded.
     # `always()`, because a skipped required check counts as passed.
     name: Plan check
-    needs: [checks, bazel]
+    needs: [checks, bazel, nexus-host, attestation]
     if: always()
-    # The organisation variable CI_RUNNER names a self-hosted pool while hosted runners are unavailable.
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the plan checks and the Bazel tests
+      - name: Require the plan checks and the tests
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           BAZEL_RESULT: ${{ needs.bazel.result }}
+          HOST_RESULT: ${{ needs.nexus-host.result }}
+          ATTESTATION_RESULT: ${{ needs.attestation.result }}
         run: |
-          echo "plan checks: $CHECKS_RESULT, Bazel tests: $BAZEL_RESULT"
-          test "$CHECKS_RESULT" = success && test "$BAZEL_RESULT" = success
+          echo "plan checks: $CHECKS_RESULT, Bazel: $BAZEL_RESULT, nexus host: $HOST_RESULT, attestation: $ATTESTATION_RESULT"
+          test "$CHECKS_RESULT" = success && test "$BAZEL_RESULT" = success &&
+            test "$HOST_RESULT" = success && test "$ATTESTATION_RESULT" = success
 
   # Apart from Plan check, so that these answer without waiting for Bazel.
   checks:
     name: Plan and provenance
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,14 +84,52 @@ jobs:
       # Tests a change to the gate itself. Last, as it runs the pull request's code.
       - name: Test this change's gate scripts
         run: python3 -I scripts/test_check_provenance.py
+      - name: Test the pilot script and the deploy parsers
+        run: |
+          set -euo pipefail
+          python3 -I -m unittest discover -s nexus-host
+          bash attestation/test-deploy-parsers.sh
+
+  nexus-host:
+    name: Nexus host test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path nexus-host/Cargo.toml
+
+  attestation:
+    # The attestation crates are Cargo projects outside the Bazel build.
+    name: Attestation test
+    # GitHub-hosted: the job runs the pull request's build scripts and tests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+      - run: cargo test --locked -p forge-attestation-canister -p forge-attestation-outbox
+      - run: cargo check --locked --target wasm32-unknown-unknown -p forge-attestation-canister
 
   bazel:
     name: Bazel test
-    # Only the runner pool has the Rattle compiler, so this job runs there whatever CI_RUNNER says.
-    # It runs the pull request's own code: each job gets a new VM that is deleted afterwards, the job
-    # token can only read, and an outside contributor's run waits for a maintainer's approval.
-    runs-on: [self-hosted, ci-pool]
-    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests.
+    # 24.04 has the glibc that the build needs.
+    runs-on: ubuntu-24.04
+    # A fresh runner also proves Rattle's own libraries, which takes far longer than Wanda's tests: a
+    # cold run takes about a quarter of an hour.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,18 +155,11 @@ jobs:
           echo "BAZELISK_VERIFY_SHA256=$BAZEL_SHA256" >> "$GITHUB_ENV"
           echo "BAZELISK_HOME=$RUNNER_TEMP/bazelisk-home" >> "$GITHUB_ENV"
       - run: toolchain/fetch-rattle.sh
-      # Rattle publishes no compiler, so the pool's image holds one for each pinned commit. The commit
-      # is the one that the checked source is at. Without the compiler the job fails, so it never
-      # passes with core/ left out.
+      # The compiler this repository publishes for the pinned commit, checked against its digest. Without
+      # it the job fails, so it never passes with core/ left out.
       - name: Use the Rattle compiler
-        run: |
-          set -euo pipefail
-          compiler="/opt/rattle/$(git -C .rattle rev-parse --verify HEAD)/rattle"
-          if [[ ! -x "$compiler" ]]; then
-            echo "::error::No Rattle compiler at $compiler in this runner's image"
-            exit 1
-          fi
-          toolchain/use-rattle.sh "$compiler"
+        run: toolchain/use-release-rattle.sh
+      # No build cache: Bazel trusts what one holds, and this job runs the pull request's own code.
       - run: toolchain/test.sh --config=ci
       - name: Keep the test logs
         if: failure()

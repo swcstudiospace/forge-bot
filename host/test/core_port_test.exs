@@ -46,6 +46,8 @@ defmodule Wanda.CorePortTest do
 
   test "a program that cannot be started is an error" do
     assert {:error, _reason} = CorePort.open("/nonexistent/wanda_core")
+    # What `Wanda.Core.command/1` gives where QEMU is needed and missing.
+    assert CorePort.open(nil, []) == {:error, :no_qemu}
   end
 
   test "an envelope survives a round trip" do

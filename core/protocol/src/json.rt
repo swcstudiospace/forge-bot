@@ -1,7 +1,8 @@
 // Origin: wanda
 
 //! A JSON parser (RFC 8259) that gives a list of nodes or an error for every input. It takes one
-//! byte at a time and keeps its own stack, so it neither recurses nor indexes.
+//! byte at a time and keeps its own stack, so it neither recurses nor indexes. It is stricter than
+//! the RFC in three ways: nesting is limited, strings are UTF-8 and a lone surrogate is refused.
 
 /// The deepest nesting of arrays and objects that it reads.
 pub const MAX_DEPTH: usize = 64;

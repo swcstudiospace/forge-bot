@@ -70,6 +70,66 @@ defmodule Wanda.LeaseTest do
     assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
   end
 
+  test "a lease of another OS process holds as long as that process lives", %{dir: dir} do
+    port = Port.open({:spawn_executable, "/bin/sleep"}, [:exit_status, args: ["600"]])
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    on_exit(fn -> System.cmd("/bin/sh", ["-c", "kill -9 #{os_pid} 2>/dev/null"]) end)
+
+    File.mkdir_p!(dir)
+    stat = File.read!("/proc/#{os_pid}/stat")
+
+    File.write!(
+      Path.join(dir, "lease.1"),
+      JSON.encode!(%{
+        "os_pid" => Integer.to_string(os_pid),
+        "started" => stat |> String.split(")") |> List.last() |> String.split() |> Enum.at(19),
+        "boot" => String.trim(File.read!("/proc/sys/kernel/random/boot_id")),
+        "process" => "<0.1.0>"
+      })
+    )
+
+    assert Lease.acquire(dir) == {:error, :locked}
+
+    {_output, 0} = System.cmd("/bin/sh", ["-c", "kill -9 #{os_pid}"])
+    assert_receive {^port, {:exit_status, _status}}, 30_000
+
+    assert {:ok, %{epoch: 2}} = Lease.acquire(dir)
+  end
+
+  test "without /proc no lease is given", %{dir: dir} do
+    assert Lease.acquire(dir, Path.join(dir, "no-proc")) == {:error, :no_proc}
+    refute File.exists?(dir)
+  end
+
+  test "directories that are missing are made", %{dir: dir} do
+    nested = Path.join([dir, "sessions", "one"])
+
+    assert {:ok, lease} = Lease.acquire(nested)
+    assert Lease.held?(lease)
+  end
+
+  test "a lease whose directory is gone is not held", %{dir: dir} do
+    {:ok, lease} = Lease.acquire(dir)
+    File.rm_rf!(dir)
+
+    refute Lease.held?(lease)
+  end
+
+  test "a lease stays lost after later holders have removed its file", %{dir: dir} do
+    {:ok, first} = Lease.acquire(dir)
+
+    # Each gives its lease up, so that the next may claim. The files of the first are pruned.
+    Enum.reduce(1..3, first, fn _later, previous ->
+      Lease.release(previous)
+      {:ok, next} = Lease.acquire(dir)
+      next
+    end)
+
+    refute File.exists?(Path.join(dir, "lease.#{first.epoch}"))
+
+    refute Lease.held?(first)
+  end
+
   test "only one of many claimants gets it", %{dir: dir} do
     File.mkdir_p!(dir)
     test = self()

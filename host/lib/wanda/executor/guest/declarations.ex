@@ -3,17 +3,23 @@ defmodule Wanda.Executor.Guest.Declarations do
   @moduledoc """
   The tools as data: what the core needs of each (`name`, `class`, `decision`, `required`,
   `interruptible`) and what a model is told (`description`, `parameters` as a JSON schema).
+
+  `job_kill` is of class `read` although it ends a process: plan mode runs only reads, and a job
+  started before it must still be one the session can end. The guest ends only the session's own.
   """
+
+  @decisions ~w(allow ask deny)
 
   @doc """
   A command and a job ask for approval unless `shell` says otherwise. A change to a file is allowed
   unless `edit` says otherwise: it stays in the work tree, but can change what a command that was
-  approved goes on to do.
+  approved goes on to do. No change under `.git` is made at all. Raises `ArgumentError` for an
+  `edit` or `shell` that is not `allow`, `ask` or `deny`.
   """
   @spec all(keyword()) :: [map()]
   def all(opts) do
-    edit = Keyword.get(opts, :edit, "allow")
-    shell = Keyword.get(opts, :shell, "ask")
+    edit = decision!(opts, :edit, "allow")
+    shell = decision!(opts, :shell, "ask")
 
     [
       tool(
@@ -121,13 +127,24 @@ defmodule Wanda.Executor.Guest.Declarations do
       |> Map.put("interruptible", true),
       tool(
         "job_kill",
-        "execute",
+        "read",
         "allow",
         "Ends a job and everything that it started.",
         %{"job" => text("The job")},
         ["job"]
       )
     ]
+  end
+
+  # A decision that the core cannot read would end every turn that offers the tools.
+  defp decision!(opts, key, default) do
+    case Keyword.get(opts, key, default) do
+      decision when decision in @decisions ->
+        decision
+
+      other ->
+        raise ArgumentError, "#{key} is allow, ask or deny, not #{inspect(other)}"
+    end
   end
 
   defp tool(name, class, decision, description, properties, required) do

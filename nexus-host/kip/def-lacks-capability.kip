@@ -1,0 +1,6 @@
+// Origin: wanda
+DEFINE PREDICATE "lacks_capability" {
+  description: "The subject platform or host does not provide the object capability. Forge x ICP pilot.",
+  subject: {concept_types: ["Topic", "Organization"]},
+  object: {concept_types: ["Topic"]}
+}
