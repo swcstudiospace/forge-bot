@@ -69,6 +69,8 @@ defmodule Wanda.Bridge.Main do
          :ok <- check(File.dir?(tree), "WANDA_BRIDGE_TREE is not a directory"),
          :ok <- apart(tree, state, "WANDA_BRIDGE_STATE"),
          :ok <- apart(tree, listener[:path], "WANDA_BRIDGE_SOCKET"),
+         :ok <- apart(tree, core, "WANDA_BRIDGE_CORE"),
+         :ok <- apart(tree, executor, "WANDA_BRIDGE_EXECUTOR"),
          :ok <- apart(tree, policy, "WANDA_BRIDGE_POLICY") do
       {:ok,
        [

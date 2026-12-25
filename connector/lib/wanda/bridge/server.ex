@@ -41,8 +41,10 @@ defmodule Wanda.Bridge.Server do
       }
 
       bridge = Keyword.fetch!(opts, :bridge)
-      acceptor = spawn_link(fn -> accept(socket, bridge, hello) end)
-      {:ok, %{socket: socket, path: path, acceptor: acceptor}}
+      # One process for each connection, all of which end with this server.
+      {:ok, connections} = Task.Supervisor.start_link()
+      acceptor = spawn_link(fn -> accept(socket, bridge, hello, connections) end)
+      {:ok, %{socket: socket, path: path, acceptor: acceptor, connections: connections}}
     else
       {:error, reason} -> {:stop, {:socket, reason}}
     end
@@ -52,11 +54,15 @@ defmodule Wanda.Bridge.Server do
   def handle_info({:EXIT, pid, reason}, %{acceptor: pid} = state),
     do: {:stop, {:acceptor, reason}, state}
 
+  def handle_info({:EXIT, pid, reason}, %{connections: pid} = state),
+    do: {:stop, {:connections, reason}, state}
+
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
     :gen_tcp.close(state.socket)
+    if Process.alive?(state.connections), do: Supervisor.stop(state.connections)
     # A socket that was handed over is not this system's to remove.
     if state.path, do: File.rm(state.path)
   end
@@ -64,16 +70,30 @@ defmodule Wanda.Bridge.Server do
   # Gives the listening socket, and the path that was made for it, if one was.
   defp socket(nil, opts) do
     path = Keyword.fetch!(opts, :path)
+    # Made where only this user can reach it, and moved into place once its mode is set, so that
+    # nobody can connect while it has the mode that the process gives by default.
+    private = path <> ".new"
+    made = Path.join(private, "s")
 
     with :ok <- unused(path),
-         {:ok, socket} <- listen(ifaddr: {:local, path}),
+         :ok <- private_directory(private),
+         {:ok, socket} <- listen(ifaddr: {:local, made}),
          # Only the owner and the group of the socket's directory may connect.
-         :ok <- File.chmod(path, 0o660),
+         :ok <- File.chmod(made, 0o660),
+         :ok <- File.rename(made, path),
+         :ok <- File.rmdir(private),
          do: {:ok, socket, path}
   end
 
   defp socket(fd, _opts) do
     with {:ok, socket} <- listen([:local, fd: fd]), do: {:ok, socket, nil}
+  end
+
+  defp private_directory(directory) do
+    # What a bridge that was killed may have left. Nothing else in such a directory is removed.
+    _ = File.rm(Path.join(directory, "s"))
+    _ = File.rmdir(directory)
+    with :ok <- File.mkdir(directory), do: File.chmod(directory, 0o700)
   end
 
   # A socket left by a bridge that was killed is removed. Anything else at the path is not ours.
@@ -91,11 +111,11 @@ defmodule Wanda.Bridge.Server do
     do:
       :gen_tcp.listen(0, address ++ [:binary, packet: 4, packet_size: @max_frame, active: false])
 
-  defp accept(socket, bridge, hello) do
+  defp accept(socket, bridge, hello, connections) do
     case :gen_tcp.accept(socket) do
       {:ok, client} ->
-        connection =
-          spawn(fn ->
+        {:ok, connection} =
+          Task.Supervisor.start_child(connections, fn ->
             receive do
               :yours -> serve(client, bridge, hello)
             end
@@ -103,7 +123,7 @@ defmodule Wanda.Bridge.Server do
 
         :ok = :gen_tcp.controlling_process(client, connection)
         send(connection, :yours)
-        accept(socket, bridge, hello)
+        accept(socket, bridge, hello, connections)
 
       {:error, :closed} ->
         :ok
@@ -221,7 +241,9 @@ defmodule Wanda.Bridge.Server do
     JSON.encode_to_iodata!(%{
       "id" => message["id"],
       "ok" => false,
-      "status" => message["status"] || "failed",
+      # A result that was fine and cannot be sent has not reached its reader.
+      "status" =>
+        if(message["status"] == "ok", do: "failed", else: message["status"] || "failed"),
       "content" => why
     })
   end

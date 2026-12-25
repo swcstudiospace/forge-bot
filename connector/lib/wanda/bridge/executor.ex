@@ -53,6 +53,8 @@ defmodule Wanda.Bridge.Executor do
 
   def run(call, emit, opts), do: Tools.run(call, emit, opts)
 
+  # A hard link needs no check: the guest writes a new file and renames it into place, which leaves
+  # what the other name holds as it was.
   defp fenced?(tree, parts),
     do:
       ".git" in parts or

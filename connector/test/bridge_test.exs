@@ -208,6 +208,45 @@ defmodule Wanda.BridgeTest do
 
     refute exists?(context, ".git/config")
     assert %{"ok" => true} = call(bridge, "write", %{"path" => "a", "content" => "x"})
+
+    # A write through another hard link leaves what Git reads as it was.
+    put(context, ".git/hook", "old\n")
+    File.ln!(Path.join(context.tree, ".git/hook"), Path.join(context.tree, "h"))
+    assert %{"ok" => true} = call(bridge, "read", %{"path" => "h"})
+    assert %{"ok" => true} = call(bridge, "write", %{"path" => "h", "content" => "new\n"})
+    assert File.read!(Path.join(context.tree, "h")) == "new\n"
+    assert File.read!(Path.join(context.tree, ".git/hook")) == "old\n"
+  end
+
+  test "a call whose caller has gone is stopped, and one that waits is not run", context do
+    bridge = bridge(context, :work)
+    first = spawn(fn -> shell(bridge, "touch started; sleep 60") end)
+    eventually(fn -> exists?(context, "started") end)
+    second = spawn(fn -> shell(bridge, "touch never") end)
+    eventually(fn -> Bridge.status(bridge)["waiting"] == 1 end)
+
+    Process.exit(second, :kill)
+    eventually(fn -> Bridge.status(bridge)["waiting"] == 0 end)
+    Process.exit(first, :kill)
+    eventually(fn -> Bridge.status(bridge)["running"] == nil end)
+
+    assert %{"ok" => true} = shell(bridge, "true")
+    refute exists?(context, "never")
+  end
+
+  test "a server that stops takes its connections with it", context do
+    bridge = bridge(context, :read)
+    path = "/tmp/wanda-stop-#{System.pid()}-#{System.unique_integer([:positive])}"
+    on_exit(fn -> File.rm(path) end)
+
+    start_supervised!({Bridge.Server, bridge: bridge, access: :read, path: path})
+    {:ok, client} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
+    assert {:ok, _hello} = :gen_tcp.recv(client, 0, 5_000)
+    assert File.stat!(path).mode |> Bitwise.band(0o777) == 0o660
+    refute File.exists?(path <> ".new")
+
+    :ok = stop_supervised!(Bridge.Server)
+    assert {:error, :closed} = :gen_tcp.recv(client, 0, 5_000)
   end
 
   test "an input that nobody waits for is not run", context do
@@ -320,6 +359,9 @@ defmodule Wanda.BridgeTest do
     assert %{"ok" => false, "content" => "the arguments are not an object"} =
              call(bridge, "read", "a")
 
+    assert %{"ok" => false, "content" => "the arguments have no JSON form"} =
+             call(bridge, "read", %{"path" => self()})
+
     refute exists?(context, "x")
   end
 
@@ -386,6 +428,8 @@ defmodule Wanda.BridgeTest do
           {"WANDA_BRIDGE_STATE", context.base},
           {"WANDA_BRIDGE_POLICY", Path.join(context.tree, "policy.json")},
           {"WANDA_BRIDGE_SOCKET", Path.join(context.tree, "s")},
+          {"WANDA_BRIDGE_CORE", Path.join(context.tree, "core")},
+          {"WANDA_BRIDGE_EXECUTOR", Path.join(context.tree, "executor")},
           {"WANDA_BRIDGE_ACCESS", "all"},
           {"WANDA_BRIDGE_TREE", "tree"},
           {"WANDA_BRIDGE_TREE", ""}

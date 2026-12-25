@@ -82,11 +82,14 @@ defmodule Wanda.Bridge.Calls do
       not is_map(args) ->
         {:reply, refused("the arguments are not an object"), state}
 
-      too_large?(args) ->
-        {:reply, refused("the arguments are too large"), state}
+      why = unfit(args) ->
+        {:reply, refused(why), state}
 
       true ->
-        call = %{ref: ref, name: name, args: args, from: from, arrived: now()}
+        # A call whose caller has gone is not run, or is stopped.
+        {caller, _tag} = from
+        watch = Process.monitor(caller)
+        call = %{ref: ref, name: name, args: args, from: from, watch: watch, arrived: now()}
         {:noreply, next(%{state | queue: state.queue ++ [call]})}
     end
   end
@@ -104,8 +107,7 @@ defmodule Wanda.Bridge.Calls do
         {:reply, :ok, state}
 
       {cancelled, queue} ->
-        for call <- cancelled,
-            do: GenServer.reply(call.from, refused("cancelled before it ran"))
+        for call <- cancelled, do: answer(call, refused("cancelled before it ran"))
 
         {:reply, :ok, %{state | queue: queue}}
     end
@@ -151,6 +153,18 @@ defmodule Wanda.Bridge.Calls do
     {:noreply, state |> finish(result) |> next()}
   end
 
+  def handle_info(
+        {:DOWN, watch, :process, _caller, _reason},
+        %{current: %{watch: watch} = current} = state
+      ) do
+    state = %{state | current: %{current | cancelled: true}}
+    _ = Host.cancel(state.host, state.session)
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, watch, :process, _caller, _reason}, state),
+    do: {:noreply, %{state | queue: Enum.reject(state.queue, &(&1.watch == watch))}}
+
   # Deltas, output, and the ends of turns that nobody waits for.
   def handle_info(_message, state), do: {:noreply, state}
 
@@ -160,7 +174,7 @@ defmodule Wanda.Bridge.Calls do
 
     # A call that could not finish before its caller stops waiting is not begun.
     if left < min(@least_ms, div(state.call_timeout_ms, 4)) do
-      GenServer.reply(call.from, refused("not run: Wanda was busy with other calls for too long"))
+      answer(call, refused("not run: Wanda was busy with other calls for too long"))
       next(state)
     else
       margin = min(@margin_ms, div(state.call_timeout_ms, 10))
@@ -181,7 +195,7 @@ defmodule Wanda.Bridge.Calls do
     # In place before the input is given: the turn may ask whether it is still wanted.
     current =
       call
-      |> Map.take([:ref, :name, :from])
+      |> Map.take([:ref, :name, :from, :watch])
       |> Map.merge(%{input: input, result: nil, cancelled: false, timer: nil})
 
     state = %{state | seq: state.seq + 1, current: current}
@@ -209,7 +223,7 @@ defmodule Wanda.Bridge.Calls do
   end
 
   defp abandon(state, call, reason) do
-    GenServer.reply(call.from, refused("Wanda could not take the call: #{inspect(reason)}"))
+    answer(call, refused("Wanda could not take the call: #{inspect(reason)}"))
     state
   end
 
@@ -219,9 +233,14 @@ defmodule Wanda.Bridge.Calls do
     result =
       if state.notice, do: Map.put(result, "notice", state.notice), else: result
 
-    GenServer.reply(current.from, result)
+    answer(current, result)
     # A caller that cancelled has gone, so the next one is told.
     %{state | current: nil, notice: if(current.cancelled, do: state.notice)}
+  end
+
+  defp answer(call, result) do
+    Process.demonitor(call.watch, [:flush])
+    GenServer.reply(call.from, result)
   end
 
   # What the current call came to, now that a turn has ended.
@@ -267,7 +286,12 @@ defmodule Wanda.Bridge.Calls do
   defp failed(status, content), do: %{"ok" => false, "status" => status, "content" => content}
   defp refused(content), do: failed("not_executed", content)
 
-  defp too_large?(args), do: byte_size(JSON.encode!(args)) > @max_args_bytes
+  # Why no session would take these arguments, or nil.
+  defp unfit(args) do
+    if byte_size(JSON.encode!(args)) > @max_args_bytes, do: "the arguments are too large"
+  rescue
+    _error -> "the arguments have no JSON form"
+  end
 
   # A command or a wait ends before its caller stops waiting, also one that names no time. A job
   # goes on for as long as it asks.
