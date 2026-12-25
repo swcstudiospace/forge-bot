@@ -1,10 +1,23 @@
 # Origin: wanda
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load(":analysis.bzl", "credo_ebin")
 
 exports_files([
+    "credo_test.sh",
+    "dialyzer_test.sh",
     "elixir_test.sh",
     "format_check.exs",
 ])
+
+# For //host:credo_test. Jason and Bunt are what Credo needs to run; its file watcher is not built.
+credo_ebin(
+    name = "credo_ebin",
+    packages = [
+        "@hex_bunt//:files",
+        "@hex_credo//:files",
+        "@hex_jason//:files",
+    ],
+)
 
 # MODULE.bazel repeats Rattle's Rust toolchain settings, so a new RATTLE_COMMIT can leave them stale.
 sh_test(

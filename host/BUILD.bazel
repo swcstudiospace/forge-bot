@@ -1,10 +1,23 @@
 # Origin: wanda
+load("//toolchain:analysis.bzl", "credo_test", "dialyzer_test")
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 filegroup(
     name = "lib",
     srcs = glob(["lib/**/*.ex"]),
     visibility = ["//visibility:public"],
+)
+
+credo_test(
+    name = "credo_test",
+    size = "small",
+    srcs = [":lib"],
+)
+
+dialyzer_test(
+    name = "dialyzer_test",
+    size = "medium",
+    srcs = [":lib"],
 )
 
 elixir_test(

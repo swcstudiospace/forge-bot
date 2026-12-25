@@ -1,2 +1,4 @@
 # Origin: wanda
 """Wanda workspace root."""
+
+exports_files([".credo.exs"])

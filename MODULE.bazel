@@ -9,6 +9,7 @@ local_path_override(
     path = ".rattle/rattle",
 )
 
+bazel_dep(name = "gazelle", version = "0.51.3")
 bazel_dep(name = "rules_go", version = "0.66.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rust", version = "0.74.0")
@@ -30,8 +31,21 @@ go_sdk.download(
     version = "1.27.5",
 )
 
-# Runs go vet's analyzers as Go targets of this repository build, so a finding fails the build.
-go_sdk.nogo(nogo = "//guest:vet")
+# Runs vet, staticcheck, errcheck and ineffassign over this repository's Go targets as they build, so
+# a finding fails the build.
+go_sdk.nogo(nogo = "//tools/nogo")
+
+# The analyzers and govulncheck, with their digests in tools/nogo/go.sum.
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
+go_deps.from_file(go_mod = "//tools/nogo:go.mod")
+use_repo(
+    go_deps,
+    "co_honnef_go_tools",
+    "com_github_gordonklaus_ineffassign",
+    "com_github_kisielk_errcheck",
+    "org_golang_x_tools",
+    "org_golang_x_vuln",
+)
 
 # Runs the Python tests on a pinned interpreter; rules_python holds its digests.
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
@@ -92,6 +106,30 @@ pinned_tool(
     binary = "zizmor",
     sha256 = "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43",
     url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz",
+)
+
+# Credo and what it needs to run, from Hex. Each sha256 is the release's checksum on hex.pm.
+hex_package = use_repo_rule("//toolchain:hex.bzl", "hex_package")
+
+hex_package(
+    name = "hex_bunt",
+    package = "bunt",
+    sha256 = "dc5f86aa08a5f6fa6b8096f0735c4e76d54ae5c9fa2c143e5a1fc7c1cd9bb6b5",
+    version = "1.0.0",
+)
+
+hex_package(
+    name = "hex_credo",
+    package = "credo",
+    sha256 = "2d8bc95d5a7bb99dd2613621d4f08c6a3575c3fd4b62e6a2b48a100352a557b8",
+    version = "1.7.19",
+)
+
+hex_package(
+    name = "hex_jason",
+    package = "jason",
+    sha256 = "b0c823996102bcd0239b3c2444eb00409b72f6a140c1950bc8b457d836b30684",
+    version = "1.4.5",
 )
 
 beam_toolchain = use_repo_rule("//toolchain:beam.bzl", "beam_toolchain")

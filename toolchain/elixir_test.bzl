@@ -16,7 +16,7 @@ case Kernel.ParallelCompiler.compile_to_path(files, out, return_diagnostics: tru
 end
 """
 
-_TOOLCHAIN_ATTRS = {
+TOOLCHAIN_ATTRS = {
     "_elixir": attr.label(default = "@beam//:elixir/bin/elixir", allow_single_file = True),
     "_erl": attr.label(default = "@beam//:otp/bin/erl", allow_single_file = True),
     "_toolchain": attr.label(default = "@beam//:files"),
@@ -53,10 +53,10 @@ def _aspect_impl(target, ctx):
 # An aspect, so that every test and gate that names a filegroup shares one compile of it.
 elixir_ebin_aspect = aspect(
     implementation = _aspect_impl,
-    attrs = _TOOLCHAIN_ATTRS,
+    attrs = TOOLCHAIN_ATTRS,
 )
 
-def _quote(text):
+def shell_quote(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 def _impl(ctx):
@@ -68,7 +68,7 @@ def _impl(ctx):
         ebins.append(_compile(ctx, ctx.label.name, loose, ebins))
 
     words = [ctx.file._runner, ctx.file._erl, ctx.file._elixir] + ebins
-    words = [_quote(f.short_path) for f in words] + ["--"] + [_quote(f.short_path) for f in ctx.files.tests]
+    words = [shell_quote(f.short_path) for f in words] + ["--"] + [shell_quote(f.short_path) for f in ctx.files.tests]
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(script, "#!/bin/sh\nexec bash %s\n" % " ".join(words), is_executable = True)
     files = [ctx.file._runner, ctx.file._erl, ctx.file._elixir] + ebins + ctx.files.tests + ctx.files.data
@@ -82,7 +82,7 @@ elixir_test = rule(
           "and so does a run in which no test executes.",
     implementation = _impl,
     test = True,
-    attrs = _TOOLCHAIN_ATTRS | {
+    attrs = TOOLCHAIN_ATTRS | {
         "data": attr.label_list(allow_files = True),
         "srcs": attr.label_list(allow_files = [".ex"], aspects = [elixir_ebin_aspect]),
         "tests": attr.label_list(allow_files = [".exs"], allow_empty = False, mandatory = True),
