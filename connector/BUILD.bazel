@@ -1,4 +1,5 @@
 # Origin: wanda
+load("//toolchain:analysis.bzl", "credo_test")
 load("//toolchain:elixir_test.bzl", "elixir_library", "elixir_test")
 
 # The bridge gives Wanda's tools to a model outside (README.md). Its tests start the real core and
@@ -6,7 +7,14 @@ load("//toolchain:elixir_test.bzl", "elixir_library", "elixir_test")
 elixir_library(
     name = "lib",
     srcs = glob(["lib/**/*.ex"]),
+    visibility = ["//:__pkg__"],
     deps = ["//host:lib"],
+)
+
+credo_test(
+    name = "credo_test",
+    size = "small",
+    srcs = [":lib"],
 )
 
 # A bridge that runs by itself, which deploy/install.sh unpacks.

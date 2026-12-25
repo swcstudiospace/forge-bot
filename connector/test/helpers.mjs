@@ -90,7 +90,11 @@ export async function startConnector(t, { clock, maxAddresses, bridgeOptions } =
   const fake = await fakeBridge(t, config.bridgeSocket, bridgeOptions);
   const logs = [];
   const now = clock ?? Date.now;
-  const bridge = createBridge({ socketPath: config.bridgeSocket, log: (line) => logs.push(line), readyTimeoutMs: 1000 });
+  const bridge = createBridge({
+    socketPath: config.bridgeSocket,
+    log: (line) => logs.push(line),
+    readyTimeoutMs: 1000,
+  });
   bridge.start();
   await bridge.ready();
   const auth = createAuth(config, { now, log: (line) => logs.push(line), maxAddresses, access: bridge.access });

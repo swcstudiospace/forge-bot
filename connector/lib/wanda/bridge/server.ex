@@ -32,21 +32,23 @@ defmodule Wanda.Bridge.Server do
   def init(opts) do
     Process.flag(:trap_exit, true)
 
-    with {:ok, socket, path} <- socket(Keyword.get(opts, :fd), opts) do
-      hello = %{
-        type: "ready",
-        v: @version,
-        access: Atom.to_string(Keyword.fetch!(opts, :access)),
-        tools: Enum.map(Bridge.tools(opts[:access]), &Map.take(&1, @declared))
-      }
+    case socket(Keyword.get(opts, :fd), opts) do
+      {:ok, socket, path} ->
+        hello = %{
+          type: "ready",
+          v: @version,
+          access: Atom.to_string(Keyword.fetch!(opts, :access)),
+          tools: Enum.map(Bridge.tools(opts[:access]), &Map.take(&1, @declared))
+        }
 
-      bridge = Keyword.fetch!(opts, :bridge)
-      # One process for each connection, all of which end with this server.
-      {:ok, connections} = Task.Supervisor.start_link()
-      acceptor = spawn_link(fn -> accept(socket, bridge, hello, connections) end)
-      {:ok, %{socket: socket, path: path, acceptor: acceptor, connections: connections}}
-    else
-      {:error, reason} -> {:stop, {:socket, reason}}
+        bridge = Keyword.fetch!(opts, :bridge)
+        # One process for each connection, all of which end with this server.
+        {:ok, connections} = Task.Supervisor.start_link()
+        acceptor = spawn_link(fn -> accept(socket, bridge, hello, connections) end)
+        {:ok, %{socket: socket, path: path, acceptor: acceptor, connections: connections}}
+
+      {:error, reason} ->
+        {:stop, {:socket, reason}}
     end
   end
 
@@ -168,17 +170,18 @@ defmodule Wanda.Bridge.Server do
   end
 
   defp answered({{:reply, answer}, id, requests}, socket, state) do
-    reply(socket, Map.put(answer, "id", id))
+    _ = reply(socket, Map.put(answer, "id", id))
     %{state | requests: requests, calls: Map.delete(state.calls, id)}
   end
 
   defp answered({{:error, _down}, id, requests}, socket, state) do
-    reply(socket, %{
-      "id" => id,
-      "ok" => false,
-      "status" => "unknown",
-      "content" => "Wanda restarted, and the call may have had effects"
-    })
+    _ =
+      reply(socket, %{
+        "id" => id,
+        "ok" => false,
+        "status" => "unknown",
+        "content" => "Wanda restarted, and the call may have had effects"
+      })
 
     %{state | requests: requests, calls: Map.delete(state.calls, id)}
   end
@@ -200,13 +203,17 @@ defmodule Wanda.Bridge.Server do
 
   defp request({:ok, %{"id" => id, "op" => "cancel", "target" => target}}, socket, state)
        when is_integer(id) do
-    with %{^target => ref} <- state.calls, do: Bridge.cancel(state.bridge, ref)
-    reply(socket, %{"id" => id, "ok" => true})
+    case state.calls do
+      %{^target => ref} -> Bridge.cancel(state.bridge, ref)
+      _unknown -> :ok
+    end
+
+    _ = reply(socket, %{"id" => id, "ok" => true})
     state
   end
 
   defp request({:ok, %{"id" => id, "op" => "status"}}, socket, state) when is_integer(id) do
-    reply(socket, %{"id" => id, "ok" => true, "content" => Bridge.status(state.bridge)})
+    _ = reply(socket, %{"id" => id, "ok" => true, "content" => Bridge.status(state.bridge)})
     state
   end
 
@@ -217,13 +224,16 @@ defmodule Wanda.Bridge.Server do
 
   # A frame with no id cannot be answered, and a peer that sends one cannot be followed.
   defp request(_unreadable, socket, state) do
-    :gen_tcp.shutdown(socket, :read_write)
+    _ = :gen_tcp.shutdown(socket, :read_write)
     state
   end
 
-  defp refuse(socket, id, why),
-    do: reply(socket, %{"id" => id, "ok" => false, "status" => "not_executed", "content" => why})
+  defp refuse(socket, id, why) do
+    _ = reply(socket, %{"id" => id, "ok" => false, "status" => "not_executed", "content" => why})
+    :ok
+  end
 
+  # Past the first frame a failed send is ignored: the next read finds that the peer has gone.
   defp reply(socket, message), do: :gen_tcp.send(socket, encode(message))
 
   # A result that has no JSON form is still an answer.

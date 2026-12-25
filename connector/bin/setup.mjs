@@ -15,7 +15,7 @@ try {
 } catch {
   url = null;
 }
-if (!url || url.protocol !== 'https:' || url.pathname !== '/' || !target) {
+if (url?.protocol !== 'https:' || url.pathname !== '/' || !target) {
   console.error('usage: node bin/setup.mjs https://wanda.example.com env-file');
   process.exit(2);
 }

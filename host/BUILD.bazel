@@ -1,5 +1,5 @@
 # Origin: wanda
-load("//toolchain:analysis.bzl", "credo_test", "dialyzer_test")
+load("//toolchain:analysis.bzl", "credo_test")
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 filegroup(
@@ -11,13 +11,6 @@ filegroup(
 credo_test(
     name = "credo_test",
     size = "small",
-    srcs = [":lib"],
-)
-
-dialyzer_test(
-    name = "dialyzer_test",
-    # Building the PLT takes minutes, longer on a loaded machine.
-    size = "large",
     srcs = [":lib"],
 )
 

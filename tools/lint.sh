@@ -40,8 +40,14 @@ python_files=('*.py')
 shell_files=('*.sh')
 bazel_files=('*BUILD' '*BUILD.bazel' '*.bzl' '*MODULE.bazel')
 workflow_files=('.github/workflows/*.yml' '.github/workflows/*.yaml')
+script_files=('*.js' '*.mjs' '*.cjs' '*.jsx' '*.ts' '*.mts' '*.cts' '*.tsx')
 
 case $gate in
+biome)
+  # Lint, format and import order; settings in biome.json.
+  list "${script_files[@]}"
+  "${tools[0]}" ci --error-on-warnings --config-path "$root" -- "${files[@]}"
+  ;;
 ruff_check)
   list "${python_files[@]}"
   "${tools[0]}" check --no-cache --config ruff.toml -- "${files[@]}"
@@ -87,6 +93,8 @@ format)
   "${tools[1]}" -w "${files[@]}"
   list "${bazel_files[@]}"
   "${tools[2]}" -mode=fix "${files[@]}"
+  list "${script_files[@]}"
+  "${tools[3]}" check --write --config-path "$root" -- "${files[@]}"
   ;;
 *)
   echo "unknown gate: $gate" >&2

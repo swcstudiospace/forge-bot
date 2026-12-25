@@ -149,6 +149,7 @@ defmodule Wanda.Bridge.Main do
   defp check(false, message), do: {:error, message}
 
   # Waits for the supervisor, so that a bridge that cannot go on ends the service.
+  @spec watch(pid()) :: no_return()
   defp watch(supervisor) do
     monitor = Process.monitor(supervisor)
 

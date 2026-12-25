@@ -35,7 +35,8 @@ export function render(result) {
     const short = {};
     const long = [];
     for (const [key, value] of Object.entries(content)) {
-      if (typeof value === 'string' && (value.includes('\n') || value.length > 200)) long.push(`--- ${key} ---\n${value}`);
+      if (typeof value === 'string' && (value.includes('\n') || value.length > 200))
+        long.push(`--- ${key} ---\n${value}`);
       else short[key] = value;
     }
     parts.push(JSON.stringify(short), ...long);
@@ -77,7 +78,11 @@ export function registerTools(server, { bridge, signal, level }) {
     if (params.name === STATUS_TOOL) return reply(await bridge.status(signal));
     const args = params.arguments ?? {};
     if (!wellFormed([params.name, args])) {
-      return reply({ ok: false, status: 'not_executed', content: 'the arguments hold half of a character (a lone surrogate)' });
+      return reply({
+        ok: false,
+        status: 'not_executed',
+        content: 'the arguments hold half of a character (a lone surrogate)',
+      });
     }
     return reply(await bridge.call(params.name, args, signal, (current) => covers(level, current)));
   });

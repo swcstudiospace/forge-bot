@@ -1,4 +1,16 @@
 # Origin: wanda
 """Wanda workspace root."""
 
+load("//toolchain:analysis.bzl", "dialyzer_test")
+
 exports_files([".credo.exs"])
+
+# One run over all the Elixir: building the PLT is most of it, and takes minutes.
+dialyzer_test(
+    name = "dialyzer_test",
+    size = "large",
+    srcs = [
+        "//connector:lib",
+        "//host:lib",
+    ],
+)

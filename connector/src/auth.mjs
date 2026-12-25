@@ -9,13 +9,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
 import {
   InvalidGrantError,
   InvalidRequestError,
   InvalidTargetError,
   InvalidTokenError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import express from 'express';
 import { randomToken, sha256, verifyPassword, verifyTotp } from './secrets.mjs';
 
 export const SCOPE = 'wanda';
@@ -51,7 +51,8 @@ function loadState(file, passwordHash) {
   }
   const isTable = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
   const state = isTable(saved) ? { ...empty, ...saved } : null;
-  const isRecord = (record) => isTable(record) && Number.isFinite(record.expiresAt) && typeof record.clientId === 'string';
+  const isRecord = (record) =>
+    isTable(record) && Number.isFinite(record.expiresAt) && typeof record.clientId === 'string';
   const sound =
     state &&
     Number.isInteger(state.lastTotpStep) &&
@@ -128,7 +129,13 @@ export function createAuth(config, options = {}) {
     state.access[sha256(token)] = { ...session, expiresAt: now() + config.accessTokenTtl * 1000 };
     state.refresh[sha256(refresh)] = { ...session, expiresAt: now() + config.refreshTokenTtl * 1000 };
     save();
-    return { access_token: token, token_type: 'Bearer', expires_in: config.accessTokenTtl, refresh_token: refresh, scope: SCOPE };
+    return {
+      access_token: token,
+      token_type: 'Bearer',
+      expires_in: config.accessTokenTtl,
+      refresh_token: refresh,
+      scope: SCOPE,
+    };
   }
 
   // Whether the bridge now allows more than a session was shown when it was approved. While the

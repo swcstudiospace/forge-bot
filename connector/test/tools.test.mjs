@@ -18,7 +18,10 @@ async function session(t, bridgeOptions) {
 test('the tools are what the bridge declares, with hints by effect, and the status', async (t) => {
   const s = await session(t);
   const tools = await s.list();
-  assert.deepEqual(tools.map((tool) => tool.name), ['wanda_status', ...DECLARED.map((tool) => tool.name)]);
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ['wanda_status', ...DECLARED.map((tool) => tool.name)],
+  );
   const by = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
   assert.equal(by.read.annotations.readOnlyHint, true);
   assert.equal(by.write.annotations.destructiveHint, true);
@@ -76,7 +79,7 @@ test('arguments with half a character are refused here, not sent on', async (t) 
   const refused = await s.call('write', { path: 'a', content: 'x\ud83d' });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /lone surrogate/);
-  assert.equal((await s.call('write', { path: 'a', ['k\udc00']: 1 })).isError, true);
+  assert.equal((await s.call('write', { path: 'a', 'k\udc00': 1 })).isError, true);
   assert.equal(s.c.fake.calls.length, 0);
   assert.equal((await s.call('write', { path: 'a', content: '\u{1F600}' })).isError, false);
 });
@@ -85,13 +88,19 @@ test('the sign-in page says what approving allows', async (t) => {
   const reads = await startConnector(t, { bridgeOptions: { access: 'read' } });
   assert.match((await reads.startSignIn(reads.client.client_id)).html, /without changing them/);
   const works = await startConnector(t, { bridgeOptions: { access: 'work' } });
-  assert.match((await works.startSignIn(works.client.client_id)).html, /run commands there, without Wanda asking first/);
+  assert.match(
+    (await works.startSignIn(works.client.client_id)).html,
+    /run commands there, without Wanda asking first/,
+  );
 });
 
 test('text is rendered for a model, and cut at its limit', () => {
   assert.equal(render({ ok: true, content: 'plain' }), 'plain');
   assert.equal(render({ ok: true, content: [1, 2] }), '[1,2]');
-  assert.equal(render({ ok: false, status: 'unknown', content: null, notice: 'New session.' }), 'New session.\n[unknown]');
+  assert.equal(
+    render({ ok: false, status: 'unknown', content: null, notice: 'New session.' }),
+    'New session.\n[unknown]',
+  );
   assert.ok(render({ ok: true, content: 'x'.repeat(MAX_TEXT + 1) }).endsWith('characters]'));
   // A cut through the middle of a character leaves no half of it.
   assert.ok(render({ ok: true, content: `${'x'.repeat(MAX_TEXT - 1)}\u{1F600}` }).isWellFormed());
