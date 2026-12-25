@@ -6,8 +6,9 @@ WORKDIR /src
 COPY guest/ .
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags=-s -o /wanda-executor .
 
-FROM alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS guest
 # The work tree is the host's to own, so Git is told that it is the guest's to use.
-RUN apk add --no-cache git=2.49.1-r0 python3=3.12.16-r0 \
+# Held to a minor version, not to one build: Alpine's repositories drop a build once a newer one is out.
+RUN apk add --no-cache git=~2.49 python3=~3.12 \
  && git config --system --add safe.directory /alloc/data
 COPY --from=executor /wanda-executor /usr/local/bin/wanda-executor

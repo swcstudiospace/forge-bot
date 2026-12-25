@@ -7,7 +7,7 @@ Each session's tools run in a machine of its own: a Kata guest, scheduled by a s
 | Part | What it is |
 |---|---|
 | `deploy/guests/wanda-guest.nomad.hcl` | The one job: a parameterized batch job, dispatched once for a session |
-| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor, pinned by digest and version |
+| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor: base images pinned by digest, Git and Python to a minor version |
 | `deploy/guests/nomad.hcl`, `wanda-nomad.service` | Nomad, server and client in one, on 127.0.0.1 only, with access control and TLS on |
 | `deploy/guests/host-policy.hcl` | What the host's token can do |
 | `deploy/guests/install.sh` | Puts all of it on a server, and takes it out again |
