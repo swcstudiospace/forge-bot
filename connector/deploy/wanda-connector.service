@@ -1,0 +1,46 @@
+# The face of the Wanda connector to Claude: sign-in and MCP. It holds the sign-in secrets and can
+# reach no file of the work tree; it asks the bridge over a socket. See ../README.md.
+[Unit]
+Description=Wanda connector for Claude (MCP)
+After=network-online.target wanda-bridge.service
+Wants=network-online.target wanda-bridge.service
+
+[Service]
+Type=simple
+User=wanda-front
+Group=wanda-front
+SupplementaryGroups=wanda-bridge
+EnvironmentFile=/etc/wanda-connector/front.env
+Environment=STATE_DIR=/var/lib/wanda-connector
+StateDirectory=wanda-connector
+StateDirectoryMode=0700
+ExecStart=@NODE@ /opt/wanda-connector/app/src/server.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# It only answers the reverse proxy on this machine.
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

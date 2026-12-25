@@ -1,0 +1,326 @@
+// Origin: cosmo:cosmo-connector/src/auth.mjs
+// A single-owner OAuth 2.1 authorization server. The protocol work (PKCE, token
+// and revocation endpoints, rate limits) is the MCP SDK's; this file supplies
+// storage and the owner's sign-in page (password plus authenticator code).
+//
+// There is one client, made by bin/setup.mjs and typed into Claude by the owner.
+// Nothing can register itself, so a sign-in someone else starts cannot be
+// finished without the client secret.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import {
+  InvalidGrantError,
+  InvalidRequestError,
+  InvalidTargetError,
+  InvalidTokenError,
+} from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { randomToken, sha256, verifyPassword, verifyTotp } from './secrets.mjs';
+
+export const SCOPE = 'wanda';
+const MAX_TRACKED_ADDRESSES = 1000;
+const PENDING_TTL = 10 * 60_000;
+const CODE_TTL = 5 * 60_000;
+
+// What the sign-in page says that approving allows, by access.
+const REACH = Object.freeze({
+  read: 'read and search the files in its work tree without changing them',
+  edit: 'read, search and change the files in its work tree',
+  work: 'read and change the files in its work tree and run commands there, without Wanda asking first',
+});
+
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+function loadState(file, passwordHash) {
+  const empty = { owner: sha256(passwordHash), lastTotpStep: 0, access: {}, refresh: {}, used: {} };
+  let saved;
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return empty;
+    throw new Error(`cannot read ${file}: ${error.message}`);
+  }
+  const isTable = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+  const state = isTable(saved) ? { ...empty, ...saved } : null;
+  const isRecord = (record) => isTable(record) && Number.isFinite(record.expiresAt) && typeof record.clientId === 'string';
+  const sound =
+    state &&
+    Number.isInteger(state.lastTotpStep) &&
+    ['access', 'refresh', 'used'].every((key) => isTable(state[key]) && Object.values(state[key]).every(isRecord));
+  if (!sound) {
+    throw new Error(`${file} is not a sign-in state file; move it away to start clean`);
+  }
+  // A new password ends every session signed in under the old one. Used
+  // authenticator codes stay used.
+  if (saved.owner !== empty.owner) return { ...empty, lastTotpStep: state.lastTotpStep };
+  return state;
+}
+
+export function createAuth(config, options = {}) {
+  const { now = Date.now, log = console.log, maxAddresses = MAX_TRACKED_ADDRESSES, access = () => null } = options;
+  fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  const file = path.join(config.stateDir, 'oauth-state.json');
+  const state = loadState(file, config.passwordHash);
+  const codes = new Map();
+  const failures = new Map(); // address -> times of wrong tries
+  // Signs the sign-in form, so the server keeps nothing until the owner approves
+  // and a flood of /authorize calls cannot push the owner's own request out.
+  const formKey = crypto.randomBytes(32);
+  const client = Object.freeze({
+    client_id: config.clientId,
+    client_secret: config.clientSecret,
+    redirect_uris: [...config.redirectUris],
+    token_endpoint_auth_method: 'client_secret_post',
+  });
+  let codeFailures = []; // right password, wrong authenticator code
+
+  function save() {
+    for (const table of [state.access, state.refresh]) {
+      for (const [key, record] of Object.entries(table)) if (record.expiresAt <= now()) delete table[key];
+    }
+    // A spent token is remembered for as long as its session lives, so a late
+    // replay still ends the session.
+    const alive = new Set(Object.values(state.refresh).map((record) => record.family));
+    for (const [key, record] of Object.entries(state.used)) if (!alive.has(record.family)) delete state.used[key];
+    // Flushed before the rename, so a crash cannot bring back a used code.
+    const handle = fs.openSync(`${file}.tmp`, 'w', 0o600);
+    try {
+      fs.writeFileSync(handle, JSON.stringify(state));
+      fs.fsyncSync(handle);
+    } finally {
+      fs.closeSync(handle);
+    }
+    fs.renameSync(`${file}.tmp`, file);
+    const directory = fs.openSync(config.stateDir, 'r');
+    try {
+      fs.fsyncSync(directory);
+    } finally {
+      fs.closeSync(directory);
+    }
+  }
+
+  const audit = (event, detail = '') => log(`[auth] ${new Date(now()).toISOString()} ${event} ${detail}`.trim());
+
+  function sameResource(resource) {
+    if (!resource) return true;
+    return String(resource).replace(/\/$/, '') === config.mcpUrl;
+  }
+
+  function revokeFamily(family) {
+    for (const table of [state.access, state.refresh]) {
+      for (const [key, record] of Object.entries(table)) if (record.family === family) delete table[key];
+    }
+  }
+
+  function issue(clientId, family) {
+    const access = randomToken();
+    const refresh = randomToken();
+    state.access[sha256(access)] = { clientId, family, expiresAt: now() + config.accessTokenTtl * 1000 };
+    state.refresh[sha256(refresh)] = { clientId, family, expiresAt: now() + config.refreshTokenTtl * 1000 };
+    save();
+    return { access_token: access, token_type: 'Bearer', expires_in: config.accessTokenTtl, refresh_token: refresh, scope: SCOPE };
+  }
+
+  const clientsStore = { getClient: (id) => (id === client.client_id ? client : undefined) };
+
+  const mac = (body) => crypto.createHmac('sha256', formKey).update(body).digest('base64url');
+
+  function seal(request) {
+    const body = Buffer.from(JSON.stringify(request)).toString('base64url');
+    return `${body}.${mac(body)}`;
+  }
+
+  function unseal(value) {
+    const [body = '', tag = ''] = value.split('.');
+    const expected = Buffer.from(mac(body));
+    if (expected.length !== Buffer.byteLength(tag) || !crypto.timingSafeEqual(expected, Buffer.from(tag))) return null;
+    const request = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    return request.expiresAt > now() ? request : null;
+  }
+
+  // ---------- sign-in page ----------
+  function page(res, status, body, formAction = "'self'") {
+    res
+      .status(status)
+      .set({
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
+      })
+      .send(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+          '<title>Wanda sign-in</title><style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem}' +
+          'input{display:block;width:100%;padding:.6rem;margin:.3rem 0 1rem;font-size:1rem;box-sizing:border-box}' +
+          `button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}</style></head><body>${body}</body></html>`,
+      );
+  }
+
+  function showForm(res, id, request, message = '') {
+    const destination = new URL(request.redirectUri);
+    const reach = REACH[access()] ?? "use Wanda's tools (her bridge is not running, so their reach cannot be shown)";
+    page(
+      res,
+      200,
+      `<h1>Allow Claude to use Wanda?</h1><p>It will be able to ${reach}.</p>` +
+        `<p>Approving sends the sign-in back to <b>${escapeHtml(destination.host)}</b>. Only approve if you just started this from Claude.</p>` +
+        (message ? `<p role="alert" style="color:#b00"><b>${escapeHtml(message)}</b></p>` : '') +
+        `<form method="post" action="/consent"><input type="hidden" name="request_id" value="${escapeHtml(id)}">` +
+        '<label>Owner password<input type="password" name="password" autocomplete="current-password" required autofocus></label>' +
+        '<label>Authenticator code<input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label>' +
+        '<button name="action" value="approve">Approve</button><button name="action" value="deny" formnovalidate>Deny</button></form>',
+      `'self' ${destination.origin}`,
+    );
+  }
+
+  // A shared limit on every failure would let a stranger lock the owner out, so
+  // the shared one counts only tries with the right password. That caps guessing
+  // the six-digit code from many addresses if the password ever leaks.
+  const recent = (times = []) => times.filter((at) => at > now() - 15 * 60_000);
+
+  function lockedOut(ip) {
+    codeFailures = codeFailures.filter((at) => at > now() - 60 * 60_000);
+    return codeFailures.length >= 10 || recent(failures.get(ip)).length >= 5;
+  }
+
+  function recordFailure(ip) {
+    failures.set(ip, [...recent(failures.get(ip)), now()]);
+    if (failures.size <= maxAddresses) return;
+    // Make room without ever forgetting an address that is locked out.
+    for (const [address, times] of failures) {
+      if (recent(times).length < 5 && address !== ip) failures.delete(address);
+    }
+  }
+
+  function redirectBack(res, redirectUri, params) {
+    const url = new URL(redirectUri);
+    for (const [key, value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key, value);
+    res.redirect(302, url.href);
+  }
+
+  const consentRouter = express.Router();
+  consentRouter.post('/consent', express.urlencoded({ extended: false, limit: '16kb' }), async (req, res) => {
+    const body = req.body ?? {};
+    const id = String(body.request_id ?? '');
+    const request = unseal(id);
+    if (!request) {
+      return page(res, 400, '<h1>This sign-in expired</h1><p>Start again from Claude.</p>');
+    }
+    if (body.action === 'deny') {
+      return redirectBack(res, request.redirectUri, { error: 'access_denied', state: request.state });
+    }
+    if (lockedOut(req.ip)) {
+      audit('locked out', req.ip);
+      return page(res, 429, '<h1>Too many attempts</h1><p>Wait, then start again from Claude.</p>');
+    }
+    // Counted before the slow password check, so parallel tries cannot all slip
+    // past the lock. A right answer takes its own count back.
+    recordFailure(req.ip);
+    const passwordOk = await verifyPassword(String(body.password ?? ''), config.passwordHash);
+    // Checked again after the wait, so a parallel burst cannot pass the shared cap.
+    if (codeFailures.length >= 10) {
+      audit('locked out', req.ip);
+      return page(res, 429, '<h1>Too many attempts</h1><p>Wait, then start again from Claude.</p>');
+    }
+    const step = verifyTotp(config.totpSecret, String(body.totp ?? ''), state.lastTotpStep, now());
+    if (!passwordOk || step === null) {
+      if (passwordOk) codeFailures.push(now());
+      audit('failed sign-in', req.ip);
+      return showForm(res, id, request, 'That password or code was wrong.');
+    }
+    failures.get(req.ip)?.pop();
+    state.lastTotpStep = step;
+    save();
+    const code = randomToken();
+    codes.set(code, { ...request, expiresAt: now() + CODE_TTL });
+    audit('approved sign-in', request.clientId);
+    return redirectBack(res, request.redirectUri, { code, state: request.state });
+  });
+
+  function takeGrant(client, code) {
+    const grant = codes.get(code);
+    if (!grant || grant.expiresAt <= now() || grant.clientId !== client.client_id) {
+      throw new InvalidGrantError('code is invalid or expired');
+    }
+    return grant;
+  }
+
+  // ---------- the SDK provider ----------
+  const provider = {
+    clientsStore,
+    async authorize(client, params, res) {
+      // The SDK checks this against the registration; checked again here so the
+      // code can only ever go to Claude, whatever the state file says.
+      if (!config.redirectUris.includes(params.redirectUri)) throw new InvalidRequestError('redirect_uri not allowed');
+      if (!sameResource(params.resource)) throw new InvalidTargetError('wrong resource');
+      const request = {
+        clientId: client.client_id,
+        redirectUri: params.redirectUri,
+        state: params.state,
+        codeChallenge: params.codeChallenge,
+        expiresAt: now() + PENDING_TTL,
+      };
+      showForm(res, seal(request), request);
+    },
+    // The SDK asks for the challenge once per exchange attempt, so a code gets
+    // one try: a wrong verifier spends it.
+    async challengeForAuthorizationCode(client, code) {
+      const grant = takeGrant(client, code);
+      if (grant.tried) {
+        codes.delete(code);
+        throw new InvalidGrantError('code is invalid or expired');
+      }
+      grant.tried = true;
+      return grant.codeChallenge;
+    },
+    async exchangeAuthorizationCode(client, code, _verifier, redirectUri, resource) {
+      const grant = takeGrant(client, code);
+      codes.delete(code);
+      if (redirectUri && redirectUri !== grant.redirectUri) throw new InvalidGrantError('redirect_uri mismatch');
+      if (!sameResource(resource)) throw new InvalidTargetError('wrong resource');
+      return issue(client.client_id, randomToken(16));
+    },
+    async exchangeRefreshToken(client, refreshToken, _scopes, resource) {
+      const key = sha256(refreshToken);
+      const spent = state.used[key];
+      if (spent && spent.clientId === client.client_id) {
+        // A refresh token used twice means a copy exists: end that session.
+        revokeFamily(spent.family);
+        save();
+        audit('refresh token reused, session ended', client.client_id);
+        throw new InvalidGrantError('refresh token was already used');
+      }
+      const record = state.refresh[key];
+      if (!record || record.expiresAt <= now() || record.clientId !== client.client_id) {
+        throw new InvalidGrantError('refresh token is invalid or expired');
+      }
+      if (!sameResource(resource)) throw new InvalidTargetError('wrong resource');
+      delete state.refresh[key];
+      state.used[key] = record;
+      return issue(client.client_id, record.family);
+    },
+    async verifyAccessToken(token) {
+      const record = state.access[sha256(token)];
+      if (!record || record.expiresAt <= now()) throw new InvalidTokenError('sign-in required');
+      return {
+        token,
+        clientId: record.clientId,
+        scopes: [SCOPE],
+        expiresAt: Math.floor(record.expiresAt / 1000),
+        resource: new URL(config.mcpUrl),
+      };
+    },
+    async revokeToken(client, { token }) {
+      const key = sha256(token);
+      const record = state.refresh[key] ?? state.access[key];
+      if (record?.clientId !== client.client_id) return;
+      revokeFamily(record.family);
+      save();
+    },
+  };
+
+  return { provider, consentRouter };
+}
