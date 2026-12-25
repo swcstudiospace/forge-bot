@@ -205,9 +205,13 @@ mkdir -p "$(dirname "$LOG")"
 # exit. The body runs as run_pilot_body piped to tee below.
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so each probe must have created
-# exactly those: its reply maps each handle of the statement, which names the concept, to the new id.
+# exactly those. Its reply is a status line and then JSON whose "handles" maps each handle of the
+# statement, which names the concept, to the new id.
 check_handle() {
-  if ! grep -qE "\"$1\":[[:space:]]*\"$2\"" <<<"$3"; then
+  if ! python3 -I -c 'import json, sys
+reply = sys.stdin.read()
+handles = json.loads(reply[reply.index("{"):])["handles"]
+sys.exit(handles.get(sys.argv[1]) != sys.argv[2])' "$1" "$2" <<<"$3"; then
     echo "ERROR: expected ?$1 to be $2 in probe output, got: $3" >&2; exit 1
   fi
 }

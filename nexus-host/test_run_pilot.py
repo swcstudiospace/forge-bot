@@ -65,6 +65,12 @@ printf 'status: Succeeded\\n{{\\n  "handles": {{ %s }}\\n}}\\n' "$handles"
         self.assertNotEqual(done.returncode, 0)
         self.assertNotIn("PILOT RUN DONE", done.stdout)
 
+    def test_only_the_handles_say_which_id_a_concept_got(self):
+        # The expected pair also stands outside "handles", which says another id.
+        self.fake_host(cosmo='C-20"}, "echo": {"cosmo": "C-2')
+        (self.db / MARKER).touch()
+        self.assertNotEqual(self.run_pilot().returncode, 0)
+
     def test_log_override_never_truncates_a_file_that_is_not_a_pilot_log(self):
         (self.db / MARKER).touch()
         victim = self.home / "notes" / "api-key.txt"
