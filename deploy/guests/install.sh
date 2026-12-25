@@ -83,7 +83,8 @@ PY
   dockerd --validate --config-file="$next" >/dev/null ||
     { rm -f "$next"; die "Docker would refuse the new $daemon; nothing changed"; }
   if [[ -f $daemon && ! -f $daemon.before-wanda ]]; then cp -p "$daemon" "$daemon.before-wanda"; fi
-  chmod 0644 "$next"
+  # Who could read the old file can read the new one, and no one else.
+  if [[ -f $daemon ]]; then chmod --reference="$daemon" "$next"; else chmod 0644 "$next"; fi
   sync "$next"
   mv "$next" "$daemon"
   systemctl reload docker
@@ -110,7 +111,8 @@ uninstall() {
   systemctl disable --now wanda-nomad 2>/dev/null || true
   for id in $(docker ps -aq --filter name=guest-); do
     case $(docker inspect -f '{{.HostConfig.Runtime}}' "$id") in kata-*) docker rm -f "$id" >/dev/null ;; esac
-  done
+  done # no container is left that uses a guest image
+  docker images -q wanda-guest | sort -u | xargs -r docker rmi -f >/dev/null
   step "removing the runtimes, Nomad and Kata"
   docker_runtimes remove
   rm -f "$unit" "$config" /usr/local/bin/nomad
@@ -126,7 +128,8 @@ uninstall() {
   systemctl daemon-reload
   ! mountpoint -q "$data/alloc" || die "$data/alloc is still in use; nothing under $data was removed"
   # Nomad's own state goes, since its access control belongs to the tokens being removed here.
-  rm -rf "$data" /opt/kata "$state"
+  rm -rf "$data" /opt/kata "$state" "$cache"
+  rm -f "$daemon.before-wanda" "$log"
   echo "Taken out. The work trees are still in $work_image; remove it when you like."
 }
 

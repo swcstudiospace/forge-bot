@@ -295,6 +295,12 @@ defmodule Wanda.GuestsTest do
     assert dispatched(context) == []
   end
 
+  test "a pool that is not running is an error, not a crash", context do
+    absent = Module.concat(context.pool, "Absent")
+    assert Guests.ensure(absent, "a") == {:error, "the guest is not available"}
+    assert Guests.discard(absent, "a") == {:error, "the guest is not available"}
+  end
+
   test "a session is named in Nomad by a plain word" do
     assert Guests.key("../a b/c") =~ ~r/^s[0-9a-f]{32}$/
     assert Guests.key("a") == Guests.key("a")

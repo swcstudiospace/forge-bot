@@ -13,7 +13,7 @@ defmodule Wanda.Guests.Keeper do
 
   @work "/alloc/data"
   @every 100
-  @command_within 60_000
+  @command_seconds "60"
 
   def start_link({name, config, key}),
     do: GenServer.start_link(__MODULE__, {config, key}, name: name)
@@ -219,18 +219,17 @@ defmodule Wanda.Guests.Keeper do
     end
   end
 
+  # `timeout` kills a command that hangs: giving up on it from here would leave the program running.
   defp inside(config, allocation, flags) do
     args = command(config, allocation, ["-i=false"], flags)
     unset = for {name, _value} <- System.get_env(), do: {name, nil}
+    env = unset ++ Nomad.environment(config.nomad)
+    # Found here: the command has no PATH for `timeout` to search.
+    cli = System.find_executable(config.cli) || config.cli
+    bounded = ["--signal=KILL", @command_seconds, cli | args]
 
-    task =
-      Task.async(fn ->
-        env = unset ++ Nomad.environment(config.nomad)
-        System.cmd(config.cli, args, env: env, stderr_to_stdout: true)
-      end)
-
-    case Task.yield(task, @command_within) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {_output, 0}} -> :ok
+    case System.cmd("timeout", bounded, env: env, stderr_to_stdout: true) do
+      {_output, 0} -> :ok
       _failed -> :error
     end
   end
