@@ -1,0 +1,3 @@
+MUTATE {
+  CREATE CONCEPT ?ove {TYPE "Person" NAME "Ove (owner)"}
+}

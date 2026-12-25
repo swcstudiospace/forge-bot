@@ -1,0 +1,15 @@
+[package]
+name = "forge-attestation-canister"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+candid = "0.10"
+ic-cdk = "0.18"
+ic-stable-structures = "0.7"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"

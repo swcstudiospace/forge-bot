@@ -1,0 +1,18 @@
+[package]
+name = "forge-nexus-host"
+version = "0.1.0"
+edition = "2021"
+
+# Pilot host tooling for the self-hosted Cognitive Nexus (Forge x ICP, W2).
+# Git deps pin anda-db to an exact rev (Nexus 0.17.0 / anda_db 0.15.0 /
+# anda_kip 0.16.3) so a fresh clone/CI checkout builds the same code;
+# Cargo.lock records the rev as the source for every anda_* crate.
+[dependencies]
+anda_cognitive_nexus = { git = "https://github.com/ldclabs/anda-db", rev = "7666ff2a92c73219e51040a52b08a5888cc0c587" }
+anda_kip = { git = "https://github.com/ldclabs/anda-db", rev = "7666ff2a92c73219e51040a52b08a5888cc0c587" }
+anda_db = { git = "https://github.com/ldclabs/anda-db", rev = "7666ff2a92c73219e51040a52b08a5888cc0c587" }
+anda_object_store = { git = "https://github.com/ldclabs/anda-db", rev = "7666ff2a92c73219e51040a52b08a5888cc0c587" }
+anyhow = "=1.0.105"
+object_store = "=0.14.3"
+serde_json = "=1.0.157"
+tokio = { version = "=1.55.0", features = ["full"] }
