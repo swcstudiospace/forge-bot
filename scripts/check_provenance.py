@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 CODE = frozenset(
-    ".antt .bazel .bzl .c .cc .cpp .erl .ex .exs .go .h .hrl .js .jsx .lua .nix .proto .py .rs .rt .sh .sql .tf .ts .tsx".split()
+    ".antt .bazel .bzl .c .cc .cjs .cpp .erl .ex .exs .go .h .hrl .js .jsx .lua .mjs .nix .proto .py .rs .rt .sh .sql .tf .ts .tsx".split()
 )
 CODE_NAMES = frozenset({"build", "workspace"})
 # Read by the build from the workspace itself, so a committed one would run in CI.

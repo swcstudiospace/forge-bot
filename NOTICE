@@ -6,3 +6,7 @@ Rattle, https://github.com/anthropics/rattle
   Copyright 2026 Anthropic PBC. Licensed under the Apache License, Version 2.0.
   https://www.apache.org/licenses/LICENSE-2.0
   MODULE.bazel repeats the Rust toolchain settings of rattle/MODULE.bazel.
+
+Cosmo, https://github.com/swcstudiospace/Cosmo
+  Copyright (C) 2026 Spectrum Web Co. Licensed under the GNU Affero General Public License,
+  version 3. https://www.gnu.org/licenses/agpl-3.0.html
