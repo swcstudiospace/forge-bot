@@ -255,6 +255,7 @@ defmodule Wanda.Host do
     config = Map.merge(@defaults, given)
     check_core(config.core)
     check_tools(config.tools)
+    check_work_tree(config)
     check_policy(config)
     check_core_place(config)
     name = config.name
@@ -279,6 +280,11 @@ defmodule Wanda.Host do
       do: refuse("core arguments are strings: #{inspect(args)}")
 
     unless File.regular?(executable), do: refuse("no core at #{executable}")
+
+    # Under QEMU the core is the last argument (`Wanda.Core.command/1`).
+    with "qemu-" <> _ <- Path.basename(executable),
+         false <- File.regular?(List.last(args, "")),
+         do: refuse("no core behind #{executable}: #{inspect(args)}")
   end
 
   defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
@@ -302,7 +308,7 @@ defmodule Wanda.Host do
       names?(Map.get(tool, "required", []))
   end
 
-  defp tool?(_other), do: false
+  defp tool?(_not_a_tool), do: false
 
   defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
 
@@ -323,28 +329,32 @@ defmodule Wanda.Host do
     Map.merge(@defaults.timeouts, given)
   end
 
+  defp check_work_tree(%{work_tree: tree}) when not is_binary(tree),
+    do: refuse("work_tree must be a path")
+
+  defp check_work_tree(_config), do: :ok
+
   # The tools write anywhere in the work tree, so rules kept there are the model's to change.
   defp check_policy(%{policy: {Wanda.Policy.JsonFile, path}} = config) do
     if not is_binary(path), do: refuse("the policy file's path must be a string")
 
-    case Map.fetch(config, :work_tree) do
-      {:ok, tree} when is_binary(tree) ->
+    case config do
+      %{work_tree: tree} ->
         refuse_in_tree("the policy file", path, tree)
 
-      {:ok, _other} ->
-        refuse("work_tree must be a path")
+      %{executor: {Wanda.Executor.Guest, opts}} ->
+        if Keyword.has_key?(opts, :guest),
+          do: refuse("give work_tree, so that the policy file is known to be outside it")
 
-      :error ->
-        with {Wanda.Executor.Guest, opts} <- config.executor,
-             true <- Keyword.has_key?(opts, :guest),
-             do: refuse("give work_tree, so that the policy file is known to be outside it")
+      _no_tree ->
+        :ok
     end
   end
 
   defp check_policy(_config), do: :ok
 
   # The core binary, which under QEMU is one of the arguments.
-  defp check_core_place(%{work_tree: tree, core: {executable, args}}) when is_binary(tree) do
+  defp check_core_place(%{work_tree: tree, core: {executable, args}}) do
     for path <- [executable | args],
         File.regular?(path),
         do: refuse_in_tree("the core", path, tree)

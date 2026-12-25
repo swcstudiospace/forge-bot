@@ -198,13 +198,15 @@ defmodule Wanda.SessionTest do
     :exit, _already -> :ok
   end
 
-  test "a warden busy loading its session is waited for", context do
+  test "a warden busy loading its session is waited for, not given up on", context do
     {host, _pid} = host(context)
     assert input(host, "a") == :ok
     [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
     # As a warden stands while Session.start_link reads a long journal.
     :ok = :sys.suspend(warden)
     waiting = Task.async(fn -> input(host, "b") end)
+    # The call has reached the warden, so the pause below is spent waiting on it.
+    eventually(fn -> Process.info(warden, :message_queue_len) != {:message_queue_len, 0} end)
     Process.sleep(6_000)
     :ok = :sys.resume(warden)
     assert Task.await(waiting, 30_000) == :ok
@@ -787,8 +789,14 @@ defmodule Wanda.SessionTest do
 
   test "a call whose context cannot be built did not run", context do
     {host, _pid} = host(context, executor: {BrokenContext, self()})
-    :ok = input(host, "u1")
-    settled(host)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        :ok = input(host, "u1")
+        settled(host)
+      end)
+
+    assert log =~ "the context of a call failed: RuntimeError"
 
     content = "the context of the call could not be built, so it did not run"
     assert [%{"ok" => false, "content" => ^content}] = of_kind(context, "outcome")
@@ -837,6 +845,9 @@ defmodule Wanda.SessionTest do
     core_inside = {Path.join(context.root, "link/core"), []}
     # As under QEMU, where the core is an argument.
     core_argument = {Path.expand("core/main/wanda_core"), [Path.join(tree, "core")]}
+    qemu = Path.join(context.root, "qemu-x86_64")
+    File.write!(qemu, "")
+    no_core_behind = {qemu, ["-cpu", "max", "/nonexistent/wanda_core"]}
     loop = Path.join(context.root, "loop")
     File.ln_s!(loop, loop)
     looped = {Wanda.Policy.JsonFile, Path.join(loop, "policy.json")}
@@ -848,6 +859,8 @@ defmodule Wanda.SessionTest do
           {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
           {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
           {[core: {nil, []}], ~r/qemu/},
+          {[core: no_core_behind], ~r/no core behind/},
+          {[work_tree: :tree], ~r/work_tree must be a path/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
           {[tools: [%{"name" => "x"}]], ~r/not a tool/},
           {[timeouts: %{models: 1}], ~r/not a timeout/},

@@ -439,17 +439,6 @@ defmodule Wanda.Session do
     end)
   end
 
-  # A `context/3` only reads, so a call that it fails has had no effects.
-  defp with_context(_executor, request, nil, _opts), do: {:ok, request}
-
-  defp with_context(executor, request, messages, opts) do
-    {:ok, Map.put(request, :context, executor.context(request, messages, opts))}
-  catch
-    kind, _reason ->
-      Logger.warning("session #{request.session}: the context of a call failed: #{kind}")
-      :error
-  end
-
   # A question is a pure wait, which steering ends. An answer that came first is kept.
   defp set_aside(state, ref, id, task) do
     result =
@@ -492,6 +481,23 @@ defmodule Wanda.Session do
   # The calls of a model reply, or of a hook, as the callbacks see them.
   defp request(%{"id" => id, "name" => name, "args" => args}),
     do: %{id: id, name: name, args: args}
+
+  # A `context/3` only reads, so a call that it fails has had no effects.
+  defp with_context(_executor, request, nil, _opts), do: {:ok, request}
+
+  defp with_context(executor, request, messages, opts) do
+    {:ok, Map.put(request, :context, executor.context(request, messages, opts))}
+  catch
+    kind, reason ->
+      # Only the kind of the error is logged: its message can hold what the session holds.
+      cause =
+        if kind == :error,
+          do: inspect(Exception.normalize(:error, reason, __STACKTRACE__).__struct__),
+          else: Atom.to_string(kind)
+
+      Logger.warning("session #{request.session}: the context of a call failed: #{cause}")
+      :error
+  end
 
   # A row of the core. Content is not written again: the journal already has an input's from when
   # it was accepted and a result's from when its call answered. A reply's text goes with its row.

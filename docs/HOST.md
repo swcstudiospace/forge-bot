@@ -18,7 +18,7 @@ A session calls the model, the executor, the approver, the questioner and the ho
 
 ## Options
 
-`Wanda.Host.start_link/1` raises for an unknown or missing option, for a tool that the core would refuse, and for a core that is not there (including a machine without AVX2 and without `qemu-x86_64`).
+`Wanda.Host.start_link/1` raises for an unknown or missing option, for a tool that the core would refuse, for a `work_tree` that is not a path, and for a core that is not there (including a machine without AVX2 and without `qemu-x86_64`).
 
 Each task has a time limit, set by `timeouts`. One that runs out is killed and counts as failed.
 
