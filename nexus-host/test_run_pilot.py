@@ -38,6 +38,33 @@ class WipeGuardTests(unittest.TestCase):
                "FORGE_NEXUS_HOST": str(self.host), "FORGE_NEXUS_DB": str(self.db), **extra}
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
 
+    def fake_host(self, cosmo="C-2"):
+        """A host whose replies have the shape of the real one's: each statement's handles and ids."""
+        self.host.write_text(f"""#!/bin/sh
+case "$*" in
+  *actor-forge.kip*) handles='"forge": "C-1"' ;;
+  *actor-cosmo.kip*) handles='"cosmo": "{cosmo}"' ;;
+  *actor-ove.kip*) handles='"ove": "C-3"' ;;
+  *classes.kip*) handles='"c1": "C-4", "c2": "C-5", "c3": "C-6", "c4": "C-7", "c5": "C-8"' ;;
+  *) handles= ;;
+esac
+printf 'status: Succeeded\\n{{\\n  "handles": {{ %s }}\\n}}\\n' "$handles"
+""")
+
+    def test_a_run_goes_through_when_the_concepts_get_the_ids_the_seeds_name(self):
+        self.fake_host()
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("PILOT RUN DONE", done.stdout)
+
+    def test_a_concept_under_another_id_stops_the_run(self):
+        self.fake_host(cosmo="C-20")
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
     def test_log_override_never_truncates_a_file_that_is_not_a_pilot_log(self):
         (self.db / MARKER).touch()
         victim = self.home / "notes" / "api-key.txt"
