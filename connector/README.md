@@ -44,9 +44,10 @@ A session is left for a new one before its journal is full. Claude is told, and 
 
 You need systemd 257 or later, a DNS name that points straight at the server (not through a proxy), nginx with certbot, Node 22, the Rattle compiler for the pinned commit, and `qemu-x86_64` on a processor without AVX2.
 
-As yourself, from a checkout:
+As yourself, from a clone that is **not** inside the folder that the tools will work in. What you build there is installed as root, so no tool may be able to change it; the install refuses a tree that holds the clone or the built folder.
 
 ```sh
+git clone https://github.com/swcstudiospace/forge-bot ~/wanda-release && cd ~/wanda-release
 toolchain/fetch-rattle.sh
 toolchain/use-rattle.sh /path/to/rattle
 connector/deploy/build.sh ~/wanda-connector-dist
@@ -87,7 +88,7 @@ sudo ~/wanda-connector-dist/deploy/install.sh --uninstall          # keeps secre
 sudo ~/wanda-connector-dist/deploy/install.sh --uninstall --purge
 ```
 
-To update, pull, build and install again: the secrets stay. To change the sign-in secrets, delete `/etc/wanda-connector/front.env` and install again.
+To update, pull in that clone, build and install again: the secrets stay. To change the sign-in secrets, delete `/etc/wanda-connector/front.env` and install again.
 
 ## Tests
 

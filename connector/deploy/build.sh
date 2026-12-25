@@ -24,5 +24,7 @@ cp -R "$connector/src" "$connector/bin" "$connector/package.json" "$connector/pa
 
 rm -rf -- "$out/deploy"
 cp -R "$connector/deploy" "$out/deploy"
-git -C "$connector" rev-parse HEAD >"$out/commit" 2>/dev/null || true
+git -C "$connector" rev-parse HEAD >"$out/commit"
+# The checkout and its git folder, which install.sh keeps out of the tools' reach.
+(cd "$connector" && git rev-parse --show-toplevel && cd "$(git rev-parse --git-common-dir)" && pwd -P) >"$out/source"
 echo "Built in $out. Now run: sudo $out/deploy/install.sh --help"

@@ -97,18 +97,29 @@ homes=("$user_home")
 read -r device fsroot target < <(findmnt -rno MAJ:MIN,FSROOT,TARGET -T "$user_home")
 inside="${fsroot%/}${user_home#"${target%/}"}"
 while read -r other_device other_root other_target; do
-	[[ $other_device == "$device" && $inside == "${other_root%/}"/* ]] || continue
+	[[ $other_device == "$device" ]] || continue
+	[[ $inside == "${other_root%/}" || $inside == "${other_root%/}"/* ]] || continue
 	other="${other_target%/}${inside#"${other_root%/}"}"
 	[[ $other != "$user_home" && $other -ef $user_home ]] && homes+=("$other")
 done < <(findmnt -rno MAJ:MIN,FSROOT,TARGET)
-for home_path in "${homes[@]}"; do
-	above="$home_path"
+# Whether the tree is this path or holds it, by any name of either.
+tree_holds() {
+	local above="$1"
 	while :; do
-		[[ ! $above -ef $tree ]] || die "--tree may not be a home folder or hold one"
-		[[ $above != / ]] || break
+		[[ ! $above -ef $tree ]] || return 0
+		[[ $above != / ]] || return 1
 		above="$(dirname "$above")"
 	done
+}
+for home_path in "${homes[@]}"; do
+	! tree_holds "$home_path" || die "--tree may not be a home folder or hold one"
 done
+# What is built is installed as root, so no tool may be able to change it or what it is built from.
+[[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
+while IFS= read -r built; do
+	! tree_holds "$(readlink -f "$built")" ||
+		die "--tree holds $built, which the next install runs as root: build from a clone, into a folder, outside the tree"
+done < <(printf '%s\n' "$dist" && cat "$dist/source")
 [[ $tree != */.* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 allow="$(grep -E '^[[:space:]]*allow[[:space:]]+[0-9a-fA-F:./]+;' "$allow_from" | sed -E 's/^[[:space:]]*/        /' | sort -u || true)"
