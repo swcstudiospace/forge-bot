@@ -6,7 +6,9 @@ defmodule Forge.Host do
   Options: `name` (an atom), `root` (the directory of the sessions), `core` (from
   `Forge.Core.command/1`), `tools`, `max_model_calls`, `provider`, `executor`, `approver`,
   `questioner`, `policy` and `hooks` (each `{module, opts}`), `hook_points`, and the limits below
-  with their defaults. `max_journal_bytes` bounds what one session keeps. Without an approver
+  with their defaults. `deadlines` gives, in milliseconds or as `:infinity`, how long the `model`,
+  a `hook`, a `tool`, an `approval` and a `question` may take to answer; those that it names
+  replace the defaults. `max_journal_bytes` bounds what one session keeps. Without an approver
   every call that asks is refused, without a questioner no question is answered, and without a
   policy each tool keeps the decision that it declares.
   """
@@ -19,6 +21,13 @@ defmodule Forge.Host do
     tools: [],
     max_model_calls: 50,
     max_journal_bytes: 268_435_456,
+    deadlines: %{
+      model: 600_000,
+      hook: 60_000,
+      tool: 1_800_000,
+      approval: 86_400_000,
+      question: 86_400_000
+    },
     approver: {Forge.Host.Refuse, nil},
     questioner: {Forge.Host.Silent, nil},
     policy: nil,
@@ -214,6 +223,7 @@ defmodule Forge.Host do
     @defaults
     |> Map.merge(given)
     |> Map.merge(%{
+      deadlines: Map.merge(@defaults.deadlines, Map.get(given, :deadlines, %{})),
       registry: Module.concat(name, Registry),
       events: Module.concat(name, Events),
       sessions: Module.concat(name, Sessions),

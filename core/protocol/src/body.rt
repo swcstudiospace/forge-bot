@@ -8,7 +8,8 @@ use crate::json::{Kind, Node};
 use forge_edit::{MAX_EDITS, MAX_SHOWN, Span};
 use forge_turn::machine::MAX_ARGS;
 use forge_turn::types::{
-    Args, Call, Class, Config, Decision, Event, Input, Lane, Mode, Source, Tool, Unfinished,
+    Args, Asked, Call, Class, Config, Counted, Decision, Event, Gate, Input, Lane, Mode, Source,
+    Tool, Unfinished,
 };
 
 /// The longest id or tool name, in bytes.
@@ -303,7 +304,8 @@ impl<'a> Reader<'a> {
     }
 
     fn unfinished(self, at: usize) -> Option<Unfinished> {
-        let members = self.object(at, &[b"id", b"name", b"started", b"ok"])?;
+        let known: &[&[u8]] = &[b"id", b"name", b"started", b"ok", b"args", b"refused"];
+        let members = self.object(at, known)?;
         let id = self.name(find(&members, b"id")?)?;
         let name = self.name(find(&members, b"name")?)?;
         let started = self.flag(find(&members, b"started")?)?;
@@ -313,7 +315,58 @@ impl<'a> Reader<'a> {
             Some(_) => return None,
             None => None,
         };
-        Some(Unfinished { id, name, started, ok })
+        // Only a call that has not started can wait for an approval or have been refused one.
+        let gate = match find(&members, b"args") {
+            Some(value) => {
+                if started || find(&members, b"refused").is_some() {
+                    return None;
+                }
+                Gate::Asked(self.args(value)?)
+            }
+            None => match find(&members, b"refused") {
+                Some(value) => {
+                    if started || !self.flag(value)? {
+                        return None;
+                    }
+                    Gate::Refused
+                }
+                None => Gate::Open,
+            },
+        };
+        Some(Unfinished { id, name, started, ok, gate })
+    }
+
+    fn count(self, members: &[Member<'a>], name: &[u8]) -> Option<u32> {
+        match u32::try_from(self.number(find(members, name)?)?) {
+            Ok(count) => Some(count),
+            Err(_) => None,
+        }
+    }
+
+    fn counted(self, at: usize) -> Option<Counted> {
+        let known: &[&[u8]] =
+            &[b"model_calls", b"cuts", b"nudges", b"repeats", b"previous", b"on_result"];
+        let members = self.object(at, known)?;
+        let mut previous = Vec::new();
+        let mut bytes: usize = 0;
+        for item in self.items(find(&members, b"previous")?, MAX_CALLS)? {
+            let call = self.object(item, &[b"name", b"args"])?;
+            let name = self.name(find(&call, b"name")?)?;
+            let Args { json, keys: _ } = self.args(find(&call, b"args")?)?;
+            bytes = bytes.saturating_add(json.len());
+            if bytes > MAX_ARGS {
+                return None;
+            }
+            previous.push(Asked { name, args: json });
+        }
+        Some(Counted {
+            model_calls: self.count(&members, b"model_calls")?,
+            cuts: self.count(&members, b"cuts")?,
+            nudges: self.count(&members, b"nudges")?,
+            repeats: self.count(&members, b"repeats")?,
+            previous,
+            on_result: self.flag(find(&members, b"on_result")?)?,
+        })
     }
 
     fn queued(self, at: usize) -> Option<Input> {
@@ -348,6 +401,7 @@ impl<'a> Reader<'a> {
             b"queued",
             b"resume",
             b"mode",
+            b"counted",
         ];
         let members = self.object(at, known)?;
         let limit = self.number(find(&members, b"max_model_calls")?)?;
@@ -415,9 +469,13 @@ impl<'a> Reader<'a> {
             Some(value) => self.mode(value)?,
             None => Mode::Work,
         };
+        let counted = match find(&members, b"counted") {
+            Some(value) => self.counted(value)?,
+            None => Counted::none(),
+        };
         let config =
             Config { tools, before_model, before_tool, before_stop, max_model_calls, mode };
-        Some(Event::Open { config, unfinished, queued, resume })
+        Some(Event::Open { config, unfinished, queued, resume, counted })
     }
 
     fn mode(self, at: usize) -> Option<Mode> {

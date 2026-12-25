@@ -34,44 +34,46 @@ defmodule Forge.Executor.Guest.Shown do
     end
   end
 
-  @doc "The versions of the file at `path` that the model knew when it made its last reply."
+  @doc """
+  The versions of the file at `path` that the model knew when it made its last reply. The context
+  is newest first.
+  """
   @spec versions([map()], String.t()) :: versions()
   def versions(context, path) do
     wanted = normalize(path)
 
     context
     |> before_last_reply()
-    |> Enum.flat_map(&files/1)
+    # Each older message goes in front, so what comes out is oldest first.
+    |> Enum.reduce([], &(files(&1) ++ &2))
     |> Enum.filter(&match?(%{"path" => ^wanted}, &1))
     |> Enum.reduce(%{}, &add/2)
   end
 
-  @doc "Where the output of a job that the model has already been given ends, for each stream."
+  @doc """
+  Where the output of a job that the model has already been given ends, for each stream. The
+  context is newest first, and is read no further than the last such result.
+  """
   @spec offsets([map()], String.t()) :: %{stdout: non_neg_integer(), stderr: non_neg_integer()}
   def offsets(context, job) do
-    Enum.reduce(context, %{stdout: 0, stderr: 0}, fn
-      %{"role" => "tool", "name" => name, "content" => %{"job" => ^job} = content}, seen
-      when name in ["job_poll", "job_wait"] ->
-        case content do
-          %{"stdout_next" => stdout, "stderr_next" => stderr}
-          when is_integer(stdout) and is_integer(stderr) ->
-            %{stdout: stdout, stderr: stderr}
+    Enum.find_value(context, %{stdout: 0, stderr: 0}, fn
+      %{
+        "role" => "tool",
+        "name" => name,
+        "content" => %{"job" => ^job, "stdout_next" => stdout, "stderr_next" => stderr}
+      }
+      when name in ["job_poll", "job_wait"] and is_integer(stdout) and is_integer(stderr) ->
+        %{stdout: stdout, stderr: stderr}
 
-          _without ->
-            seen
-        end
-
-      _other, seen ->
-        seen
+      _other ->
+        nil
     end)
   end
 
   defp before_last_reply(context) do
     context
-    |> Enum.reverse()
     |> Enum.drop_while(&(&1["role"] != "assistant"))
     |> Enum.drop(1)
-    |> Enum.reverse()
   end
 
   defp files(%{"role" => "tool", "status" => "ok", "name" => name, "content" => content})

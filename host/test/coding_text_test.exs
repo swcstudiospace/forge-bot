@@ -27,12 +27,12 @@ defmodule Forge.CodingTextTest do
       tool("read", lines("a", "t1", [[50, 50]]))
     ]
 
-    assert Shown.versions(context, "./x/../a") == %{
+    assert Shown.versions(Enum.reverse(context), "./x/../a") == %{
              "t1" => %{hash: "t1full", ranges: [{1, 4}, {9, 9}]},
              "t2" => %{hash: "t2full", ranges: [{1, 1}]}
            }
 
-    assert Shown.versions(context, "c") == %{}
+    assert Shown.versions(Enum.reverse(context), "c") == %{}
     assert Shown.normalize("~/a/./b/../c") == "~/a/c"
     assert Shown.normalize("../a/..//") == ".."
     assert Shown.normalize("./") == "."
@@ -50,6 +50,7 @@ defmodule Forge.CodingTextTest do
       tool("job_wait", %{"job" => "j", "state" => "running"})
     ]
 
+    context = Enum.reverse(context)
     assert Shown.offsets(context, "j") == %{stdout: 9, stderr: 2}
     assert Shown.offsets(context, "none") == %{stdout: 0, stderr: 0}
   end

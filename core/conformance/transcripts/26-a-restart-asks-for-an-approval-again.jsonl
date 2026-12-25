@@ -1,0 +1,14 @@
+# SPEC 7 and 8: a call that waited for an approval is asked about again, and runs only on the
+# new answer. The call after it, which was never asked about, is skipped.
+{"in":{"type":"open","body":{"tools":[{"name":"shell","class":"execute","decision":"ask","required":["cmd"]}],"max_model_calls":8,"unfinished":[{"id":"c1","name":"shell","started":false,"args":{"cmd":"ls"}},{"id":"c2","name":"shell","started":false}],"resume":true,"counted":{"model_calls":1,"cuts":0,"nudges":0,"repeats":0,"previous":[{"name":"shell","args":{"cmd":"ls"}},{"name":"shell","args":{"cmd":"ls"}}],"on_result":false}}}}
+{"out":{"type":"approval.request","body":{"id":"c1","name":"shell","args":{"cmd":"ls"}}}}
+{"in":{"type":"approval.answer","body":{"id":"c1","approved":true}}}
+{"out":{"type":"tool.execute","body":{"calls":[{"id":"c1","name":"shell","args":{"cmd":"ls"}}]}}}
+{"in":{"type":"tool.result","body":{"id":"c1","ok":true,"content":""}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"result","id":"c1","name":"shell","status":"ok"},{"row":"result","id":"c2","name":"shell","status":"not_executed","why":"skipped"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"model.request","body":{"call":2,"nudge":false}}}
+{"in":{"type":"model.done","body":{"stop":"end","text":"Done.","calls":[]}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[]}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

@@ -32,7 +32,14 @@ defmodule Forge.Projection do
           stop: String.t() | nil,
           results: %{optional(String.t()) => String.t()},
           started: MapSet.t(String.t()),
-          outcomes: %{optional(String.t()) => {boolean(), term()}}
+          outcomes: %{optional(String.t()) => {boolean(), term()}},
+          asked: %{optional(String.t()) => :open | :refused},
+          requests: non_neg_integer(),
+          cuts: non_neg_integer(),
+          nudges: non_neg_integer(),
+          repeats: non_neg_integer(),
+          previous: [map()],
+          expired: boolean()
         }
 
   @type t :: %__MODULE__{
@@ -73,6 +80,28 @@ defmodule Forge.Projection do
   @doc "The model's context, oldest first."
   @spec context(t()) :: [map()]
   def context(%__MODULE__{messages: messages}), do: Enum.reverse(messages)
+
+  @doc "The calls of the open turn that are held until an approval is answered, in order."
+  @spec gated(t()) :: [map()]
+  def gated(%__MODULE__{turn: nil}), do: []
+
+  def gated(%__MODULE__{turn: turn}) do
+    for %{"id" => id} = call <- turn.batch, held?(turn, id), do: call
+  end
+
+  @doc "Where the guards of a turn stand, as the core takes them when the turn is taken up again."
+  @spec counted(turn()) :: map()
+  def counted(turn) do
+    %{
+      # A journal from before requests were recorded still has the replies.
+      "model_calls" => max(turn.requests, turn.replies),
+      "cuts" => turn.cuts,
+      "nudges" => turn.nudges,
+      "repeats" => turn.repeats,
+      "previous" => turn.previous,
+      "on_result" => turn.last == :result
+    }
+  end
 
   @doc "Whether the journal holds work that a session would take up now."
   @spec pending?(t()) :: boolean()
@@ -126,11 +155,26 @@ defmodule Forge.Projection do
     for %{"id" => id, "name" => name} <- turn.batch, not is_map_key(turn.results, id) do
       call = %{"id" => id, "name" => name, "started" => MapSet.member?(turn.started, id)}
 
-      case turn.outcomes do
-        %{^id => {ok, _content}} -> Map.put(call, "ok", ok)
-        _none -> call
+      cond do
+        is_map_key(turn.outcomes, id) ->
+          {ok, _content} = turn.outcomes[id]
+          Map.put(call, "ok", ok)
+
+        held?(turn, id) ->
+          Map.put(call, "args", Enum.find(turn.batch, &(&1["id"] == id))["args"])
+
+        turn.asked[id] == :refused ->
+          Map.put(call, "refused", true)
+
+        true ->
+          call
       end
     end
+  end
+
+  defp held?(turn, id) do
+    turn.asked[id] == :open and not MapSet.member?(turn.started, id) and
+      not is_map_key(turn.results, id)
   end
 
   defp ended_by_tool?(turn, ends_turn) do
@@ -154,7 +198,14 @@ defmodule Forge.Projection do
       stop: nil,
       results: %{},
       started: MapSet.new(),
-      outcomes: %{}
+      outcomes: %{},
+      asked: %{},
+      requests: 0,
+      cuts: 0,
+      nudges: 0,
+      repeats: 0,
+      previous: [],
+      expired: false
     }
 
     %{state | turn: turn, turns: state.turns + 1}
@@ -169,12 +220,11 @@ defmodule Forge.Projection do
       |> Map.take(["id", "lane", "source"])
       |> Map.merge(%{"role" => "user", "content" => accepted["content"]})
 
-    %{
-      state
-      | queue: without(state.queue, id),
-        messages: [message | state.messages],
-        turn: %{state.turn | last: :input}
-    }
+    turn = %{state.turn | last: :input}
+    # The operator has spoken: a batch that they ask for again is not a loop.
+    turn = if row["source"] == "operator", do: forget_batches(turn), else: turn
+
+    %{state | queue: without(state.queue, id), messages: [message | state.messages], turn: turn}
   end
 
   defp entry(state, %{"kind" => "assistant", "calls" => calls} = row) do
@@ -188,11 +238,33 @@ defmodule Forge.Projection do
         stop: row["stop"],
         results: %{},
         started: MapSet.new(),
-        outcomes: %{}
+        outcomes: %{},
+        asked: %{},
+        nudges: 0
     }
 
-    %{state | messages: [message | state.messages], turn: turn}
+    %{state | messages: [message | state.messages], turn: guarded(turn, calls, row["stop"])}
   end
+
+  # A request is counted when it is made, whether or not a reply ever comes.
+  defp entry(state, %{"kind" => "model_request"}),
+    do: %{state | turn: %{state.turn | requests: state.turn.requests + 1}}
+
+  # A reply with neither text nor calls has no row of its own.
+  defp entry(state, %{"kind" => "empty_reply"}),
+    do: %{state | turn: %{state.turn | nudges: state.turn.nudges + 1}}
+
+  defp entry(state, %{"kind" => "approval_requested", "id" => id}),
+    do: %{state | turn: %{state.turn | asked: Map.put(state.turn.asked, id, :open)}}
+
+  # An approval is not kept: only a refusal changes what the next process does.
+  defp entry(state, %{"kind" => "approval_answered", "approved" => true}), do: state
+
+  defp entry(state, %{"kind" => "approval_answered", "id" => id}),
+    do: %{state | turn: %{state.turn | asked: Map.put(state.turn.asked, id, :refused)}}
+
+  defp entry(state, %{"kind" => "expired"}),
+    do: %{state | turn: %{state.turn | expired: true}}
 
   defp entry(state, %{"kind" => "started", "id" => id}),
     do: %{state | turn: %{state.turn | started: MapSet.put(state.turn.started, id)}}
@@ -223,8 +295,11 @@ defmodule Forge.Projection do
 
   # A turn that did not finish leaves the queue waiting for the next input, so that a failing
   # request is not made again and again.
-  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}),
-    do: %{state | turn: nil, last_end: reason, held: reason != "text_response"}
+  # So does one in which something ran out of time.
+  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}) do
+    held = reason != "text_response" or match?(%{expired: true}, state.turn)
+    %{state | turn: nil, last_end: reason, held: held}
+  end
 
   # A process records `busy` before it works and `rest` when it is done. Each `busy` that is never
   # matched is a failure, until a stable run forgets them.
@@ -236,11 +311,31 @@ defmodule Forge.Projection do
   defp entry(state, %{"kind" => "gave_up"}), do: %{state | gave_up: true}
   defp entry(state, %{"kind" => "revived"}), do: %{state | gave_up: false, failures: 0}
 
-  defp entry(state, %{"kind" => "mode", "mode" => mode}) when mode in ["work", "plan"],
-    do: %{state | mode: mode}
+  # What was refused in one mode may be asked for again in the other.
+  defp entry(state, %{"kind" => "mode", "mode" => mode}) when mode in ["work", "plan"] do
+    turn = if state.turn && mode != state.mode, do: forget_batches(state.turn), else: state.turn
+
+    %{state | mode: mode, turn: turn}
+  end
 
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
+
+  # The counts of the core's guards, kept as it keeps them.
+  defp guarded(turn, [], "length"), do: turn
+  defp guarded(turn, [], _stop), do: forget_batches(%{turn | cuts: 0})
+
+  defp guarded(turn, _calls, "length"), do: forget_batches(%{turn | cuts: turn.cuts + 1})
+
+  defp guarded(turn, calls, _stop) do
+    batch = Enum.map(calls, &Map.take(&1, ["name", "args"]))
+
+    if batch === turn.previous,
+      do: %{turn | cuts: 0, repeats: turn.repeats + 1},
+      else: %{turn | cuts: 0, previous: batch, repeats: 0}
+  end
+
+  defp forget_batches(turn), do: %{turn | previous: [], repeats: 0}
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end

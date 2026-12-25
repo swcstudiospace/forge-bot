@@ -17,8 +17,8 @@ defmodule Forge.Executor do
             ) :: {:ok, term()} | {:error, term()}
 
   @doc """
-  What one call needs from the model's context, which is oldest first and ends with the reply that
-  asked for the call. It runs in the session before the call does, and what it gives is the call's
+  What one call needs from the model's context, which is newest first: its head is the reply that
+  asked for the call, or what that reply's earlier calls came to. It runs in the session before the call does, and what it gives is the call's
   `:context`. It must only read.
   """
   @callback context(call :: map(), messages :: [map()], opts :: term()) :: term()
