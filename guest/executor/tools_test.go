@@ -94,6 +94,28 @@ func TestAReadByLinesGivesWholeLines(t *testing.T) {
 	}
 }
 
+func TestAWriteDoesNotGoThroughALinkedDirectory(t *testing.T) {
+	h := greeted(t)
+	file(t, h.dir, ".git/config", "kept\n")
+	if err := os.Symlink(".git", filepath.Join(h.dir, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"docs/config", "docs/hooks/pre-commit"} {
+		expect := absent
+		if path == "docs/config" {
+			expect = hashOf("kept\n")
+		}
+		r, _, _ := h.ask("w", "write", map[string]any{"path": path, "data_b64": []byte("x"), "expect_hash": expect})
+		if code(r) != "not_a_file" {
+			t.Fatalf("%s: %q", path, code(r))
+		}
+	}
+	kept, err := os.ReadFile(filepath.Join(h.dir, ".git/config"))
+	if _, made := os.Stat(filepath.Join(h.dir, ".git/hooks")); err != nil || string(kept) != "kept\n" || made == nil {
+		t.Fatalf("%q %v", kept, err)
+	}
+}
+
 func TestASearchFindsLinesAndSaysWhatItLeftOut(t *testing.T) {
 	h := greeted(t)
 	file(t, h.dir, "a.go", "\ufeffpackage a\r\nfunc Wanda() {}\n")
@@ -564,5 +586,43 @@ func TestOldOutputAndOldJobsAreLetGo(t *testing.T) {
 	}
 	if r, _, _ := h.ask("first", "job_wait", map[string]any{"job": job}); code(r) != "not_found" {
 		t.Fatalf("the oldest job was kept: %+v", r)
+	}
+}
+
+func TestAWriteStaysInTheDirectoryThatItOpened(t *testing.T) {
+	tree := t.TempDir()
+	for _, name := range []string{"docs", ".git"} {
+		if err := os.Mkdir(filepath.Join(tree, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server, err := New(tree, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	directory, failure := server.parent("docs")
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer directory.Close()
+
+	// What a command can do between the check of the path and the write.
+	if err := os.Rename(filepath.Join(tree, "docs"), filepath.Join(tree, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git", filepath.Join(tree, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	staged, temporary, failure := stage(directory, []byte("x"))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer staged.Close()
+	if _, err := os.Stat(filepath.Join(tree, "moved", temporary)); err != nil {
+		t.Errorf("not written where the directory went: %v", err)
+	}
+	if _, failure := server.parent("docs"); failure == nil {
+		t.Error("a link was followed")
 	}
 }

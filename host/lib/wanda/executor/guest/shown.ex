@@ -14,8 +14,9 @@ defmodule Wanda.Executor.Guest.Shown do
   @type versions :: %{optional(String.t()) => version()}
 
   @doc """
-  A path as the guest takes it, by its text alone, so that one file has one name. Nothing in it,
-  such as a `~`, is read as anything but a name.
+  A path as the guest takes it, by its text alone, so that two spellings of it are one name.
+  Nothing in it, such as a `~`, is read as anything but a name. Links are not followed, so a file
+  reached through one has another name; the hash of what was shown still guards a change to it.
   """
   @spec normalize(String.t()) :: String.t()
   def normalize(path) do
@@ -46,32 +47,58 @@ defmodule Wanda.Executor.Guest.Shown do
     |> Enum.reduce(%{}, &add/2)
   end
 
-  @doc "Where the output of a job that the model has already been given ends, for each stream."
-  @spec offsets([map()], String.t()) :: %{stdout: non_neg_integer(), stderr: non_neg_integer()}
-  def offsets(context, job) do
-    Enum.reduce(context, %{stdout: 0, stderr: 0}, fn
-      %{"role" => "tool", "name" => name, "content" => %{"job" => ^job} = content}, seen
-      when name in ["job_poll", "job_wait"] ->
-        case content do
-          %{"stdout_next" => stdout, "stderr_next" => stderr}
-          when is_integer(stdout) and is_integer(stderr) ->
-            %{stdout: stdout, stderr: stderr}
-
-          _without ->
-            seen
-        end
-
-      _other, seen ->
-        seen
-    end)
+  @doc """
+  Where the output of a job that the model has already been given ends, for each stream. With
+  `repeat`, a call before the call `id` in the same reply reads the job and has not answered yet:
+  both start from the same place, so only the first may give the output.
+  """
+  @spec offsets([map()], String.t(), String.t() | nil) :: %{
+          required(:stdout) => non_neg_integer(),
+          required(:stderr) => non_neg_integer(),
+          optional(:repeat) => true
+        }
+  def offsets(context, job, id \\ nil) do
+    newest = Enum.reverse(context)
+    seen = Enum.find_value(newest, %{stdout: 0, stderr: 0}, &given(&1, job))
+    if repeat?(newest, job, id), do: Map.put(seen, :repeat, true), else: seen
   end
 
+  defp given(
+         %{
+           "role" => "tool",
+           "name" => name,
+           "content" => %{"job" => job, "stdout_next" => stdout, "stderr_next" => stderr}
+         },
+         job
+       )
+       when name in ["job_poll", "job_wait"] and is_integer(stdout) and is_integer(stderr),
+       do: %{stdout: stdout, stderr: stderr}
+
+  defp given(_message, _job), do: nil
+
+  defp repeat?(newest, job, id) do
+    {since, from_reply} = Enum.split_while(newest, &(&1["role"] != "assistant"))
+
+    with [%{"calls" => calls} | _] <- from_reply,
+         {earlier, [_this | _]} <- Enum.split_while(calls, &(&1["id"] != id)) do
+      answered = MapSet.new(since, & &1["id"])
+      Enum.any?(earlier, &(reads?(&1, job) and not MapSet.member?(answered, &1["id"])))
+    else
+      _not_in_the_reply -> false
+    end
+  end
+
+  defp reads?(%{"name" => name, "args" => %{"job" => job}}, job),
+    do: name in ["job_poll", "job_wait"]
+
+  defp reads?(_call, _job), do: false
+
+  # Newest first: what is read from it does not depend on the order.
   defp before_last_reply(context) do
     context
     |> Enum.reverse()
     |> Enum.drop_while(&(&1["role"] != "assistant"))
     |> Enum.drop(1)
-    |> Enum.reverse()
   end
 
   defp files(%{"role" => "tool", "status" => "ok", "name" => name, "content" => content})

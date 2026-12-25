@@ -40,15 +40,26 @@ defmodule Wanda.Policy do
     case read(source) do
       {:ok, rules} ->
         # A rule that names no tool is most likely a slip, and the tool it meant keeps its own.
-        for name <- Map.keys(rules) -- Enum.map(tools, & &1["name"]),
-            do: Logger.warning("the policy names #{inspect(name)}, which is no tool here")
+        unknown =
+          for name <- Map.keys(rules) -- Enum.map(tools, & &1["name"]),
+              do: {:warning, "the policy names #{inspect(name)}, which is no tool here"}
+
+        report(source, unknown)
 
         Enum.map(tools, &ruled(&1, Map.fetch(rules, &1["name"])))
 
       {:error, reason} ->
-        Logger.error("the policy cannot be read, so every tool is denied: #{inspect(reason)}")
+        message = "the policy cannot be read, so every tool is denied: #{inspect(reason)}"
+        report(source, [{:error, message}])
         Enum.map(tools, &Map.put(&1, "decision", "deny"))
     end
+  end
+
+  # The rules are read at every turn, so a problem that stays is said once by the process that
+  # reads them, and again only if it goes and comes back.
+  defp report(source, problems) do
+    before = Process.put({__MODULE__, source}, problems) || []
+    for {level, message} <- problems -- before, do: Logger.log(level, message)
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)

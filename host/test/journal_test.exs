@@ -2,7 +2,11 @@
 defmodule Wanda.JournalTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Wanda.{Journal, Lease}
+
+  @moduletag :capture_log
 
   setup do
     dir =
@@ -27,6 +31,14 @@ defmodule Wanda.JournalTest do
 
   defp numbers(commits), do: for(%{entries: [%{"n" => number}]} <- commits, do: number)
 
+  defp torn(dir), do: Journal.path(dir) <> ".torn"
+
+  defp frame(commit) do
+    payload = JSON.encode!(commit)
+    size = byte_size(payload)
+    [<<size::32, :erlang.crc32(<<size::32>>)::32, :erlang.crc32(payload)::32>>, payload]
+  end
+
   test "commits come back in order, and the next one follows them", context do
     context |> written(3) |> Journal.close()
 
@@ -36,18 +48,64 @@ defmodule Wanda.JournalTest do
     assert {:ok, _journal, %{seq: 3}} = Journal.commit(journal, [%{"n" => 4}])
   end
 
-  test "a last frame that a crash cut short is removed", context do
+  test "a last frame that a crash cut short is removed and kept aside", context do
     context |> written(2) |> Journal.close()
     file = Journal.path(context.dir)
     whole = File.read!(file)
 
-    for cut <- [1, 5, 9] do
+    # Cuts inside the header, just after it and inside the payload.
+    for cut <- [1, 5, 9, 12, 20] do
+      File.rm_rf!(torn(context.dir))
       File.write!(file, whole <> binary_part(whole, 0, cut))
-      assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+
+      {opened, log} = with_log(fn -> Journal.open(context.dir, context.lease) end)
+
+      assert {:ok, journal, commits} = opened
       assert numbers(commits) == [1, 2]
       Journal.close(journal)
       assert File.read!(file) == whole
+      assert File.read!(torn(context.dir)) == binary_part(whole, 0, cut)
+      assert log =~ "journal #{file}: cutting #{cut} bytes at offset #{byte_size(whole)}"
     end
+  end
+
+  test "a second cut appends to journal.log.torn instead of overwriting it", context do
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    whole = File.read!(file)
+    File.rm_rf!(torn(context.dir))
+
+    for cut <- [5, 9] do
+      File.write!(file, whole <> binary_part(whole, 0, cut))
+      assert {:ok, journal, _commits} = Journal.open(context.dir, context.lease)
+      Journal.close(journal)
+    end
+
+    assert File.read!(torn(context.dir)) ==
+             binary_part(whole, 0, 5) <> binary_part(whole, 0, 9)
+  end
+
+  test "a complete last frame with a damaged payload is cut, not bricked", context do
+    # A crash can persist the whole header and a full-length payload whose
+    # unwritten tail is old bytes: that last frame is torn, and opening cuts it
+    # rather than refusing the journal for good. Damage with frames behind it
+    # stays corrupt (see "a damaged frame with more behind it is not repaired").
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    whole = File.read!(file)
+    <<first::32, _::binary>> = whole
+    second = 12 + first
+    <<kept::binary-size(^second), last::binary>> = whole
+    body = byte_size(last) - 1
+    <<head::binary-size(^body), byte>> = last
+    damaged = head <> <<Bitwise.bxor(byte, 1)>>
+    File.write!(file, kept <> damaged)
+
+    assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+    assert numbers(commits) == [1]
+    Journal.close(journal)
+    assert File.read!(file) == kept
+    assert File.read!(torn(context.dir)) == damaged
   end
 
   test "zeros after the last frame are removed", context do
@@ -56,6 +114,53 @@ defmodule Wanda.JournalTest do
 
     assert {:ok, _journal, commits} = Journal.open(context.dir, context.lease)
     assert numbers(commits) == [1, 2]
+    assert File.read!(torn(context.dir)) == :binary.copy(<<0>>, 4096)
+  end
+
+  test "a short zero tail after the last frame is removed, not corruption", context do
+    context |> written(2) |> Journal.close()
+    file = Journal.path(context.dir)
+    whole = File.read!(file)
+
+    for count <- [1, 5, 11] do
+      File.rm_rf!(torn(context.dir))
+      File.write!(file, whole <> :binary.copy(<<0>>, count))
+
+      assert {:ok, journal, commits} = Journal.open(context.dir, context.lease)
+      assert numbers(commits) == [1, 2]
+      Journal.close(journal)
+      assert File.read!(file) == whole
+      assert File.read!(torn(context.dir)) == :binary.copy(<<0>>, count)
+    end
+  end
+
+  test "frames under a header with no length checksum are refused and left alone", context do
+    payload =
+      JSON.encode!(%{"seq" => 0, "parent" => -1, "at" => 0, "entries" => [%{"n" => 1}]})
+
+    old = <<byte_size(payload)::32, :erlang.crc32(payload)::32, payload::binary>>
+    file = Journal.path(context.dir)
+    File.write!(file, old <> old)
+
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    assert File.read!(file) == old <> old
+    refute File.exists?(torn(context.dir))
+  end
+
+  test "a damaged length in the middle cuts nothing", context do
+    context |> written(3) |> Journal.close()
+    file = Journal.path(context.dir)
+    <<first::32, _::binary>> = bytes = File.read!(file)
+    # The second frame now claims 8 MiB more than it has, more than the file holds.
+    length_byte = 12 + first + 1
+    <<head::binary-size(^length_byte), byte, rest::binary>> = bytes
+    damaged = head <> <<Bitwise.bxor(byte, 0x80)>> <> rest
+    File.write!(file, damaged)
+
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    assert Journal.read(context.dir) == {:error, :corrupt}
+    assert File.read!(file) == damaged
+    refute File.exists?(torn(context.dir))
   end
 
   test "a damaged frame with more behind it is not repaired", context do
@@ -76,6 +181,24 @@ defmodule Wanda.JournalTest do
     File.write!(file, File.read!(file), [:append])
 
     assert Journal.read(context.dir) == {:error, :corrupt}
+  end
+
+  test "a whole frame that does not name its parent is refused", context do
+    file = Journal.path(context.dir)
+    File.write!(file, frame(%{"seq" => 0, "parent" => 7, "at" => 0, "entries" => []}))
+
+    assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
+    refute File.exists?(torn(context.dir))
+  end
+
+  test "a commit that is too large is refused and nothing is written", context do
+    journal = written(context, 1)
+    before = File.read!(Journal.path(context.dir))
+    large = String.duplicate("a", 16 * 1_048_576)
+
+    assert Journal.commit(journal, [%{"n" => large}]) == {:error, :commit_too_large}
+    assert File.read!(Journal.path(context.dir)) == before
+    assert {:ok, _journal, %{seq: 1}} = Journal.commit(journal, [%{"n" => 2}])
   end
 
   test "a writer whose lease was taken can no longer write", context do
