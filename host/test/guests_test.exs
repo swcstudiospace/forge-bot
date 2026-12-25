@@ -78,6 +78,9 @@ defmodule Wanda.GuestsTest do
       end
     end
 
+    # A namespace whose every answer has a shape that no call expects.
+    defp route(_, _, %{"namespace" => "odd"}, _, _), do: {200, %{}}
+
     defp route(:GET, ["v1", "jobs"], %{"namespace" => "wanda", "prefix" => prefix}, _, server) do
       jobs = Agent.get(server.state, & &1.jobs)
 
@@ -293,6 +296,22 @@ defmodule Wanda.GuestsTest do
 
     assert message =~ "403"
     assert dispatched(context) == []
+  end
+
+  test "a pool that is not running is an error, not a crash", context do
+    absent = Module.concat(context.pool, "Absent")
+    assert Guests.ensure(absent, "a") == {:error, "the guest is not available"}
+    assert Guests.discard(absent, "a") == {:error, "the guest is not available"}
+  end
+
+  test "an answer of another shape cannot be read", context do
+    nomad =
+      Nomad.new(address: context.address, token: context.token, namespace: "odd", plaintext: true)
+
+    unreadable = {:error, "Nomad's answer cannot be read"}
+    assert Nomad.jobs(nomad, "k") == unreadable
+    assert Nomad.allocations(nomad, "j") == unreadable
+    assert Nomad.dispatch(nomad, "k", %{}, "once") == unreadable
   end
 
   test "a session is named in Nomad by a plain word" do

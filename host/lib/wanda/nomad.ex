@@ -79,8 +79,9 @@ defmodule Wanda.Nomad do
         |> Enum.sort_by(fn {job, _id} -> job["SubmitTime"] end, :desc)
 
       {:ok, Enum.map(live, &elem(&1, 1))}
+    else
+      other -> unread(other)
     end
-    |> shaped()
   end
 
   @doc "The allocations of a job: whether each has ended, and whether its task runs."
@@ -91,8 +92,9 @@ defmodule Wanda.Nomad do
 
     with {:ok, allocations} when is_list(allocations) <- call(nomad, :get, path, []) do
       {:ok, Enum.map(allocations, &allocation/1)}
+    else
+      other -> unread(other)
     end
-    |> shaped()
   end
 
   @doc """
@@ -106,11 +108,12 @@ defmodule Wanda.Nomad do
 
     # Nomad takes the idempotency token of a write from the query, not from the body
     # (`parseWriteRequest` in its command/agent/http.go).
-    with {:ok, %{"DispatchedJobID" => id}} <-
+    with {:ok, %{"DispatchedJobID" => id}} when is_binary(id) <-
            call(nomad, :post, path, [{"idempotency_token", once}], body) do
       {:ok, id}
+    else
+      other -> unread(other)
     end
-    |> shaped()
   end
 
   defp allocation(%{"ID" => id, "ClientStatus" => client, "DesiredStatus" => desired} = it) do
@@ -140,9 +143,9 @@ defmodule Wanda.Nomad do
     ]
   end
 
-  defp shaped({:ok, _value} = answer), do: answer
-  defp shaped({:error, _message} = answer), do: answer
-  defp shaped(_other), do: {:error, "Nomad's answer cannot be read"}
+  # What a `with` did not match is the call's own error, or an answer of another shape.
+  defp unread({:error, _message} = error), do: error
+  defp unread(_answer), do: {:error, "Nomad's answer cannot be read"}
 
   defp call(nomad, method, path, query, body \\ nil) do
     query = URI.encode_query([{"namespace", nomad.namespace} | query])

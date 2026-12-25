@@ -7,7 +7,7 @@ Each session's tools run in a machine of its own: a Kata guest, scheduled by a s
 | Part | What it is |
 |---|---|
 | `deploy/guests/wanda-guest.nomad.hcl` | The one job: a parameterized batch job, dispatched once for a session |
-| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor, pinned by digest and version |
+| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor: base images pinned by digest, Git and Python to a minor version |
 | `deploy/guests/nomad.hcl`, `wanda-nomad.service` | Nomad, server and client in one, on 127.0.0.1 only, with access control and TLS on |
 | `deploy/guests/host-policy.hcl` | What the host's token can do |
 | `deploy/guests/install.sh` | Puts all of it on a server, and takes it out again |
@@ -70,7 +70,7 @@ On the server, from a checkout:
 sudo deploy/guests/install.sh
 ```
 
-It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image under a tag that names its contents (so a later install does not change what an existing guest restarts with), starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state included, and keeps the file that holds the work trees.
+It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image under a tag that names its contents (so a later install does not change what an existing guest restarts with), starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state, the guest images, the downloads and the log included, and keeps the file that holds the work trees.
 
 Then, from the account that runs the host, try it with both kernels:
 

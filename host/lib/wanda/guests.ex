@@ -62,17 +62,16 @@ defmodule Wanda.Guests do
 
   defp ask(guests, key, what, tries) do
     registry = registry(guests)
-    {:ok, config} = Registry.meta(registry, :config)
     name = {:via, Registry, {registry, key}}
-    child = {Keeper, {name, config, key}}
 
     # A discard at its longest finds where the guest runs, empties it, ends it and waits for Nomad
     # to see that: two waits and two commands of a minute each.
-    with {:ok, keeper} <- keeper(guests, child),
+    with {:ok, config} <- config(registry),
+         {:ok, keeper} <- keeper(guests, {Keeper, {name, config, key}}),
          answer when answer != :gone <- GenServer.call(keeper, what, 2 * config.wait + 150_000) do
       answer
     else
-      # The keeper, or its supervisor, is on its way out.
+      # The pool is not running, or the keeper or its supervisor is on its way out.
       _gone -> ask(guests, key, what, tries - 1)
     end
   catch
@@ -81,6 +80,13 @@ defmodule Wanda.Guests do
 
     :exit, _reason ->
       unavailable()
+  end
+
+  # A registry that is not there, as while the pool starts again, raises instead of answering.
+  defp config(registry) do
+    Registry.meta(registry, :config)
+  rescue
+    ArgumentError -> :error
   end
 
   defp keeper(guests, child) do
