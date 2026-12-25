@@ -818,7 +818,10 @@ defmodule Wanda.SessionTest do
     File.mkdir_p!(context.root)
     core = Path.join(context.root, "not-a-program")
     File.write!(core, "")
+    File.chmod!(core, 0o755)
     {host, _pid} = host(context, core: {core, []})
+    # It can no longer be run, after the host has started with it.
+    File.chmod!(core, 0o644)
 
     :ok = input(host, "u1")
 
@@ -852,13 +855,21 @@ defmodule Wanda.SessionTest do
     File.ln_s!(Path.join(tree, "out"), Path.join(context.root, "via"))
     through_tree = {Wanda.Policy.JsonFile, Path.join(context.root, "via/policy.json")}
 
+    # A directory in the tree that `..` leads out of: the tools could put a link in its place.
+    via_tree_dir = {Wanda.Policy.JsonFile, Path.join(tree, "sub/../../policy.json")}
+
     File.write!(Path.join(tree, "core"), "")
+    File.chmod!(Path.join(tree, "core"), 0o755)
+    not_runnable = Path.join(context.root, "not-runnable")
+    File.write!(not_runnable, "")
     core_inside = {Path.join(context.root, "link/core"), []}
     # As under QEMU, where the core is an argument.
     core_argument = {Path.expand("core/main/wanda_core"), [Path.join(tree, "core")]}
     qemu = Path.join(context.root, "qemu-x86_64")
     File.write!(qemu, "")
+    File.chmod!(qemu, 0o755)
     no_core_behind = {qemu, ["-cpu", "max", "/nonexistent/wanda_core"]}
+    core_behind_not_runnable = {qemu, ["-cpu", "max", not_runnable]}
     loop = Path.join(context.root, "loop")
     File.ln_s!(loop, loop)
     looped = {Wanda.Policy.JsonFile, Path.join(loop, "policy.json")}
@@ -876,6 +887,8 @@ defmodule Wanda.SessionTest do
           {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
           {[core: {nil, []}], ~r/qemu/},
           {[core: no_core_behind], ~r/no core behind/},
+          {[core: {not_runnable, []}], ~r/no core at .* that can be run/},
+          {[core: core_behind_not_runnable], ~r/no core behind/},
           {[work_tree: :tree], ~r/work_tree must be a path/},
           {[tools: tools(%{"decision" => "alow"})], ~r/not a tool/},
           {[tools: [%{"name" => "x"}]], ~r/not a tool/},
@@ -886,6 +899,7 @@ defmodule Wanda.SessionTest do
           {[policy: via_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: via_rel_dotdot, work_tree: tree], ~r/inside the work tree/},
           {[policy: through_tree, work_tree: tree], ~r/inside the work tree/},
+          {[policy: via_tree_dir, work_tree: tree], ~r/inside the work tree/},
           {[policy: inside, work_tree: nil], ~r/work_tree must be a path/},
           {[policy: inside, executor: guest], ~r/give work_tree/},
           {[core: core_inside, work_tree: tree], ~r/the core .* inside the work tree/},

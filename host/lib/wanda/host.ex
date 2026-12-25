@@ -22,6 +22,8 @@ defmodule Wanda.Host do
 
   use Supervisor
 
+  import Bitwise, only: [band: 2]
+
   alias Wanda.{Journal, Projection, Recovery, Warden}
 
   @defaults %{
@@ -265,12 +267,12 @@ defmodule Wanda.Host do
     name = config.name
 
     Map.merge(config, %{
-      timeouts: timeouts(config.timeouts),
       registry: Module.concat(name, Registry),
       events: Module.concat(name, Events),
       sessions: Module.concat(name, Sessions),
       ends_turn:
-        for(%{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool)
+        for(%{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool),
+      timeouts: timeouts(config.timeouts)
     })
   end
 
@@ -283,15 +285,23 @@ defmodule Wanda.Host do
     unless Enum.all?(args, &is_binary/1),
       do: refuse("core arguments are strings: #{inspect(args)}")
 
-    unless File.regular?(executable), do: refuse("no core at #{executable}")
+    unless executable?(executable), do: refuse("no core at #{executable} that can be run")
 
-    # Under QEMU the core is the last argument (`Wanda.Core.command/1`).
+    # Under QEMU the core is the last argument (`Wanda.Core.command/1`), and QEMU too runs only
+    # an executable file.
     with "qemu-" <> _ <- Path.basename(executable),
-         false <- File.regular?(List.last(args, "")),
+         false <- executable?(List.last(args, "")),
          do: refuse("no core behind #{executable}: #{inspect(args)}")
   end
 
   defp check_core(_other), do: refuse("core is what Wanda.Core.command/1 gives")
+
+  defp executable?(path) do
+    match?(
+      {:ok, %File.Stat{type: :regular, mode: mode}} when band(mode, 0o111) != 0,
+      File.stat(path)
+    )
+  end
 
   # The core refuses a whole turn for one tool that it cannot read.
   defp check_tools(tools) do
@@ -357,7 +367,7 @@ defmodule Wanda.Host do
     end
   end
 
-  defp check_policy(_config), do: :ok
+  defp check_policy(_other_policy_or_none), do: :ok
 
   # The core binary, which under QEMU is one of the arguments.
   defp check_core_place(%{work_tree: tree, core: {executable, args}}) do
@@ -368,7 +378,8 @@ defmodule Wanda.Host do
 
   defp check_core_place(_config), do: :ok
 
-  # A link inside the tree on the way to the file would let the tools point it elsewhere.
+  # A link or a directory inside the tree on the way to the file would let the tools point it
+  # elsewhere: they can put a link where the directory is, even if `..` leads out of it again.
   defp refuse_in_tree(what, path, tree) do
     {resolved, passed} = resolve(path)
     {real_tree, _passed} = resolve(tree)
@@ -381,7 +392,7 @@ defmodule Wanda.Host do
   defp inside?(path, tree),
     do: path == tree or String.starts_with?(path, String.trim_trailing(tree, "/") <> "/")
 
-  # The path with its symbolic links followed, as far as it exists, and every link passed on the
+  # The path with its symbolic links followed, as far as it exists, and every name passed on the
   # way. `..` is taken after the links before it, as the kernel takes it, so `Path.expand/1` is not
   # used here.
   defp resolve(path) do
@@ -410,7 +421,7 @@ defmodule Wanda.Host do
         end
 
       {:error, _not_a_link} ->
-        follow(next, rest, links, passed)
+        follow(next, rest, links, [next | passed])
     end
   end
 
