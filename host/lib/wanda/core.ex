@@ -13,14 +13,15 @@ defmodule Wanda.Core do
   defstruct [:port, :run_id, seq: 0]
 
   @type t :: %__MODULE__{port: port(), run_id: String.t(), seq: non_neg_integer()}
-  @type command :: {Path.t(), [String.t()]}
+  @type command :: {Path.t() | nil, [String.t()]}
   @type effect :: %{type: String.t(), body: map()}
 
   @timeout 30_000
 
   @doc """
   The command that runs the core binary. A Rattle binary needs AVX2; without it, it runs under
-  QEMU's processor.
+  QEMU's processor. The executable is `nil` if QEMU is needed and not found, which `Wanda.Host`
+  refuses at start.
   """
   @spec command(Path.t()) :: command()
   def command(binary) do
@@ -48,7 +49,8 @@ defmodule Wanda.Core do
          {:ok, probe} <- frame(core, core.seq + 1, "echo", %{"probe" => core.seq}),
          :ok <- CorePort.send_frame(core.port, event),
          :ok <- CorePort.send_frame(core.port, probe),
-         {:ok, effects} <- collect(core.port, probe, []) do
+         deadline = System.monotonic_time(:millisecond) + @timeout,
+         {:ok, effects} <- collect(core.port, probe, [], deadline) do
       {:ok, effects, %{core | seq: core.seq + 2}}
     end
   end
@@ -59,18 +61,25 @@ defmodule Wanda.Core do
   defp frame(core, seq, type, body),
     do: Envelope.encode(%{seq: seq, type: type, run_id: core.run_id, body: body})
 
-  defp collect(port, probe, effects) do
-    case CorePort.receive_frame(port, @timeout) do
-      {:ok, ^probe} ->
-        {:ok, Enum.reverse(effects)}
+  # One deadline for the whole answer: a core that keeps writing does not get longer for it.
+  defp collect(port, probe, effects, deadline) do
+    case deadline - System.monotonic_time(:millisecond) do
+      remaining when remaining <= 0 ->
+        {:error, :timeout}
 
-      {:ok, payload} ->
-        with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
-          collect(port, probe, [%{type: type, body: body} | effects])
+      remaining ->
+        case CorePort.receive_frame(port, remaining) do
+          {:ok, ^probe} ->
+            {:ok, Enum.reverse(effects)}
+
+          {:ok, payload} ->
+            with {:ok, %{type: type, body: body}} <- Envelope.decode(payload) do
+              collect(port, probe, [%{type: type, body: body} | effects], deadline)
+            end
+
+          {:error, reason} ->
+            {:error, reason}
         end
-
-      {:error, reason} ->
-        {:error, reason}
     end
   end
 end
