@@ -8,7 +8,7 @@ A wave holds the phases whose dependencies are all in earlier waves, so its phas
 
 | Wave | Phases | Milestones | Waits on the owner |
 |---|---|---|---|
-| 1 | 2, 10 | v1.0, v2.0 | Session Provider source; install of Kata and Nomad |
+| 1 | 10 (merged; 10.3 and 10.5 open) | v2.0 | |
 | 2 | 11 | v2.0 | |
 | 3 | 12, 18, 22 | v3.0, v4.0, v5.0 | What the Space may call |
 | 4 | 13, 15, 19, 20 | v3.0, v4.0 | |
@@ -24,28 +24,7 @@ Every issue is done only when its sub-issues are, its pull requests are merged w
 
 ### Phase 2: Session Provider round trip
 
-```text
-PRD
-Problem: Wanda has no real model. Nothing shows that a program outside Muse can get one reply
-  through the Session Provider, and "Wanda drives" depends on a single-step request that is not
-  known to exist (SPEC section 13.3).
-Outcome: A recorded, repeatable way to send one prompt and receive its reply, and a decided loop mode.
-Requirements: SPK-01
-Depends on: phase 1 (done)
-Acceptance:
-  1. A program the owner controls receives the reply to a test prompt.
-  2. Steps, limits, latency and usage charged are written down.
-  3. The loop mode is decided from that evidence.
-  4. The provider's source is under version control.
-Out of scope: the adapter itself (phase 11).
-Needs the owner: access to the provider's source on the Muse machine.
-```
-
-- [ ] 2.1 Read the provider's source and put it under version control. Shows: the repository and commit.
-- [ ] 2.2 Write down its wire protocol: envelope, ordering, retries. Shows: a protocol page checked against the source.
-- [ ] 2.3 One-prompt probe program with a scripted fake of the provider. Shows: a test against the fake.
-- [ ] 2.4 Live round trip, with latency and usage recorded. Shows: the dated record.
-- [ ] 2.5 Decide the loop mode and update SPEC sections 13 and 17. Shows: the decision row in PROJECT.md.
+Dropped on 24 December 2026: Claude Duet drives the loop and Wanda serves its tools over MCP, so no model provider is needed (SPEC section 13).
 
 ### Phase 10: Wanda's own machine
 
@@ -62,41 +41,35 @@ Acceptance:
   3. A guest has no network unless granted.
 Constraints: an Asterinas guest cannot create named pipes in the shared folder (03-01 summary).
 Needs the owner: root for the install.
-State: in pull request 13; the install as it now stands has not been run end to end.
+State: merged as pull request 13. Both guest kernels pass the live test; the uninstall has not been run end to end.
 ```
 
-- [ ] 10.1 Guest image and job definition, with a token that can only dispatch and attach. Shows: tests with a stand-in Nomad.
-- [ ] 10.2 One guest per session in the host, ended with the session. Shows: two sessions that cannot see each other.
+- [x] 10.1 Guest image and job definition, with a token that can only dispatch and attach. Shows: tests with a stand-in Nomad.
+- [x] 10.2 One guest per session in the host, ended with the session. Shows: two sessions that cannot see each other.
 - [ ] 10.3 Install and uninstall that leave nothing behind. Shows: a clean install, uninstall and reinstall on the server.
-- [ ] 10.4 Live check of both guest kernels through Nomad. Shows: the live test's output for each kernel.
+- [x] 10.4 Live check of both guest kernels through Nomad. Shows: the live test's output for each kernel.
 - [ ] 10.5 Point the Claude connector's `work` access at guests. Shows: a command from the connector that runs in a guest.
 
 ## Wave 2
 
-### Phase 11: Session Provider adapter
+### Phase 11: MCP tool server
 
 ```text
 PRD
-Problem: Sessions run only with a scripted model.
-Outcome: A task created from KanbanOS or the Space is done by Wanda on its own machine.
+Problem: Claude Duet drives the loop, and nothing serves Wanda's tools to it.
+Outcome: A task created from KanbanOS or the Space is done by Claude Duet with Wanda's tools on
+  Wanda's machine.
 Requirements: SP-01, SP-02
-Depends on: phases 2, 9 (done), 10
-Interface:
-  behaviour Wanda.SessionProvider
-    open(session_ref, meta)         -> {:ok, provider_session}
-    turn(provider_session, request) -> stream of delta | tool_calls | done | error
-    cancel(provider_session, turn)
-    resume(provider_session, after_seq)
-  envelope: {v, type, session_id, turn_id, seq, idempotency_key, sent_at, payload}
+Depends on: phases 9 (done), 10 (done)
 Acceptance:
   1. A session created from KanbanOS or the Space completes a small coding task.
-  2. Dropping the connection mid-turn resumes without a lost or doubled turn.
-  3. The scripted fake adapter passes the same tests.
+  2. Dropping the connection mid-call resumes without a lost or doubled tool call.
+  3. A scripted MCP client passes the same tests.
 ```
 
-- [ ] 11.1 The behaviour and the scripted fake. Shows: the conformance tests pass on the fake.
-- [ ] 11.2 Envelope with persist-before-acknowledge and idempotency keys. Shows: duplicate and reordered frames tests.
-- [ ] 11.3 Provider adapter over the link, with resume. Shows: a test that drops the link mid-turn.
+- [ ] 11.1 The MCP server for the guest tools, with policy and approvals. Shows: a scripted MCP client passes the tests.
+- [ ] 11.2 Calls persisted before they are acknowledged, answered once by id. Shows: duplicate-call tests.
+- [ ] 11.3 Reconnect without a lost or doubled call. Shows: a test that drops the link mid-call.
 - [ ] 11.4 Sessions created from KanbanOS or the Space, reporting back. Shows: the live task.
 
 ## Wave 3
@@ -148,7 +121,7 @@ PRD
 Problem: The Space cannot show or steer a Wanda session.
 Outcome: A Phoenix API and Channels, a LiveView status page, and Space server actions that call Wanda.
 Requirements: SP-03
-Depends on: phases 2 and 11
+Depends on: phase 11
 Acceptance:
   1. The Space shows a running session's progress.
   2. An approval answered in the Space reaches the session and is checked on the server.
