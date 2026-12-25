@@ -144,7 +144,7 @@ done < <(printf '%s\n' "$dist" && cat "$dist/source")
 # Only the address is taken from a line, so nothing else of that file gets into the new site.
 allow="$(sed -nE 's/^[[:space:]]*allow[[:space:]]+([0-9a-fA-F:./]+);.*/        allow \1;/p' "$allow_from" | sort -u)"
 [[ -n $allow ]] || die "$allow_from has no allow lines"
-for tool in node nginx certbot systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+for tool in node nginx certbot curl systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 # PrivatePIDs, which keeps a command from seeing other processes, is silently ignored before 257.
 version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 ((version >= 257)) || die "systemd $version is too old: 257 or later is needed"
@@ -208,7 +208,7 @@ fi
 # The unit covers /home and /root itself; a home elsewhere is named.
 hidden=""
 for home_path in "${homes[@]}"; do
-	[[ $home_path == /home/* || $home_path == /root* ]] || hidden+="$home_path:ro "
+	[[ $home_path == /home/* || $home_path == /root || $home_path == /root/* ]] || hidden+="$home_path:ro "
 done
 
 unit="$(<"$dist/deploy/wanda-bridge.service")"
