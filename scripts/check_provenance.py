@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-# Origin: forge
+# Origin: wanda
 """Fail when a source file has no recorded origin, or is ported from a source not cleared for it.
 
 Every code file says where it came from in a comment among its first five lines:
 
-    Origin: forge                  written here
+    Origin: wanda                  written here
     Origin: <source>:<path>        ported from <path> of a source in sources.toml
 
 The gate fails closed: a code file without that line, or one it cannot read, is an error. A code
 file is one with a known suffix, in any case, a Bazel file, or a script that starts with `#!`.
 
 It checks what a file declares, not where its text really came from: review has to catch a port
-declared as `forge`. With `--cleared`, only sources in that manifest (the base branch's) may be
+declared as `wanda`. With `--cleared`, only sources in that manifest (the base branch's) may be
 ported from, on that manifest's terms, so one change cannot clear a source and take from it.
 """
 
@@ -83,7 +83,7 @@ def origin_of(text: str) -> str | None:
 
 def check_origin(origin: str, sources: dict[str, dict], notice: str) -> str | None:
     """Why this origin is not allowed, or None."""
-    if origin == "forge":
+    if origin == "wanda":
         return None
     name, _, path = origin.partition(":")
     source = sources.get(name)

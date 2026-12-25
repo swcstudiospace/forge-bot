@@ -1,9 +1,9 @@
-# Origin: forge
-defmodule Forge.CodingTextTest do
+# Origin: wanda
+defmodule Wanda.CodingTextTest do
   @moduledoc "What a model was shown, and a file as lines."
   use ExUnit.Case, async: true
 
-  alias Forge.Executor.Guest.{Shown, Text}
+  alias Wanda.Executor.Guest.{Shown, Text}
 
   defp tool(name, content, status \\ "ok"),
     do: %{"role" => "tool", "name" => name, "status" => status, "content" => content}

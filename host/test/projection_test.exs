@@ -1,8 +1,8 @@
-# Origin: forge
-defmodule Forge.ProjectionTest do
+# Origin: wanda
+defmodule Wanda.ProjectionTest do
   use ExUnit.Case, async: true
 
-  alias Forge.Projection
+  alias Wanda.Projection
 
   @ends MapSet.new(["finish"])
 

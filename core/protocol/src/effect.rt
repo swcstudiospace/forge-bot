@@ -1,10 +1,10 @@
-// Origin: forge
+// Origin: wanda
 
 //! Writes an effect of the turn loop as the frame that asks the host for it. Ids and names are
 //! strings that were read without a backslash, so they are written between quotes as they are.
 
 use crate::session::push_decimal;
-use forge_turn::types::{Call, Effect, Lane, Point, Reason, Refusal, Row, Source, Status, Why};
+use wanda_turn::types::{Call, Effect, Lane, Point, Reason, Refusal, Row, Source, Status, Why};
 
 fn push(out: &mut Vec<u8>, text: &[u8]) {
     out.extend_from_slice(text);

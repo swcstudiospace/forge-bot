@@ -1,5 +1,5 @@
-# Origin: forge
-defmodule Forge.ConformanceTest do
+# Origin: wanda
+defmodule Wanda.ConformanceTest do
   @moduledoc """
   Plays each recorded transcript against the core binary. A transcript is one JSON object per line:
   `{"in": {...}}` is an event that the host sends, and the `{"out": {...}}` lines after it are all
@@ -7,7 +7,7 @@ defmodule Forge.ConformanceTest do
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{CorePort, Envelope}
+  alias Wanda.{CorePort, Envelope}
 
   @run_id "run-1"
   @transcripts Path.expand("core/conformance/transcripts")
@@ -23,7 +23,7 @@ defmodule Forge.ConformanceTest do
 
   # A Rattle binary needs AVX2. Without it, it runs under QEMU's processor.
   defp start do
-    core = Path.expand("core/main/forge_core")
+    core = Path.expand("core/main/wanda_core")
 
     {executable, args} =
       if File.read!("/proc/cpuinfo") =~ ~r/\bavx2\b/,

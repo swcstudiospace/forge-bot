@@ -1,19 +1,19 @@
-# Origin: forge
+# Origin: wanda
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 # The protocol: bytes in, events to the turn loop, bytes out, no IO. Building it proves that no function in it
 # panics or runs forever.
 rattle_library(
-    name = "forge_protocol",
+    name = "wanda_protocol",
     visibility = ["//visibility:public"],
     deps = [
-        "//core/edit:forge_edit",
-        "//core/turn:forge_turn",
+        "//core/edit:wanda_edit",
+        "//core/turn:wanda_turn",
         "@rattle//library/std",
     ],
 )
 
 rattle_test(
-    name = "forge_protocol_test",
-    crate = ":forge_protocol",
+    name = "wanda_protocol_test",
+    crate = ":wanda_protocol",
 )

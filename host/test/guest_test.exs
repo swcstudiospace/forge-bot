@@ -1,10 +1,10 @@
-# Origin: forge
-defmodule Forge.GuestTest do
+# Origin: wanda
+defmodule Wanda.GuestTest do
   @moduledoc "The guest's tools, against the real executor."
   use ExUnit.Case, async: true
 
-  alias Forge.Executor.Guest, as: Tools
-  alias Forge.Guest
+  alias Wanda.Executor.Guest, as: Tools
+  alias Wanda.Guest
 
   setup do
     base =
@@ -18,7 +18,7 @@ defmodule Forge.GuestTest do
     File.write!(Path.join(base, "secret"), "outside")
     on_exit(fn -> File.rm_rf!(base) end)
 
-    executor = Path.expand("guest/forge-executor")
+    executor = Path.expand("guest/wanda-executor")
     guest = start_supervised!({Guest, executor: executor, root: tree}, restart: :temporary)
     %{base: base, tree: tree, guest: guest}
   end

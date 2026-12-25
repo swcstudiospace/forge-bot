@@ -1,7 +1,7 @@
-# Requirements: Forge
+# Requirements: Wanda
 
 **Defined:** 2026-12-22
-**Core Value:** A session given to Forge is carried through to the end, on Forge's own machine, and survives any crash or restart without losing or repeating work.
+**Core Value:** A session given to Wanda is carried through to the end, on Wanda's own machine, and survives any crash or restart without losing or repeating work.
 
 ## v1 Requirements
 
@@ -14,7 +14,7 @@
 ### Risk spikes
 
 - [ ] **SPK-01**: One prompt reaches Muse through the Session Provider path and its reply returns to a program the owner controls, with the steps recorded
-- [ ] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
+- [x] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
 
 ### Core
 
@@ -47,10 +47,10 @@
 
 ### Session Provider and Space
 
-- [ ] **SP-01**: A session created from KanbanOS or the Space runs in Forge and reports back to it
+- [ ] **SP-01**: A session created from KanbanOS or the Space runs in Wanda and reports back to it
 - [ ] **SP-02**: A dropped connection resumes without a lost or doubled turn
-- [ ] **SP-03**: The Space shows a Forge session's progress and can answer an approval, authorised on the server
-- [ ] **SP-04**: Forge takes over the Space's work from Omega Prime with a tested way back
+- [ ] **SP-03**: The Space shows a Wanda session's progress and can answer an approval, authorised on the server
+- [ ] **SP-04**: Wanda takes over the Space's work from Omega Prime with a tested way back
 
 ### Context, memory and skills
 
@@ -71,9 +71,9 @@
 ### Plugins
 
 - [ ] **PLG-01**: A plugin attaches through one manifest and passes the conformance suite, and its crash does not affect a session
-- [ ] **PLG-02**: Realm and Substrate work with Forge under their own identity
-- [ ] **PLG-03**: Ultrathink plans a Forge prompt and its plan reaches the session
-- [ ] **PLG-04**: Core and Swarm run their work in Forge sessions
+- [ ] **PLG-02**: Realm and Substrate work with Wanda under their own identity
+- [ ] **PLG-03**: Ultrathink plans a Wanda prompt and its plan reaches the session
+- [ ] **PLG-04**: Core and Swarm run their work in Wanda sessions
 
 ### Deployment and hardening
 
@@ -105,7 +105,7 @@
 |---|---|---|
 | FND-01, FND-02, FND-03 | 1 | Pending |
 | SPK-01 | 2 | Pending |
-| SPK-02 | 3 | Pending |
+| SPK-02 | 3 | Done |
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |
 | HOST-01, HOST-02, HOST-03, HOST-04 | 6 | Done |

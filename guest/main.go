@@ -1,6 +1,6 @@
-// Origin: forge
+// Origin: wanda
 
-// forge-executor runs a session's tool calls in one work tree. It speaks the executor protocol on
+// wanda-executor runs a session's tool calls in one work tree. It speaks the executor protocol on
 // its standard input and output (docs/EXECUTOR.md) and writes what went wrong to standard error.
 package main
 
@@ -16,16 +16,16 @@ import (
 	"github.com/swcstudiospace/forge-bot/guest/executor"
 )
 
-const tokenName = "FORGE_EXECUTOR_TOKEN"
+const tokenName = "WANDA_EXECUTOR_TOKEN"
 
 func main() {
 	log.SetFlags(0)
-	log.SetPrefix("forge-executor: ")
+	log.SetPrefix("wanda-executor: ")
 	root := flag.String("root", "", "the work tree")
 	flag.Parse()
 	token := os.Getenv(tokenName)
 	if *root == "" || token == "" || flag.NArg() != 0 {
-		log.Fatalf("usage: %s=... forge-executor --root DIR", tokenName)
+		log.Fatalf("usage: %s=... wanda-executor --root DIR", tokenName)
 	}
 	if err := errors.Join(os.Unsetenv(tokenName), os.Setenv("PATH", executor.DefaultPath)); err != nil {
 		log.Fatal(err)

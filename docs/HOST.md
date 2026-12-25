@@ -5,26 +5,26 @@ How a session is kept and taken up again. The design is in [SPEC.md](SPEC.md) se
 ## Processes
 
 ```
-Forge.Host (rest_for_one)
+Wanda.Host (rest_for_one)
 ├── Registry: the wardens, by session
 ├── Registry: the subscribers, by session
 ├── DynamicSupervisor
-│   └── Forge.Warden, one for each session
-│       └── Forge.Session: its journal, its core process and its tasks
-└── Forge.Recovery: runs once at boot
+│   └── Wanda.Warden, one for each session
+│       └── Wanda.Session: its journal, its core process and its tasks
+└── Wanda.Recovery: runs once at boot
 ```
 
-A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Forge.Provider`, `Forge.Executor`, `Forge.Approver`, `Forge.Questioner` and `Forge.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A cancel kills what runs; what had already answered keeps its content, such as the name of a job that started. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
+A session calls the model, the executor, the approver, the questioner and the hooks through the behaviours `Wanda.Provider`, `Wanda.Executor`, `Wanda.Approver`, `Wanda.Questioner` and `Wanda.Hooks`, each in a task of its own. With no approver configured, a call that needs one is refused. A cancel kills what runs; what had already answered keeps its content, such as the name of a job that started. A call's output reaches subscribers as it arrives, as `{:output, call_id, output}`; it is not journalled, only the result is.
 
 ## Policy, plan mode and questions
 
 What a call may do is decided by the core ([PROTOCOL.md](PROTOCOL.md#the-policy)). The host gives it three things as each turn opens.
 
 - **The declarations.** Each tool declares its effect class and may declare a decision.
-- **The operator's rules** (`policy`, a `Forge.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Forge.Policy.JsonFile` reads them from a file. When they cannot be read, within 2 s, every tool is denied for that turn.
-- **The mode.** `Forge.Host.mode/3` puts a session in plan mode or takes it out. The change is journalled before it holds, so it outlives a restart. It holds at once for every call that has not started, and an approval that is open when plan mode starts is refused. A call or a background job that is already running is not ended.
+- **The operator's rules** (`policy`, a `Wanda.Policy`): a decision for each tool that they name, in place of the declared one. They are read at each turn, so a change holds from the next. `Wanda.Policy.JsonFile` reads them from a file. When they cannot be read, within 2 s, every tool is denied for that turn.
+- **The mode.** `Wanda.Host.mode/3` puts a session in plan mode or takes it out. The change is journalled before it holds, so it outlives a restart. It holds at once for every call that has not started, and an approval that is open when plan mode starts is refused. A call or a background job that is already running is not ended.
 
-`clarify` (`Forge.Clarify`) is the host's own tool: the model puts a question, the configured `Forge.Questioner` answers it, and the executor never sees it. It is a pure wait, so a new message from the operator sets it aside. A question is not a permission, and an answer allows nothing. With no questioner, the model is told that no one is there.
+`clarify` (`Wanda.Clarify`) is the host's own tool: the model puts a question, the configured `Wanda.Questioner` answers it, and the executor never sees it. It is a pure wait, so a new message from the operator sets it aside. A question is not a permission, and an answer allows nothing. With no questioner, the model is told that no one is there.
 
 Approvals are of one call. The approver sees the arguments that will run, and nothing is remembered for the next call. An approval of a command is of its text, not of the files that it runs: where that matters, make `edit` and `write` ask too. None of this is a sandbox; the guest is (SPEC section 11).
 
@@ -47,7 +47,7 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 | `gave_up`, `revived`, `suspended`, `resumed` | |
 | `mode` | The operator changes the mode, before the core is told |
 
-The queue, the turn in progress and the model's context are all folds over these entries (`Forge.Projection`). `parent` is kept so that the log can become a tree when branching is built.
+The queue, the turn in progress and the model's context are all folds over these entries (`Wanda.Projection`). `parent` is kept so that the log can become a tree when branching is built.
 
 ## One writer
 
@@ -73,7 +73,7 @@ Each thing that a session waits for has a deadline (`deadlines`): 10 minutes for
 
 ## Restarts
 
-A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Forge.Host.revive/2` does. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused.
+A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Wanda.Host.revive/2` does. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused.
 
 At boot, only a journal that shows unfinished work from the last 24 hours starts its session, one at a time.
 

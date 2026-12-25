@@ -1,7 +1,7 @@
-# Origin: forge
-defmodule Forge.PolicyTest.Source do
+# Origin: wanda
+defmodule Wanda.PolicyTest.Source do
   @moduledoc false
-  @behaviour Forge.Policy
+  @behaviour Wanda.Policy
 
   @impl true
   def rules(:raises), do: raise("no policy today")
@@ -9,9 +9,9 @@ defmodule Forge.PolicyTest.Source do
   def rules(answer), do: answer
 end
 
-defmodule Forge.PolicyTest.Answer do
+defmodule Wanda.PolicyTest.Answer do
   @moduledoc false
-  @behaviour Forge.Questioner
+  @behaviour Wanda.Questioner
 
   @impl true
   def ask(question, {test, answer}) do
@@ -20,16 +20,16 @@ defmodule Forge.PolicyTest.Answer do
   end
 end
 
-defmodule Forge.PolicyTest do
+defmodule Wanda.PolicyTest do
   @moduledoc """
   The operator's rules as the host reads them, and what `clarify` takes and gives (SPEC sections
   6.2 and 7). What the core does with a decision is shown by its transcripts.
   """
   use ExUnit.Case, async: true
 
-  alias Forge.{Clarify, Policy}
-  alias Forge.Policy.JsonFile
-  alias Forge.PolicyTest.{Answer, Source}
+  alias Wanda.{Clarify, Policy}
+  alias Wanda.Policy.JsonFile
+  alias Wanda.PolicyTest.{Answer, Source}
 
   @moduletag :capture_log
 
@@ -61,7 +61,7 @@ defmodule Forge.PolicyTest do
       assert decisions({Source, source}) == ["deny", "deny", "deny"], inspect(source)
     end
 
-    assert decisions({Forge.PolicyTest.NoSuchSource, nil}) == ["deny", "deny", "deny"]
+    assert decisions({Wanda.PolicyTest.NoSuchSource, nil}) == ["deny", "deny", "deny"]
   end
 
   test "rules are read from a file of one shape, and nothing else" do
