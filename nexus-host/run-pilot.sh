@@ -204,88 +204,16 @@ mkdir -p "$(dirname "$LOG")"
 # No `exec > >(tee ...)`: process-substitution tee is async and can lose the tail at
 # exit. The body runs as run_pilot_body piped to tee below.
 
-# Binds and seed params hardcode C-1..C-8 by creation order, so verify
-# each CREATE CONCEPT probe actually yielded its expected id before
-# use. Exact-token match only: C-1 must not match C-10. $3 (optional)
-# is the expected concept name, verifying the name-to-id mapping.
-check_id() {
-  # Anchor to structured probe JSON (everything after the status
-  # line) and to byte offsets: the expected id and name must occur
-  # as complete JSON strings (fixed-string match, so C-1 cannot
-  # match inside C-10 or an evidence payload), and together they
-  # must precede every other quoted C-<n> token. Mere presence
-  # somewhere would also pass when an embedded reference to a
-  # different concept appears before (or between) the created
-  # concept's id/name; requiring the pair first proves the mapping.
-  local json=${2#*$'\n'} idpos namepos otherpos pair_end off tok rest
-  idpos=$(printf '%s\n' "$json" | grep -boF -- "\"$1\"" | head -n 1 | cut -d: -f1 || true)
-  if [ -z "$idpos" ]; then
-    echo "ERROR: expected concept id \"$1\" (complete JSON string) in probe output, got: $2" >&2; exit 1
+# Binds and seed params hardcode C-1..C-8 by creation order, so each probe must have created
+# exactly those. Its reply is a status line and then JSON whose "handles" maps each handle of the
+# statement, which names the concept, to the new id.
+check_handle() {
+  if ! python3 -I -c 'import json, sys
+reply = sys.stdin.read()
+handles = json.loads(reply[reply.index("{"):])["handles"]
+sys.exit(handles.get(sys.argv[1]) != sys.argv[2])' "$1" "$2" <<<"$3"; then
+    echo "ERROR: expected ?$1 to be $2 in probe output, got: $3" >&2; exit 1
   fi
-  pair_end=$idpos
-  if [ -n "${3:-}" ]; then
-    namepos=$(printf '%s\n' "$json" | grep -boF -- "\"$3\"" | head -n 1 | cut -d: -f1 || true)
-    if [ -z "$namepos" ]; then
-      echo "ERROR: expected concept name \"$3\" (complete JSON string) for $1 in probe output, got: $2" >&2; exit 1
-    fi
-    if [ "$namepos" -gt "$pair_end" ]; then pair_end=$namepos; fi
-  fi
-  otherpos=""
-  while IFS=: read -r off tok; do
-    [ -n "$off" ] || continue
-    if [ "$tok" != "\"$1\"" ]; then otherpos=$off; break; fi
-  done <<EOF
-$(printf '%s\n' "$json" | grep -boE '"C-[0-9]+"' || true)
-EOF
-  if [ -n "$otherpos" ] && [ "$otherpos" -le "$pair_end" ]; then
-    echo "ERROR: concept id \"$1\"/name is not the first concept pair in probe output (another C-<n> token precedes or intervenes); cannot prove the id-name mapping, got: $2" >&2; exit 1
-  fi
-}
-
-# Classes are created in one statement: verify each expected pair
-# (C-4,"class: codebase invariant")...(C-8,"class: gate state")
-# occurs as complete JSON strings and that the pairs do not
-# interleave: pair i's id and name (in either field order) must
-# both precede pair i+1's. First-occurrence order over the whole
-# output alone would pass when an embedded reference to another
-# concept (C-1..C-3, an evidence payload) precedes the creations;
-# restricting to the C-4..C-8 ids/names and requiring
-# non-interleaving pairs proves each creation maps as hardcoded.
-check_classes_ordered() {
-  local json=${1#*$'\n'} prev_end=0 i id name idpos namepos pair_min pair_end off tok otherpos
-  local -a _ids=(4 5 6 7 8)
-  local -a _names=("class: codebase invariant" "class: recurring defect pattern" "class: repo convention" "class: tooling fact" "class: gate state")
-  for i in 0 1 2 3 4; do
-    id="C-${_ids[$i]}"; name=${_names[$i]}
-    idpos=$(printf '%s\n' "$json" | grep -boF -- "\"$id\"" | head -n 1 | cut -d: -f1 || true)
-    namepos=$(printf '%s\n' "$json" | grep -boF -- "\"$name\"" | head -n 1 | cut -d: -f1 || true)
-    if [ -z "$idpos" ] || [ -z "$namepos" ]; then
-      echo "ERROR: expected class pair $id / \"$name\" (complete JSON strings) in classes probe output, got: $1" >&2; exit 1
-    fi
-    pair_min=$idpos; pair_end=$idpos
-    if [ "$namepos" -lt "$pair_min" ]; then pair_min=$namepos; fi
-    if [ "$namepos" -gt "$pair_end" ]; then pair_end=$namepos; fi
-    if [ "$pair_min" -le "$prev_end" ]; then
-      echo "ERROR: class pairs out of order/interleaved at $id / \"$name\" (expected C-4..C-8 paired in creation order), got: $1" >&2; exit 1
-    fi
-    # Like check_id: no OTHER quoted C-<n> token (C-1..C-3 or another
-    # class id) may precede/intervene this pair within its own window
-    # (prev_end, pair_end] — tokens from earlier verified pairs sit at
-    # or before prev_end and are legitimate. An embedded echo/reference
-    # in this window would otherwise shift pair_min and pass with a
-    # wrong id-name mapping.
-    otherpos=""
-    while IFS=: read -r off tok; do
-      [ -n "$off" ] || continue
-      if [ "$tok" != "\"$id\"" ] && [ "$off" -gt "$prev_end" ] && [ "$off" -le "$pair_end" ]; then otherpos=$off; break; fi
-    done <<EOF
-$(printf '%s\n' "$json" | grep -boE '"C-[0-9]+"' || true)
-EOF
-    if [ -n "$otherpos" ]; then
-      echo "ERROR: class pair $id / \"$name\" is not the first concept pair in probe output (another C-<n> token precedes or intervenes); cannot prove the id-name mapping, got: $1" >&2; exit 1
-    fi
-    prev_end=$pair_end
-  done
 }
 
 run_pilot_body() {
@@ -306,11 +234,10 @@ exec {SERVER_LOCK_FD}>&-
 
 echo "=== actor concepts ==="
 n=1
-for spec in 'forge|Forge (Duet review leg)' 'cosmo|Cosmo (Super Intelligence)' 'ove|Ove (owner)'; do
-  a=${spec%%|*}; name=${spec#*|}
+for a in forge cosmo ove; do
   out=$("$H" probe --db "$D" --as system --file "$K/actor-$a.kip")
   echo "$out"
-  check_id "C-$n" "$out" "$name"
+  check_handle "$a" "C-$n" "$out"
   n=$((n + 1))
 done
 
@@ -322,7 +249,7 @@ echo "=== bindings (class=self, assurance=verified) ==="
 echo "=== taxonomy classes ==="
 out=$("$H" probe --db "$D" --as system --file "$K/classes.kip")
 echo "$out"
-check_classes_ordered "$out"
+for i in 1 2 3 4 5; do check_handle "c$i" "C-$((i + 3))" "$out"; done
 
 echo "=== draft predicates ==="
 for p in must-satisfy classified-as has-gate-state runs-on lacks-capability; do
