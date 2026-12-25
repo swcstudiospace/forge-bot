@@ -7,7 +7,7 @@ usage() {
 	cat <<'HELP'
 Usage:
   sudo DIST/deploy/install.sh --domain NAME --tree DIR --access read|edit|work \
-       --allow-from NGINX_SITE [--user NAME] [--network]
+       --allow-from NGINX_SITE [--user NAME] [--network] [--agree-tos --email ADDRESS]
   sudo DIST/deploy/install.sh --uninstall [--purge]
 
   --domain      the public name of the connector; its DNS must point here first
@@ -17,6 +17,8 @@ Usage:
   --allow-from  an nginx site of yours whose allow lines admit Claude's servers only
   --user        whose files the tools work on (default: the owner of --tree)
   --network     let commands reach the network (default: they cannot)
+  --agree-tos   with --email, only where certbot has no account yet: you accept
+                the terms of Let's Encrypt, and it may write to ADDRESS
   --purge       with --uninstall, also delete the sign-in secrets and the sessions
 HELP
 }
@@ -36,6 +38,7 @@ check_nginx() {
 }
 
 domain="" tree="" access="" allow_from="" user="" network="no" uninstall="no" purge="no"
+account=()
 while (($#)); do
 	case "$1" in
 	--domain) domain="${2:?}" && shift 2 ;;
@@ -44,6 +47,8 @@ while (($#)); do
 	--allow-from) allow_from="${2:?}" && shift 2 ;;
 	--user) user="${2:?}" && shift 2 ;;
 	--network) network="yes" && shift ;;
+	--agree-tos) account+=(--agree-tos) && shift ;;
+	--email) account+=(--email "${2:?}") && shift 2 ;;
 	--uninstall) uninstall="yes" && shift ;;
 	--purge) purge="yes" && shift ;;
 	-h | --help) usage && exit 0 ;;
@@ -83,7 +88,11 @@ dist="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 [[ $tree == /* && -d $tree ]] || die "--tree must be a directory, given from /"
 tree="$(readlink -f "$tree")"
 [[ $tree =~ ^/[A-Za-z0-9_./-]+$ ]] || die "--tree may hold only letters, digits, _ . - and /"
-[[ $tree != / && $tree != /home && $tree != /data && $tree != /etc ]] || die "--tree is too wide"
+case "$tree/" in
+// | /home/ | /data/ | /boot/* | /dev/* | /etc/* | /opt/* | /proc/* | /run/* | /sys/* | /tmp/* | /usr/* | /var/*)
+	die "--tree is too wide, or part of the system"
+	;;
+esac
 user="${user:-$(stat -c %U "$tree")}"
 [[ $user != root ]] || die "the tools may not run as root"
 # `|| true`: with no such user, the check below says so instead of the script just ending.
@@ -102,26 +111,29 @@ while read -r other_device other_root other_target; do
 	other="${other_target%/}${inside#"${other_root%/}"}"
 	[[ $other != "$user_home" && $other -ef $user_home ]] && homes+=("$other")
 done < <(findmnt -rno MAJ:MIN,FSROOT,TARGET)
-# Whether the tree is this path or holds it, by any name of either.
-tree_holds() {
-	local above="$1"
+# Whether the second path is the first or lies in it, by any name of either.
+holds() {
+	local above="$2"
 	while :; do
-		[[ ! $above -ef $tree ]] || return 0
+		[[ ! $above -ef $1 ]] || return 0
 		[[ $above != / ]] || return 1
 		above="$(dirname "$above")"
 	done
 }
 for home_path in "${homes[@]}"; do
-	! tree_holds "$home_path" || die "--tree may not be a home folder or hold one"
+	! holds "$tree" "$home_path" || die "--tree may not be a home folder or hold one"
 done
-# What is built is installed as root, so no tool may be able to change it or what it is built from.
+# What is built is installed as root, so no tool may be able to change it or what it is built
+# from: neither may lie in the tree, and the tree may not lie in them.
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
 while IFS= read -r built; do
-	! tree_holds "$(readlink -f "$built")" ||
-		die "--tree holds $built, which the next install runs as root: build from a clone, into a folder, outside the tree"
+	built="$(readlink -f "$built")"
+	! holds "$tree" "$built" && ! holds "$built" "$tree" ||
+		die "--tree overlaps $built, which the next install runs as root: build from a clone, into a folder, apart from the tree"
 done < <(printf '%s\n' "$dist" && cat "$dist/source")
-[[ $tree != */.* ]] || die "--tree may not be a hidden folder or lie in one"
+[[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
+! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
 allow="$(grep -E '^[[:space:]]*allow[[:space:]]+[0-9a-fA-F:./]+;' "$allow_from" | sed -E 's/^[[:space:]]*/        /' | sort -u || true)"
 [[ -n $allow ]] || die "$allow_from has no allow lines"
 for tool in node nginx certbot systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
@@ -130,6 +142,8 @@ version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 ((version >= 257)) || die "systemd $version is too old: 257 or later is needed"
 grep -qw avx2 /proc/cpuinfo || command -v qemu-x86_64 >/dev/null || die "qemu-x86_64 is needed on this processor"
 node="$(command -v node)"
+[[ ! -f $etc/front.env ]] || grep -qx "PUBLIC_URL=https://$domain" "$etc/front.env" ||
+	die "$etc/front.env is for another name; move it away first"
 
 getent group wanda-bridge >/dev/null || groupadd --system wanda-bridge
 id wanda-front >/dev/null 2>&1 ||
@@ -174,7 +188,6 @@ if [[ ! -f $etc/front.env ]]; then
 	fresh="yes"
 	(umask 077 && "$node" "$home/app/bin/setup.mjs" "https://$domain" "$etc/front.env")
 fi
-grep -qx "PUBLIC_URL=https://$domain" "$etc/front.env" || die "$etc/front.env is for another name; move it away first"
 
 if [[ $access == read ]]; then
 	tree_access="BindReadOnlyPaths=$tree"
@@ -210,7 +223,11 @@ if [[ ! -f /etc/letsencrypt/live/$domain/fullchain.pem ]]; then
 	printf 'server {\n    listen 80;\n    server_name %s;\n}\n' "$domain" >"$site"
 	ln -sfn "$site" /etc/nginx/sites-enabled/wanda-connector
 	check_nginx
-	certbot certonly --nginx --non-interactive -d "$domain"
+	if ! certbot certonly --nginx --non-interactive "${account[@]}" -d "$domain"; then
+		rm -f -- /etc/nginx/sites-enabled/wanda-connector
+		systemctl reload nginx
+		die "certbot got no certificate (with no account yet, add --agree-tos --email ADDRESS)"
+	fi
 fi
 printf '%s\n' "$full" >"$site"
 ln -sfn "$site" /etc/nginx/sites-enabled/wanda-connector

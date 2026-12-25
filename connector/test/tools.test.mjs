@@ -93,5 +93,7 @@ test('text is rendered for a model, and cut at its limit', () => {
   assert.equal(render({ ok: true, content: [1, 2] }), '[1,2]');
   assert.equal(render({ ok: false, status: 'unknown', content: null, notice: 'New session.' }), 'New session.\n[unknown]');
   assert.ok(render({ ok: true, content: 'x'.repeat(MAX_TEXT + 1) }).endsWith('characters]'));
+  // A cut through the middle of a character leaves no half of it.
+  assert.ok(render({ ok: true, content: `${'x'.repeat(MAX_TEXT - 1)}\u{1F600}` }).isWellFormed());
   assert.deepEqual(annotations('write').openWorldHint, false);
 });

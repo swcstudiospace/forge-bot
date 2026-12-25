@@ -42,7 +42,8 @@ export function render(result) {
     parts.push(JSON.stringify(content));
   }
   const text = parts.join('\n');
-  return text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n[cut at ${MAX_TEXT} characters]` : text;
+  // The cut may fall inside a character of two units, whose half is not sent on.
+  return text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT).toWellFormed()}\n[cut at ${MAX_TEXT} characters]` : text;
 }
 
 const reply = (result) => ({ content: [{ type: 'text', text: render(result) }], isError: !result.ok });

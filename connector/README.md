@@ -44,7 +44,7 @@ A session is left for a new one before its journal is full. Claude is told, and 
 
 You need systemd 257 or later, a DNS name that points straight at the server (not through a proxy), nginx with certbot, Node 22, the Rattle compiler for the pinned commit, and `qemu-x86_64` on a processor without AVX2.
 
-As yourself, from a clone that is **not** inside the folder that the tools will work in. What you build there is installed as root, so no tool may be able to change it; the install refuses a tree that holds the clone or the built folder.
+As yourself, from a clone that is **not** inside the folder that the tools will work in. What you build there is installed as root, so no tool may be able to change it; the install refuses a tree that overlaps the clone or the built folder.
 
 ```sh
 git clone https://github.com/swcstudiospace/forge-bot ~/wanda-release && cd ~/wanda-release
@@ -63,7 +63,7 @@ sudo ~/wanda-connector-dist/deploy/install.sh \
   --allow-from /etc/nginx/sites-available/a-site-that-admits-only-claude
 ```
 
-`--allow-from` copies the `allow` lines of a site of yours, so that only [Anthropic's addresses](https://platform.claude.com/docs/en/api/ip-addresses) reach the connector; the sign-in page is open to your browser. Add `--network` if commands must reach the network.
+`--allow-from` copies the `allow` lines of a site of yours, so that only [Anthropic's addresses](https://platform.claude.com/docs/en/api/ip-addresses) reach the connector; the sign-in page is open to your browser. Add `--network` if commands must reach the network, services of this server's own included. Where certbot has no account yet, add `--agree-tos --email ADDRESS`.
 
 The first run prints the connector URL, the OAuth client ID and secret, an owner password and an authenticator secret, once. Save them in your password manager.
 

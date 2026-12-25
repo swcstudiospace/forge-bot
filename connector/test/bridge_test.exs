@@ -231,7 +231,7 @@ defmodule Wanda.BridgeTest do
     assert %{"content" => %{"stdout" => stdout, "truncated" => true}} =
              shell(bridge, "head -c 100000 /dev/zero | tr '\\0' a; echo end")
 
-    assert byte_size(stdout) < 65_536 and stdout =~ "[... cut ...]" and stdout =~ "end\n"
+    assert byte_size(stdout) <= 61_440 and stdout =~ "[... cut ...]" and stdout =~ "end\n"
   end
 
   test "a session that cannot be started is left, and jobs outlast a change of session",

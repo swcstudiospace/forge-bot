@@ -22,6 +22,7 @@ defmodule Wanda.Bridge.Executor do
   # The text that one result may hold, and what one stream of a command keeps.
   @max_text 65_536
   @max_stream 61_440
+  @cut "\n[... cut ...]\n"
 
   @impl true
   def context(call, messages, opts), do: Tools.context(call, messages, opts)
@@ -95,10 +96,10 @@ defmodule Wanda.Bridge.Executor do
 
   # The start and the end of a command's output say the most.
   defp middle_out(text) do
-    half = div(@max_stream, 2)
+    half = div(@max_stream - byte_size(@cut), 2)
     start = whole(binary_part(text, 0, half), :end)
     finish = whole(binary_part(text, byte_size(text) - half, half), :start)
-    start <> "\n[... cut ...]\n" <> finish
+    start <> @cut <> finish
   end
 
   # Drops the bytes of a character that the cut went through.

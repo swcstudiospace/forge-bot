@@ -22,8 +22,8 @@ defmodule Wanda.Bridge do
   alias Wanda.Bridge.Calls
   alias Wanda.Executor.Guest, as: Tools
 
-  @reads ~w(read list search)
-  @access %{read: @reads, edit: @reads ++ ~w(edit write), work: :all}
+  # The classes of tools that each access has. `:work` has every tool.
+  @access %{read: ~w(read), edit: ~w(read write), work: :all}
 
   # A journal is read whole when a session starts and at each call, so a session is left for a new
   # one well before it is full.
@@ -50,9 +50,12 @@ defmodule Wanda.Bridge do
 
     case Map.fetch!(@access, access) do
       :all -> all
-      names -> Enum.filter(all, &(&1["name"] in names))
+      # What reads a job is of no use where none can be started.
+      classes -> Enum.filter(all, &(&1["class"] in classes and not job?(&1)))
     end
   end
+
+  defp job?(%{"name" => name}), do: String.starts_with?(name, "job_")
 
   @doc """
   Makes one call and waits for what it comes to. `ref` names it, for `cancel/2`. The result has
