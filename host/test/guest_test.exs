@@ -400,6 +400,29 @@ defmodule Wanda.GuestTest do
   end
 
   @tag :capture_log
+  test "an executor that answers one kill and not the next stops the guest", context do
+    executor =
+      fake(context, """
+      recv >/dev/null
+      recv >/dev/null
+      recv >/dev/null
+      recv >/dev/null
+      send '{"id":"k3","type":"final","ok":true,"result":{}}'
+      cat >/dev/null
+      """)
+
+    {:ok, guest} = start_guest(context, executor, kill_within: 1_000)
+    monitor = Process.monitor(guest)
+
+    # Both requests are sent before either gives up, so the second kill follows the first.
+    1..2
+    |> Enum.map(fn _ -> Task.async(fn -> Guest.request(guest, "stat", %{}, timeout: 500) end) end)
+    |> Enum.each(&assert({:error, "timeout", _} = Task.await(&1)))
+
+    assert_receive {:DOWN, ^monitor, :process, _pid, :unresponsive}, 20_000
+  end
+
+  @tag :capture_log
   test "a guest that takes no more requests is stopped", context do
     monitor = Process.monitor(context.guest)
     # As one that is stuck writing to an executor that no longer reads.

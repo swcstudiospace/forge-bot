@@ -181,7 +181,8 @@ defmodule Wanda.Guest do
          :ok <- greet(port, token, Keyword.get(opts, :greet_within, @greet_within)) do
       continue_once_given_up(port)
       # `started` holds the job of each caller of `job_start` that may still be on its way, and
-      # `probe` the kill whose answer shows that the executor still listens.
+      # `probe` the kill whose answer shows that the executor still listens, with the newest one
+      # sent since that is still to be answered.
       state = %{port: port, next: 1, pending: %{}, started: %{}, probe: nil}
       {:ok, Map.put(state, :kill_within, Keyword.get(opts, :kill_within, @kill_within))}
     else
@@ -288,7 +289,7 @@ defmodule Wanda.Guest do
   def handle_info({port, {:exit_status, status}}, %{port: port} = state),
     do: {:stop, {:executor_exit, status}, state}
 
-  def handle_info({:silent, id}, %{probe: {id, _timer}} = state),
+  def handle_info({:silent, id}, %{probe: {id, _timer, _later}} = state),
     do: {:stop, :unresponsive, state}
 
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
@@ -434,17 +435,26 @@ defmodule Wanda.Guest do
     command(state, frame)
     state = %{state | next: state.next + 1}
 
-    if state.probe,
-      do: state,
-      else: %{state | probe: {id, Process.send_after(self(), {:silent, id}, state.kill_within)}}
+    case state.probe do
+      nil -> %{state | probe: probe(state, id)}
+      {first, timer, _later} -> %{state | probe: {first, timer, id}}
+    end
   end
 
-  defp heard(%{probe: {id, timer}} = state, id) do
-    Process.cancel_timer(timer)
-    %{state | probe: nil}
+  # An executor may stop listening between two kills, so one that was sent while another was
+  # waited for is watched in its turn.
+  defp heard(%{probe: {id, timer, later}} = state, id) do
+    _ = Process.cancel_timer(timer)
+    %{state | probe: later && probe(state, later)}
   end
+
+  defp heard(%{probe: {first, timer, id}} = state, id),
+    do: %{state | probe: {first, timer, nil}}
 
   defp heard(state, _id), do: state
+
+  defp probe(state, id),
+    do: {id, Process.send_after(self(), {:silent, id}, state.kill_within), nil}
 
   defp frame(message) do
     frame = JSON.encode!(message)
