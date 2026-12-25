@@ -236,3 +236,14 @@ fn find_by_pr_pages_in_log_order() {
     assert!(indexes(Some(u64::MAX)).is_empty());
     assert!(find_by_pr("other/repo".to_string(), 1, None).is_empty());
 }
+
+#[test]
+fn only_controllers_and_allowed_reviewers_send_updates() {
+    setup();
+    assert!(may_send(admin()));
+    assert!(may_send(reviewer()));
+    assert!(!may_send(Principal::anonymous()));
+    assert!(!may_send(Principal::from_slice(&[3; 29])));
+    set_reviewer_as(admin(), &reviewer().to_text(), false).unwrap();
+    assert!(!may_send(reviewer()));
+}

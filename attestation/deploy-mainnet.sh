@@ -485,7 +485,7 @@ if [ -z "${OVE_IDENTITY:-}" ]; then
   echo "CREATED + sole-controller-verified canister $CANISTER_ID (not yet installed)."
   echo "Ove (sole controller) installs the wasm from his own custody:"
   echo "  icp canister install --network ic $CANISTER_ID --wasm forge-attestation.wasm --mode install --args '(vec { principal \"$OVE_PRINCIPAL\" })'"
-  echo "Then smoke-test: icp canister call --network ic $CANISTER_ID count '()' and log_root '()', and record $CANISTER_ID in the W3 receipt."
+  echo "Then smoke-test: icp canister call --query --network ic $CANISTER_ID count '()' and log_root '()', and record $CANISTER_ID in the W3 receipt."
   exit 0
 fi
 "$ICP_CLI" identity default "$OVE_IDENTITY" >/dev/null
@@ -501,8 +501,10 @@ fi
 require_sole_controller
 
 echo "--- smoke test ---"
-COUNT_REPLY=$("$ICP_CLI" canister call --network ic "$CANISTER_ID" count '()')
-ROOT_REPLY=$("$ICP_CLI" canister call --network ic "$CANISTER_ID" log_root '()')
+# Queries: the canister takes update messages only from its controllers and reviewers, which this
+# identity is not.
+COUNT_REPLY=$("$ICP_CLI" canister call --query --network ic "$CANISTER_ID" count '()')
+ROOT_REPLY=$("$ICP_CLI" canister call --query --network ic "$CANISTER_ID" log_root '()')
 echo "count: $COUNT_REPLY"
 echo "log_root: $ROOT_REPLY"
 if ! fresh_canister_replies "$COUNT_REPLY" "$ROOT_REPLY"; then

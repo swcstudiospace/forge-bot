@@ -23,6 +23,10 @@ blocks on it.
 | `find_by_pr(repo, pr, after)` | query | At most 100 entries in log order; pass the last index as `after` for the next page. |
 | `verify_attestation(index, findings_hash)` | update | Consensus-certified check of one entry and its link to the previous one. |
 
+The canister takes update messages only from its controllers and allowlisted
+reviewers, so that no one else can spend its cycles; anyone can use the queries
+(with `icp canister call --query`, since `icp` sends an update by default).
+
 `attest` accepts only a call made by `reviewer_principal` itself, and only while
 that principal is allowlisted. The allowlist starts empty. Resubmitting an
 identical verdict returns its existing index. `score` is `0/5` to `5/5`,

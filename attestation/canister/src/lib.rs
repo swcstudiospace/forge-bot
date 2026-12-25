@@ -326,6 +326,22 @@ fn certify_tip() {
     ic_cdk::api::certified_data_set(tip_root());
 }
 
+/// Whether an update message from `caller` is taken: controllers, and reviewers
+/// that may attest.
+fn may_send(caller: Principal) -> bool {
+    CONTROLLERS.with_borrow(|c| c.contains_key(&caller))
+        || ALLOWLIST.with_borrow(|a| a.contains_key(&caller))
+}
+
+/// Refuses every other update message before it runs, so that no one else can
+/// spend the canister's cycles. Queries stay open to all.
+#[ic_cdk::inspect_message]
+fn inspect() {
+    if may_send(ic_cdk::api::msg_caller()) {
+        ic_cdk::api::accept_message();
+    }
+}
+
 /// The controllers are explicit: at init the caller is not the installer.
 #[ic_cdk::init]
 fn init(controllers: Vec<Principal>) {
