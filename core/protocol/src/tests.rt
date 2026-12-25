@@ -1,7 +1,7 @@
 // Origin: wanda
 
 use crate::json;
-use crate::session::{Answer, Session};
+use crate::session::{Answer, MAX_FRAME, Session};
 
 fn accepts(input: &[u8]) -> bool {
     json::parse(input).is_ok()
@@ -42,6 +42,47 @@ fn refuses_what_is_not_json()
     assert!(!accepts(b"\"\\udc00\""));
     assert!(!accepts(b"\"\xc0\xaf\""));
     assert!(!accepts(b"\"\xed\xa0\x80\""));
+}
+
+#[test]
+fn reads_up_to_the_limits_and_no_further()
+    panics_only_if { ⊤ }
+{
+    let mut deep = Vec::new();
+    for _ in 0u8..64u8 {
+        deep.push(b'[');
+    }
+    for _ in 0u8..64u8 {
+        deep.push(b']');
+    }
+    assert!(accepts(&deep));
+    // Sequences cut off at the end, past U+10FFFF and written too long.
+    assert!(!accepts(b"\"\xc3"));
+    assert!(!accepts(b"\"\xf0\x9f\x98"));
+    assert!(!accepts(b"\"\xf4\x90\x80\x80\""));
+    assert!(!accepts(b"\"\xe0\x80\x80\""));
+    assert!(!accepts(b"1e"));
+    assert!(!accepts(b"-"));
+    assert!(!accepts(b"tru"));
+    // A form feed is not white space in JSON.
+    assert!(!accepts(b"\x0c1"));
+}
+
+#[test]
+fn refuses_a_frame_over_the_limit_but_not_one_at_it()
+    panics_only_if { ⊤ }
+{
+    let mut session = Session::new();
+    let mut at_limit = Vec::new();
+    for _ in 0..MAX_FRAME {
+        at_limit.push(b'a');
+    }
+    assert!(matches!(session.handle(&at_limit), Answer::Reply(_)));
+    let mut over_limit = Vec::new();
+    for _ in 0..MAX_FRAME + 1 {
+        over_limit.push(b'a');
+    }
+    assert!(matches!(session.handle(&over_limit), Answer::TooLarge(_)));
 }
 
 #[test]
