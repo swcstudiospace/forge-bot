@@ -1,5 +1,5 @@
-# SPEC 5.2 (11): a closed or slow event consumer never aborts a run. Events are
-# sent and nothing waits for an answer to them.
+# SPEC 5.2 (11), the core's half: events are sent and nothing waits for an answer
+# to them. A closed or slow consumer is the host's to survive and is not shown here.
 {"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8}}}
 {"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
 {"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
