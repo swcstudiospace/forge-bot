@@ -79,6 +79,15 @@ defmodule Wanda.ProjectionTest do
     assert Projection.next(state(failed), @ends) == {:open, true, []}
   end
 
+  test "a tail of results is told apart, for the note that closes the turn" do
+    tail = turn([admitted("u1"), assistant([call("a")]), result("a", "ok")])
+    assert Projection.on_result?(state(tail))
+
+    refute Projection.on_result?(state(turn([admitted("u1")])))
+    refute Projection.on_result?(state(tail ++ [%{"kind" => "note", "reason" => "interrupted"}]))
+    refute Projection.on_result?(state([accepted("a")]))
+  end
+
   test "a turn that was answered or noted only has to be closed" do
     answered = turn([admitted("u1"), assistant([], "end")])
     assert Projection.next(state(answered), @ends) == {:close, "text_response"}

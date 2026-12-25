@@ -50,6 +50,8 @@ class Gate(unittest.TestCase):
             "c.sh": "#!/bin/sh\n# Origin: wanda\n",
             "d.antt": "-- Origin: wanda\n",
             "e.erl": "%% Origin: wanda\n",
+            "f.mjs": "// Origin: wanda\n",
+            "g.cjs": "#!/usr/bin/env node\n// Origin: wanda\n",
         }
         self.assertEqual(self.errors(files), [])
 
@@ -60,6 +62,8 @@ class Gate(unittest.TestCase):
         self.refused("print(1)\n", "no 'Origin:' comment")
         self.refused("\n\n\n\n\n# Origin: wanda\n", "no 'Origin:' comment")
         self.refused('text = "Origin: wanda"\n', "no 'Origin:' comment")
+        for name in ("a.mjs", "a.cjs"):
+            self.assertIn("no 'Origin:' comment", self.errors({name: "export {};\n"})[0])
 
     def test_a_port_needs_a_known_source_and_a_path(self) -> None:
         self.refused("# Origin: other:a.py\n", "unknown source")
