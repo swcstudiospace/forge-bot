@@ -205,10 +205,231 @@ mkdir -p "$(dirname "$LOG")"
 # exit. The body runs as run_pilot_body piped to tee below.
 
 # Binds and seed params hardcode C-1..C-8 by creation order, so each probe must have created
-# exactly those: its reply maps each handle of the statement, which names the concept, to the new id.
+# exactly those. The proof is the reply's own "handles" object (an echoed pair elsewhere in
+# the output proves nothing), the created concept's exact name paired with that id in one
+# JSON object, and -- for classes -- the handle pairs in creation order with no other
+# C-<n> token first. All matching is literal string comparison in awk (index/substr/==),
+# never regex interpolation of a handle, id, or name.
+probe_check() {
+  PILOT_MODE="$1" PILOT_HANDLE="$2" PILOT_ID="$3" PILOT_NAME="$4" PILOT_OUT="$5" awk '
+    function is_digit(ch) { return (ch >= "0" && ch <= "9") }
+    function skip_ws(s, p,   ch) {
+      while (p <= length(s)) {
+        ch = substr(s, p, 1)
+        if (ch == " " || ch == "\t" || ch == "\n" || ch == "\r") p++
+        else break
+      }
+      return p
+    }
+    function parse_string(s, p,   out, ch, nxt) {
+      out = ""; STR_OK = 0; SP = p
+      if (substr(s, p, 1) != "\"") return ""
+      p++
+      while (p <= length(s)) {
+        ch = substr(s, p, 1)
+        if (ch == "\\") {
+          nxt = substr(s, p + 1, 1)
+          if (nxt == "n") out = out "\n"
+          else if (nxt == "t") out = out "\t"
+          else if (nxt == "r") out = out "\r"
+          else if (nxt == "u") { out = out substr(s, p + 2, 4); p += 4 }
+          else out = out nxt
+          p += 2
+        } else if (ch == "\"") {
+          SP = p + 1; STR_OK = 1; return out
+        } else {
+          out = out ch; p++
+        }
+      }
+      SP = p
+      return ""
+    }
+    function collect_handles(s,   pos, idx, p, q, depth, instr, esc, ch, i, ok, start) {
+      handles_count = 0; pos = 1
+      while (pos <= length(s)) {
+        idx = index(substr(s, pos), "\"handles\"")
+        if (idx == 0) break
+        p = pos + idx - 1
+        q = parse_string(s, p)
+        if (STR_OK && q == "handles") {
+          p = skip_ws(s, SP)
+          if (substr(s, p, 1) == ":") {
+            p = skip_ws(s, p + 1)
+            if (substr(s, p, 1) == "{") {
+              start = p; depth = 0; instr = 0; esc = 0; ok = 0
+              for (i = p; i <= length(s); i++) {
+                ch = substr(s, i, 1)
+                if (instr) {
+                  if (esc) esc = 0
+                  else if (ch == "\\") esc = 1
+                  else if (ch == "\"") instr = 0
+                } else if (ch == "\"") instr = 1
+                else if (ch == "{") depth++
+                else if (ch == "}") {
+                  depth--
+                  if (depth == 0) {
+                    handles_count++
+                    handles_sec[handles_count] = substr(s, start, i - start + 1)
+                    pos = i + 1; ok = 1; break
+                  }
+                }
+              }
+              if (ok) continue
+              break
+            }
+          }
+        }
+        pos = p + 1
+      }
+    }
+    function parse_entries(sec,   p, ch, k, v) {
+      nent = 0
+      p = skip_ws(sec, 1)
+      if (substr(sec, p, 1) != "{") return 0
+      p++
+      p = skip_ws(sec, p)
+      if (substr(sec, p, 1) == "}") return 1
+      while (p <= length(sec)) {
+        k = parse_string(sec, p)
+        if (!STR_OK) return 0
+        p = skip_ws(sec, SP)
+        if (substr(sec, p, 1) != ":") return 0
+        p = skip_ws(sec, p + 1)
+        v = parse_string(sec, p)
+        if (!STR_OK) return 0
+        nent++
+        ekey[nent] = k
+        eval_[nent] = v
+        p = skip_ws(sec, SP)
+        ch = substr(sec, p, 1)
+        if (ch == ",") { p++; continue }
+        if (ch == "}") return 1
+        return 0
+      }
+      return 0
+    }
+    function scan_pair_conflicts(s,   i, ch, k, j, m, v) {
+      conflict = 0; i = 1
+      while (i <= length(s)) {
+        ch = substr(s, i, 1)
+        if (ch != "\"") { i++; continue }
+        k = parse_string(s, i)
+        if (!STR_OK) break
+        i = SP
+        j = skip_ws(s, i)
+        if (substr(s, j, 1) != ":") continue
+        m = skip_ws(s, j + 1)
+        if (substr(s, m, 1) != "\"") continue
+        v = parse_string(s, m)
+        if (!STR_OK) break
+        i = SP
+        if (MODE == "classes") {
+          if ((k == "c1" && v != "C-4") || (k == "c2" && v != "C-5") || (k == "c3" && v != "C-6") || (k == "c4" && v != "C-7") || (k == "c5" && v != "C-8")) conflict = 1
+        } else if (k == want_handle && v != want_id) conflict = 1
+      }
+    }
+    function scan_ctokens(s,   i, ch, tok, okd, j) {
+      ct_list = ","; ct_count = 0; i = 1
+      while (i <= length(s)) {
+        ch = substr(s, i, 1)
+        if (ch != "\"") { i++; continue }
+        tok = parse_string(s, i)
+        if (!STR_OK) break
+        i = SP
+        if (substr(tok, 1, 2) == "C-" && length(tok) > 2) {
+          okd = 1
+          for (j = 3; j <= length(tok); j++) if (!is_digit(substr(tok, j, 1))) { okd = 0; break }
+          if (okd && index(ct_list, "," tok ",") == 0) {
+            ct_list = ct_list tok ","
+            ct_count++
+            ct_at[ct_count] = tok
+          }
+        }
+      }
+    }
+    function eval_segment(seg,   cur, idx, start, j, digits, tok, nlist, list) {
+      if (index(seg, "\"" want_name "\"") == 0) return
+      list = ","; nlist = 0; cur = 1
+      while (cur <= length(seg)) {
+        idx = index(substr(seg, cur), "\"C-")
+        if (idx == 0) break
+        start = cur + idx - 1
+        j = start + 3; digits = ""
+        while (j <= length(seg) && is_digit(substr(seg, j, 1))) { digits = digits substr(seg, j, 1); j++ }
+        if (digits != "" && substr(seg, j, 1) == "\"") {
+          tok = "C-" digits
+          if (index(list, "," tok ",") == 0) { list = list tok ","; nlist++ }
+        }
+        cur = start + 3
+      }
+      if (nlist == 1 && index(list, "," want_id ",") > 0) paired = 1
+      if (nlist == 1 && index(list, "," want_id ",") == 0) seg_conflict = 1
+    }
+    function scan_segments(s,   i, ch, instr, esc, open) {
+      paired = 0; seg_conflict = 0; sp = 0; instr = 0; esc = 0
+      for (i = 1; i <= length(s); i++) {
+        ch = substr(s, i, 1)
+        if (instr) {
+          if (esc) esc = 0
+          else if (ch == "\\") esc = 1
+          else if (ch == "\"") instr = 0
+        } else if (ch == "\"") instr = 1
+        else if (ch == "{") { sp++; stack[sp] = i }
+        else if (ch == "}") {
+          if (sp > 0) {
+            open = stack[sp]; sp--
+            eval_segment(substr(s, open, i - open + 1))
+          }
+        }
+      }
+    }
+    BEGIN {
+      s = ENVIRON["PILOT_OUT"]
+      MODE = ENVIRON["PILOT_MODE"]
+      want_handle = ENVIRON["PILOT_HANDLE"]
+      want_id = ENVIRON["PILOT_ID"]
+      want_name = ENVIRON["PILOT_NAME"]
+      collect_handles(s)
+      if (handles_count != 1) exit 1
+      if (!parse_entries(handles_sec[1])) exit 1
+      if (MODE == "classes") {
+        if (nent != 5) exit 1
+        if (ekey[1] != "c1" || eval_[1] != "C-4") exit 1
+        if (ekey[2] != "c2" || eval_[2] != "C-5") exit 1
+        if (ekey[3] != "c3" || eval_[3] != "C-6") exit 1
+        if (ekey[4] != "c4" || eval_[4] != "C-7") exit 1
+        if (ekey[5] != "c5" || eval_[5] != "C-8") exit 1
+        scan_pair_conflicts(s)
+        if (conflict) exit 1
+        scan_ctokens(s)
+        if (ct_count < 5) exit 1
+        if (ct_at[1] != "C-4" || ct_at[2] != "C-5" || ct_at[3] != "C-6" || ct_at[4] != "C-7" || ct_at[5] != "C-8") exit 1
+        exit 0
+      }
+      found = 0
+      for (i = 1; i <= nent; i++) {
+        if (ekey[i] == want_handle) {
+          found++
+          if (eval_[i] != want_id) exit 1
+        }
+      }
+      if (found != 1) exit 1
+      scan_pair_conflicts(s)
+      if (conflict) exit 1
+      scan_segments(s)
+      if (seg_conflict || !paired) exit 1
+      exit 0
+    }
+  ' </dev/null
+}
 check_handle() {
-  if ! grep -qE "\"$1\":[[:space:]]*\"$2\"" <<<"$3"; then
-    echo "ERROR: expected ?$1 to be $2 in probe output, got: $3" >&2; exit 1
+  if ! probe_check handle "$1" "$2" "${4:-}" "$3"; then
+    echo "ERROR: expected ?$1 to be $2 (concept \"${4:-}\") in probe output handles, got: $3" >&2; exit 1
+  fi
+}
+check_classes() {
+  if ! probe_check classes "" "" "" "$1"; then
+    echo "ERROR: expected classes probe to create C-4..C-8 in order as c1..c5 in probe output handles, got: $1" >&2; exit 1
   fi
 }
 
@@ -229,12 +450,15 @@ exec {SERVER_LOCK_FD}>&-
 "$H" bootstrap --db "$D"
 
 echo "=== actor concepts ==="
-n=1
 for a in forge cosmo ove; do
+  case $a in
+    forge) want_id=C-1; want_name='Forge (Duet review leg)' ;;
+    cosmo) want_id=C-2; want_name='Cosmo (Super Intelligence)' ;;
+    ove)   want_id=C-3; want_name='Ove (owner)' ;;
+  esac
   out=$("$H" probe --db "$D" --as system --file "$K/actor-$a.kip")
   echo "$out"
-  check_handle "$a" "C-$n" "$out"
-  n=$((n + 1))
+  check_handle "$a" "$want_id" "$out" "$want_name"
 done
 
 echo "=== bindings (class=self, assurance=verified) ==="
@@ -245,7 +469,7 @@ echo "=== bindings (class=self, assurance=verified) ==="
 echo "=== taxonomy classes ==="
 out=$("$H" probe --db "$D" --as system --file "$K/classes.kip")
 echo "$out"
-for i in 1 2 3 4 5; do check_handle "c$i" "C-$((i + 3))" "$out"; done
+check_classes "$out"
 
 echo "=== draft predicates ==="
 for p in must-satisfy classified-as has-gate-state runs-on lacks-capability; do

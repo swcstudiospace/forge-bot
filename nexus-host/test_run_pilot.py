@@ -5,6 +5,7 @@
 Run: python3 -m unittest test_run_pilot -v   (from nexus-host/)
 """
 import fcntl
+import json
 import os
 import shutil
 import subprocess
@@ -38,18 +39,45 @@ class WipeGuardTests(unittest.TestCase):
                "FORGE_NEXUS_HOST": str(self.host), "FORGE_NEXUS_DB": str(self.db), **extra}
         return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
 
-    def fake_host(self, cosmo="C-2"):
-        """A host whose replies have the shape of the real one's: each statement's handles and ids."""
-        self.host.write_text(f"""#!/bin/sh
-case "$*" in
-  *actor-forge.kip*) handles='"forge": "C-1"' ;;
-  *actor-cosmo.kip*) handles='"cosmo": "{cosmo}"' ;;
-  *actor-ove.kip*) handles='"ove": "C-3"' ;;
-  *classes.kip*) handles='"c1": "C-4", "c2": "C-5", "c3": "C-6", "c4": "C-7", "c5": "C-8"' ;;
-  *) handles= ;;
-esac
-printf 'status: Succeeded\\n{{\\n  "handles": {{ %s }}\\n}}\\n' "$handles"
-""")
+    def fake_host(self, cosmo="C-2", cosmo_name="Cosmo (Super Intelligence)",
+                  classes_order=None, classes_prefix="", classes_suffix="",
+                  cosmo_prefix=""):
+        """A host whose replies have the shape of the real one's: a status line, the
+        reply's "handles" map, and the created concepts as id+name objects.
+        classes_order overrides the handle pairs emitted in that order; the *_prefix /
+        classes_suffix text is emitted outside the handles map."""
+        def actor(handle, cid, name, prefix=""):
+            payload = {"handles": {handle: cid},
+                       "created": [{"id": cid, "name": name}]}
+            return prefix + "status: Succeeded\n" + json.dumps(payload, indent=2) + "\n"
+
+        class_pairs = classes_order or [("c1", "C-4"), ("c2", "C-5"), ("c3", "C-6"),
+                                         ("c4", "C-7"), ("c5", "C-8")]
+        classes_payload = {
+            "handles": dict(class_pairs),
+            "created": [{"id": f"C-{n}", "name": f"class {n - 3}"} for n in range(4, 9)],
+        }
+        outputs = {
+            "actor-forge.kip": actor("forge", "C-1", "Forge (Duet review leg)"),
+            "actor-cosmo.kip": actor("cosmo", cosmo, cosmo_name, prefix=cosmo_prefix),
+            "actor-ove.kip": actor("ove", "C-3", "Ove (owner)"),
+            "classes.kip": (classes_prefix + "status: Succeeded\n"
+                            + json.dumps(classes_payload, indent=2) + "\n" + classes_suffix),
+        }
+        self.host.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"OUTPUTS = {outputs!r}\n"
+            "args = ' '.join(sys.argv)\n"
+            "out = ''\n"
+            "for needle, text in OUTPUTS.items():\n"
+            "    if needle in args:\n"
+            "        out = text\n"
+            "        break\n"
+            "if not out:\n"
+            "    out = 'status: Succeeded\\n' + json.dumps({'handles': {}, 'created': []}) + '\\n'\n"
+            "sys.stdout.write(out)\n"
+        )
 
     def test_a_run_goes_through_when_the_concepts_get_the_ids_the_seeds_name(self):
         self.fake_host()
@@ -60,6 +88,50 @@ printf 'status: Succeeded\\n{{\\n  "handles": {{ %s }}\\n}}\\n' "$handles"
 
     def test_a_concept_under_another_id_stops_the_run(self):
         self.fake_host(cosmo="C-20")
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_an_echoed_handle_pair_before_the_handles_map_does_not_count(self):
+        # The spurious '"cosmo": "C-2"' precedes a handles map that really says C-20.
+        self.fake_host(cosmo="C-20", cosmo_prefix='evidence: {"cosmo": "C-2"}\n')
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_a_wrong_concept_name_under_the_right_handle_stops_the_run(self):
+        self.fake_host(cosmo_name="Cosmo (Wrong leg)")
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_an_id_that_only_matches_as_a_regex_stops_the_run(self):
+        self.fake_host(cosmo="C.2")
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_out_of_order_class_handles_stop_the_run(self):
+        self.fake_host(classes_order=[("c2", "C-5"), ("c1", "C-4"), ("c3", "C-6"),
+                                      ("c4", "C-7"), ("c5", "C-8")])
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_a_conflicting_duplicate_class_pair_later_stops_the_run(self):
+        self.fake_host(classes_suffix='later: {"c1": "C-99"}\n')
+        (self.db / MARKER).touch()
+        done = self.run_pilot()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("PILOT RUN DONE", done.stdout)
+
+    def test_an_earlier_class_token_preceding_the_pairs_stops_the_run(self):
+        self.fake_host(classes_prefix='evidence: {"ref": "C-1"}\n')
         (self.db / MARKER).touch()
         done = self.run_pilot()
         self.assertNotEqual(done.returncode, 0)
