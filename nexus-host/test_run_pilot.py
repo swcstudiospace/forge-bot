@@ -61,6 +61,11 @@ class WipeGuardTests(unittest.TestCase):
         self.assertEqual(self.data.read_text(), "keep")
         self.assertFalse(self.reached.exists())
 
+    def test_a_directory_is_no_host_binary(self):
+        (self.db / MARKER).touch()
+        self.assertNotEqual(self.run_pilot(FORGE_NEXUS_HOST=str(self.home)).returncode, 0)
+        self.assertEqual(self.data.read_text(), "keep")
+
     def test_running_server_blocks_the_wipe(self):
         (self.db / MARKER).touch()
         with open(self.db / LOCK, "a") as server:

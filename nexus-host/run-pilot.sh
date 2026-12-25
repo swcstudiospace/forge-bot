@@ -28,7 +28,8 @@ if [ -z "${FORGE_NEXUS_HOST:-}" ]; then
   command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo required to build forge-nexus-host with --locked (or set FORGE_NEXUS_HOST to a prebuilt binary)" >&2; exit 1; }
   (cd "$SCRIPT_DIR" && cargo build --release --locked) || { echo "ERROR: cargo build --release --locked failed" >&2; exit 1; }
 fi
-[ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host with cargo build --release --locked or set FORGE_NEXUS_HOST)" >&2; exit 1; }
+# A file, since a directory counts as executable too.
+[ -f "$H" ] && [ -x "$H" ] || { echo "ERROR: host binary not executable: $H (build nexus-host with cargo build --release --locked or set FORGE_NEXUS_HOST)" >&2; exit 1; }
 [ -d "$K" ] || { echo "ERROR: KIP directory not found: $K" >&2; exit 1; }
 # $D sanity guard BEFORE any destructive step (the rm -rf at the wipe
 # below): D is env-overridable via FORGE_NEXUS_DB, and a mistyped
