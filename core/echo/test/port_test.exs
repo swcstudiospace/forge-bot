@@ -3,7 +3,7 @@ defmodule Wanda.PortTest do
   @moduledoc "The host against the core binary: echo, refusals, exits and fuzzing."
   use ExUnit.Case, async: true
 
-  alias Wanda.{CorePort, Envelope}
+  alias Wanda.{Core, CorePort, Envelope}
 
   @max CorePort.max_frame()
   @exit_truncated 2
@@ -12,14 +12,7 @@ defmodule Wanda.PortTest do
   # The fuzz tests are the same on every run, so a failure can be run again.
   @seed {101, 202, 303}
 
-  # A Rattle binary needs AVX2. Without it, it runs under QEMU's processor.
-  defp command do
-    core = Path.expand("core/main/wanda_core")
-
-    if File.read!("/proc/cpuinfo") =~ ~r/\bavx2\b/,
-      do: {core, []},
-      else: {System.find_executable("qemu-x86_64"), ["-cpu", "max", core]}
-  end
+  defp command, do: Core.command(Path.expand("core/main/wanda_core"))
 
   defp start do
     {executable, args} = command()

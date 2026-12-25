@@ -16,7 +16,7 @@ export HOME="$TEST_TMPDIR" LANG=C.UTF-8
 plt="$TEST_TMPDIR/wanda.plt"
 status=0
 dialyzer --build_plt --output_plt "$plt" -pa "$lib/elixir/ebin" \
-	--apps erts kernel stdlib crypto "$lib/elixir/ebin" "$lib/logger/ebin" >"$TEST_TMPDIR/plt.log" 2>&1 || status=$?
+	--apps erts kernel stdlib crypto inets "$lib/elixir/ebin" "$lib/logger/ebin" >"$TEST_TMPDIR/plt.log" 2>&1 || status=$?
 if [[ $status != 0 && $status != 2 ]]; then
 	cat "$TEST_TMPDIR/plt.log" >&2
 	exit "$status"

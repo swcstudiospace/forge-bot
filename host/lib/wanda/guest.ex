@@ -219,23 +219,31 @@ defmodule Wanda.Guest do
   # Another process does it: the guest may be killed while it is stuck writing. A process id is used
   # again once its process has gone, so only one with the executor's start time is continued.
   defp continue_once_given_up(port) do
-    with {:os_pid, os_pid} <- Port.info(port, :os_pid) do
-      guest = self()
-      started = Wanda.Lease.start_time("/proc", os_pid)
-
-      spawn(fn ->
-        monitor = Process.monitor(guest)
-
-        receive do
-          {:DOWN, ^monitor, :process, _guest, :unresponsive} ->
-            if Wanda.Lease.start_time("/proc", os_pid) == started,
-              do: System.cmd("kill", ["-CONT", "#{os_pid}"], stderr_to_stdout: true)
-
-          {:DOWN, ^monitor, :process, _guest, _reason} ->
-            :ok
-        end
-      end)
+    case Port.info(port, :os_pid) do
+      {:os_pid, os_pid} -> watch(self(), os_pid)
+      # The executor has gone already.
+      nil -> :ok
     end
+  end
+
+  defp watch(guest, os_pid) do
+    started = Wanda.Lease.start_time("/proc", os_pid)
+    _watcher = spawn(fn -> continue_after(guest, os_pid, started) end)
+    :ok
+  end
+
+  defp continue_after(guest, os_pid, started) do
+    monitor = Process.monitor(guest)
+
+    receive do
+      {:DOWN, ^monitor, :process, _guest, :unresponsive} -> continue(os_pid, started)
+      {:DOWN, ^monitor, :process, _guest, _reason} -> :ok
+    end
+  end
+
+  defp continue(os_pid, started) do
+    if Wanda.Lease.start_time("/proc", os_pid) == started,
+      do: System.cmd("kill", ["-CONT", "#{os_pid}"], stderr_to_stdout: true)
   end
 
   @impl true

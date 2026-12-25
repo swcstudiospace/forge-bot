@@ -30,18 +30,7 @@ defmodule Wanda.Executor.Guest.Files do
          fields = %{"from_line" => from, "max_lines" => limit, "limit" => @read_bytes},
          {:ok, data, result} <- fetch(opts, path, fields),
          :ok <- readable(data, result["cut"]) do
-      window = Text.split(data)
-
-      numbered =
-        window.lines
-        |> Enum.with_index(from)
-        |> Enum.map(fn {{line, _ending}, number} ->
-          # Only the first line of a file has a byte order mark to leave out.
-          line = if window.bom and number > 1 and number == from, do: @bom <> line, else: line
-          {text, whole} = Text.show(line)
-          {number, text, whole and not result["cut"]}
-        end)
-
+      numbered = numbered(Text.split(data), from, result["cut"])
       to = from + length(numbered) - 1
 
       content = %{
@@ -60,6 +49,16 @@ defmodule Wanda.Executor.Guest.Files do
   end
 
   def read(_args, _opts), do: refused("read")
+
+  # The lines of a window that starts at line `from`, each with whether it is shown whole.
+  defp numbered(window, from, cut) do
+    for {{line, _ending}, number} <- Enum.with_index(window.lines, from) do
+      # Only the first line of a file has a byte order mark to leave out.
+      line = if window.bom and number > 1 and number == from, do: @bom <> line, else: line
+      {text, whole} = Text.show(line)
+      {number, text, whole and not cut}
+    end
+  end
 
   def list(args, opts) do
     path = Map.get(args, "path", ".")

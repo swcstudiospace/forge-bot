@@ -7,7 +7,7 @@ defmodule Wanda.ConformanceTest do
   """
   use ExUnit.Case, async: true
 
-  alias Wanda.{CorePort, Envelope}
+  alias Wanda.{Core, CorePort, Envelope}
 
   @run_id "run-1"
   @transcripts Path.expand("core/conformance/transcripts")
@@ -23,12 +23,7 @@ defmodule Wanda.ConformanceTest do
 
   # A Rattle binary needs AVX2. Without it, it runs under QEMU's processor.
   defp start do
-    core = Path.expand("core/main/wanda_core")
-
-    {executable, args} =
-      if File.read!("/proc/cpuinfo") =~ ~r/\bavx2\b/,
-        do: {core, []},
-        else: {System.find_executable("qemu-x86_64"), ["-cpu", "max", core]}
+    {executable, args} = Core.command(Path.expand("core/main/wanda_core"))
 
     {:ok, port} = CorePort.open(executable, args)
     port

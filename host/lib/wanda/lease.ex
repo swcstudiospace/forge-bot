@@ -132,9 +132,13 @@ defmodule Wanda.Lease do
     else
       failed ->
         _ = File.rm(file(dir, epoch))
-        if failed == false, do: {:error, :locked}, else: failed
+        lost(failed)
     end
   end
+
+  # `false` is a later holder.
+  defp lost(false), do: {:error, :locked}
+  defp lost({:error, reason}), do: {:error, reason}
 
   # The newest file is enough to number the next one.
   defp prune(dir, epoch) do

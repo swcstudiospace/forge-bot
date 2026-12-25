@@ -73,14 +73,16 @@ defmodule Wanda.Nomad do
   def jobs(nomad, key) do
     prefix = "#{nomad.job}/dispatch-#{key}-"
 
-    with {:ok, jobs} when is_list(jobs) <- call(nomad, :get, "/v1/jobs", [{"prefix", prefix}]) do
-      live =
-        for(%{"ID" => id, "Status" => status} = job <- jobs, status != "dead", do: {job, id})
-        |> Enum.sort_by(fn {job, _id} -> job["SubmitTime"] end, :desc)
+    case call(nomad, :get, "/v1/jobs", [{"prefix", prefix}]) do
+      {:ok, jobs} when is_list(jobs) ->
+        live =
+          for(%{"ID" => id, "Status" => status} = job <- jobs, status != "dead", do: {job, id})
+          |> Enum.sort_by(fn {job, _id} -> job["SubmitTime"] end, :desc)
 
-      {:ok, Enum.map(live, &elem(&1, 1))}
-    else
-      other -> unread(other)
+        {:ok, Enum.map(live, &elem(&1, 1))}
+
+      other ->
+        unread(other)
     end
   end
 
@@ -90,10 +92,12 @@ defmodule Wanda.Nomad do
   def allocations(nomad, job) do
     path = "/v1/job/#{URI.encode_www_form(job)}/allocations"
 
-    with {:ok, allocations} when is_list(allocations) <- call(nomad, :get, path, []) do
-      {:ok, Enum.map(allocations, &allocation/1)}
-    else
-      other -> unread(other)
+    case call(nomad, :get, path, []) do
+      {:ok, allocations} when is_list(allocations) ->
+        {:ok, Enum.map(allocations, &allocation/1)}
+
+      other ->
+        unread(other)
     end
   end
 
@@ -108,10 +112,8 @@ defmodule Wanda.Nomad do
 
     # Nomad takes the idempotency token of a write from the query, not from the body
     # (`parseWriteRequest` in its command/agent/http.go).
-    with {:ok, %{"DispatchedJobID" => id}} when is_binary(id) <-
-           call(nomad, :post, path, [{"idempotency_token", once}], body) do
-      {:ok, id}
-    else
+    case call(nomad, :post, path, [{"idempotency_token", once}], body) do
+      {:ok, %{"DispatchedJobID" => id}} when is_binary(id) -> {:ok, id}
       other -> unread(other)
     end
   end
@@ -143,7 +145,7 @@ defmodule Wanda.Nomad do
     ]
   end
 
-  # What a `with` did not match is the call's own error, or an answer of another shape.
+  # What was not asked for is the call's own error, or an answer of another shape.
   defp unread({:error, _message} = error), do: error
   defp unread(_answer), do: {:error, "Nomad's answer cannot be read"}
 
