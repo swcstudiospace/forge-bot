@@ -62,7 +62,8 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
 
   function onFrame(message) {
     if (!hello) {
-      if (message?.type !== 'ready' || message.v !== PROTOCOL_VERSION || !Array.isArray(message.tools)) {
+      const known = ['read', 'edit', 'work'].includes(message?.access);
+      if (message?.type !== 'ready' || message.v !== PROTOCOL_VERSION || !known || !Array.isArray(message.tools)) {
         throw new Error('the bridge speaks another protocol');
       }
       hello = Object.freeze({ access: message.access, tools: message.tools });
@@ -157,6 +158,6 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
     access: () => hello?.access ?? null,
     tools: () => hello?.tools ?? [],
     call: (name, args, signal, allowed) => request({ op: 'call', name, args }, signal, allowed),
-    status: () => request({ op: 'status' }),
+    status: (signal) => request({ op: 'status' }, signal),
   };
 }

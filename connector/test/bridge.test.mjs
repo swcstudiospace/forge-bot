@@ -95,3 +95,21 @@ test('a bridge that speaks another protocol is not used', async (t) => {
   assert.match(logs.join('\n'), /another protocol/);
   assert.equal(fake.calls.length, 0);
 });
+
+test('a bridge whose access is not one of the three is not used', async (t) => {
+  const socketPath = socket();
+  await fakeBridge(t, socketPath, { access: 'all' });
+  const { bridge, logs } = line(t, socketPath, { readyTimeoutMs: 300 });
+  assert.equal((await bridge.call('read', {})).status, 'not_executed');
+  assert.equal(bridge.access(), null);
+  assert.match(logs.join('\n'), /another protocol/);
+});
+
+test('asking for the state can be given up like a call', async (t) => {
+  const socketPath = socket();
+  await fakeBridge(t, socketPath);
+  const { bridge } = line(t, socketPath);
+  const gone = new AbortController();
+  gone.abort();
+  assert.equal((await bridge.status(gone.signal)).status, 'not_executed');
+});

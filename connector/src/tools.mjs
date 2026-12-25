@@ -74,7 +74,7 @@ export function registerTools(server, { bridge, signal, level }) {
   });
 
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    if (params.name === STATUS_TOOL) return reply(await bridge.status());
+    if (params.name === STATUS_TOOL) return reply(await bridge.status(signal));
     const args = params.arguments ?? {};
     if (!wellFormed([params.name, args])) {
       return reply({ ok: false, status: 'not_executed', content: 'the arguments hold half of a character (a lone surrogate)' });
