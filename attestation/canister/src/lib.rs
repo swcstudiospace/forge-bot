@@ -332,6 +332,8 @@ fn init(controllers: Vec<Principal>) {
     if let Err(e) = init_controllers(&controllers) {
         ic_cdk::trap(&e);
     }
+    // The genesis root is certified from the start, not only after the first attestation.
+    certify_tip();
 }
 
 /// Upgrades clear certified data.

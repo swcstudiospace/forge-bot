@@ -80,12 +80,18 @@ EOS
 )
 check_eq "FORGE_ACCOUNT derives from FORGE_PRINCIPAL" "$DERIVED" "$(sed -n 's/^FORGE_ACCOUNT="\(.*\)"$/\1/p' deploy-mainnet.sh)"
 
-# extract_canister_id
+# extract_canister_id, which excludes the deploying principals that the script names.
+OTHER_ID="rrkah-fqaaa-aaaaa-aaaaq-cai"
+export FORGE_PRINCIPAL OVE_PRINCIPAL="$OTHER_ID"
+FORGE_PRINCIPAL=$(sed -n 's/^FORGE_PRINCIPAL="\(.*\)"$/\1/p' deploy-mainnet.sh)
+check_eq "canister id next to the Forge principal" "$LEDGER_ID" "$(extract_canister_id "$LEDGER_ID $FORGE_PRINCIPAL")"
+check_eq "canister id next to the Ove principal" "$LEDGER_ID" "$(extract_canister_id "$LEDGER_ID $OTHER_ID")"
 check_eq "canister id labelled" "$LEDGER_ID" "$(extract_canister_id "canister id: $LEDGER_ID")"
 CREATE_JSON="{\"controller\":\"$FORGE_P\",\"canister_id\":\"$LEDGER_ID\"}"
 check_eq "canister id JSON after controller" "$LEDGER_ID" "$(extract_canister_id "$CREATE_JSON")"
 check_eq "canister id bare sole token" "$LEDGER_ID" "$(extract_canister_id "$LEDGER_ID")"
-check_fail "canister id bare two tokens" extract_canister_id "$LEDGER_ID $FORGE_P"
+OVE_PRINCIPAL=none
+check_fail "canister id bare two tokens" extract_canister_id "$LEDGER_ID $OTHER_ID"
 check_fail "canister id empty reply" extract_canister_id ""
 check_eq "canister id skips a principal after a warning" "$LEDGER_ID" \
   "$(extract_canister_id "$(printf 'warning: canister id lookup slow for %s\ncanister id: %s\n' "$FORGE_P" "$LEDGER_ID")")"

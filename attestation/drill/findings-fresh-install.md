@@ -2,10 +2,10 @@ Origin: wanda
 
 # Fresh-install drill of the rebuilt canister
 
-Run on 2026-12-24 (UTC) on a fresh local replica (`icp network start -d local`, gateway
+Run on 2026-12-25 (UTC) on a fresh local replica (`icp network start -d local`, gateway
 `http://127.0.0.1:8000`), with `icp 1.11.0`, `rustc 1.100.1` and throwaway identities in a
 separate `HOME`. Canister wasm sha256:
-`46bf102f621f76e061f06981d7639dcb863a337e2731fd595e94d579d86a6144`.
+`de0289e14366a5112955236d9f18b02435c4924f2ab9e4a7430e9bc75f1a48c3`.
 
 | Step | Result |
 | --- | --- |
@@ -19,7 +19,7 @@ separate `HOME`. Canister wasm sha256:
 | `set_reviewer_allowed` by the reviewer | `Err: caller is not a controller` |
 | `set_reviewer_allowed` by the controller | `Ok`; `is_reviewer_allowed` is true |
 | Outbox `submit`, `flush` | 1 delivered, 0 rejected, 0 pending |
-| Outbox `verify` index 0 | OK, entry hash `719bf3ede57d8abb1734e322e4ba27285e4c3a55a731349512d8d110616052a7` |
+| Outbox `verify` index 0 | OK, entry hash `54478dbe82b3c9322677bed34ebaa81f9be46c9ef3ea75d6ba24302d7ab180ac` |
 | Outbox `verify` with another findings hash | refused: `findings_hash differs` |
 | Same verdict submitted and flushed again | `count` stays 1; `log_root` is the entry hash |
 
