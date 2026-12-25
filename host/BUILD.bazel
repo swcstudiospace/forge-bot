@@ -16,7 +16,8 @@ credo_test(
 
 dialyzer_test(
     name = "dialyzer_test",
-    size = "medium",
+    # Building the PLT takes minutes, longer on a loaded machine.
+    size = "large",
     srcs = [":lib"],
 )
 
