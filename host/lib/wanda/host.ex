@@ -57,6 +57,8 @@ defmodule Wanda.Host do
   @sources ~w(operator runtime)
   @id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @max_content 1_048_576
+  # The most tools, or required names of one tool, that the core takes (`MAX_LIST`).
+  @max_list 256
   @wait_ms 5_000
   # Longer than the 30 s that a session may wait for one step of its core.
   @call_ms 40_000
@@ -141,20 +143,22 @@ defmodule Wanda.Host do
 
   @doc """
   Starts a session again that was given up or that could not be started. A journal that is damaged
-  stays refused. A session that was never made is `:unknown_session`.
+  stays refused. A session that was never made is `:unknown_session`. As with the other requests,
+  `:interrupted` means that the revival may or may not have been taken.
   """
   @spec revive(atom(), String.t()) :: :ok | {:error, term()}
   def revive(host, session) do
     with :ok <- valid_session(session),
          config = config!(host),
-         :ok <- known(config, session),
+         :ok <- made(config, session),
          {:ok, warden} <- ensure(config, session) do
-      GenServer.call(warden, :revive, @call_ms)
+      # The warden may be gone by now, or still loading a long journal.
+      deliver(warden, :revive)
     end
   end
 
   # A session that could not be started may have a warden and no journal.
-  defp known(config, session) do
+  defp made(config, session) do
     if Registry.lookup(config.registry, session) != [] or journal?(config, session),
       do: :ok,
       else: {:error, :unknown_session}
@@ -291,7 +295,8 @@ defmodule Wanda.Host do
 
   # The core refuses a whole turn for one tool that it cannot read.
   defp check_tools(tools) do
-    unless is_list(tools), do: refuse("tools is a list")
+    unless is_list(tools) and length(tools) <= @max_list,
+      do: refuse("tools is a list of at most #{@max_list}")
 
     for tool <- tools, not tool?(tool), do: refuse("not a tool: #{inspect(tool, limit: 10)}")
 
@@ -310,7 +315,8 @@ defmodule Wanda.Host do
 
   defp tool?(_not_a_tool), do: false
 
-  defp names?(names), do: is_list(names) and Enum.all?(names, &name?/1)
+  defp names?(names),
+    do: is_list(names) and length(names) <= @max_list and Enum.all?(names, &name?/1)
 
   # A name or an id as the core takes it, counted in bytes.
   defp name?(name) do

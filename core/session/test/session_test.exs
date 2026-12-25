@@ -212,6 +212,17 @@ defmodule Wanda.SessionTest do
     assert Task.await(waiting, 30_000) == :ok
   end
 
+  test "a revive whose warden dies with it in hand says so", context do
+    {host, _pid} = host(context)
+    assert input(host, "a") == :ok
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+    :ok = :sys.suspend(warden)
+    reviving = Task.async(fn -> Host.revive(host, @session) end)
+    eventually(fn -> Process.info(warden, :message_queue_len) != {:message_queue_len, 0} end)
+    Process.exit(warden, :kill)
+    assert Task.await(reviving) == {:error, :interrupted}
+  end
+
   defp input(host, id, lane \\ :steering),
     do: Host.input(host, @session, %{id: id, lane: lane, source: :operator, content: "do #{id}"})
 
@@ -854,7 +865,12 @@ defmodule Wanda.SessionTest do
 
     assert %{restart: :temporary} = Wanda.Session.child_spec([])
 
+    # One more than the core takes in a list.
+    too_many = for n <- 1..257, do: %{"name" => "t#{n}", "class" => "read"}
+
     for {opts, message} <- [
+          {[tools: too_many], ~r/at most 256/},
+          {[tools: tools(%{"required" => List.duplicate("a", 257)})], ~r/not a tool/},
           {[max_failure: 1], ~r/unknown options/},
           {[core: {"/nonexistent/wanda_core", []}], ~r/no core/},
           {[core: {"/nonexistent/wanda_core", [:atom]}], ~r/core arguments/},
