@@ -43,7 +43,16 @@ def _compile(ctx, name, srcs, deps):
     )
     return ebin
 
+def _library_impl(ctx):
+    deps = [d[ElixirEbinInfo].ebin for d in ctx.attr.deps]
+    return [
+        DefaultInfo(files = depset(ctx.files.srcs)),
+        ElixirEbinInfo(ebin = _compile(ctx, ctx.label.name, ctx.files.srcs, deps)),
+    ]
+
 def _aspect_impl(target, ctx):
+    if ElixirEbinInfo in target:  # an elixir_library compiled its sources itself
+        return []
     srcs = [f for f in target[DefaultInfo].files.to_list() if f.extension == "ex"]
     if not srcs:
         return []
@@ -54,6 +63,15 @@ def _aspect_impl(target, ctx):
 elixir_ebin_aspect = aspect(
     implementation = _aspect_impl,
     attrs = TOOLCHAIN_ATTRS,
+)
+
+elixir_library = rule(
+    doc = "Elixir sources that call other sources: compiled against `deps`. Its files are the sources.",
+    implementation = _library_impl,
+    attrs = TOOLCHAIN_ATTRS | {
+        "deps": attr.label_list(aspects = [elixir_ebin_aspect]),
+        "srcs": attr.label_list(allow_files = [".ex"], allow_empty = False, mandatory = True),
+    },
 )
 
 def shell_quote(text):
