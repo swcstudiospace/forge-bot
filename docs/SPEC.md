@@ -217,9 +217,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 - **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
-- **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
-- **Work tree:** one per session, snapshottable, discarded on request.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, fails a write to `memory.max`, does not enforce a process limit, has no `/proc/net`, and lacks some system calls. Limit resources at the virtual machine. The guest job sets no hard CPU limit, so a guest has one virtual CPU, which bounds it whatever its kernel enforces.
+- **Network:** guests have none by default. The host drives them over exec (`nomad alloc exec`, [GUESTS.md](GUESTS.md)). A task that needs network gets an isolated per-guest network and an allow-list.
+- **Work tree:** one per session, snapshottable, discarded on request. Snapshots are not built yet.
 
 ### 11.1 Executor protocol v1
 
