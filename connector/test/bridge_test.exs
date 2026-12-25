@@ -173,6 +173,11 @@ defmodule Wanda.BridgeTest do
     refute exists?(context, "never")
   end
 
+  test "the sessions are for this user only", context do
+    bridge(context, :read)
+    assert File.stat!(context.state).mode |> Bitwise.band(0o777) == 0o700
+  end
+
   test "no more calls wait than the bridge holds", context do
     put(context, "a", "one\n")
     bridge = bridge(context, :work)

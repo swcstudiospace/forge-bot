@@ -93,6 +93,8 @@ defmodule Wanda.Bridge do
     guest = Module.concat(name, Guest)
     host = Module.concat(name, Host)
     File.mkdir_p!(state)
+    # The journals hold what the tools returned, which is for this user only.
+    File.chmod!(state, 0o700)
 
     policy =
       case Keyword.get(opts, :policy) do
