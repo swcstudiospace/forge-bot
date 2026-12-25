@@ -35,7 +35,8 @@ defmodule Forge.Journal do
 
   @doc """
   Opens the journal for writing and gives its commits. A last frame that a crash cut short is
-  removed. A damaged frame with more behind it is `:corrupt`, and nothing is changed.
+  removed. A damaged frame with more behind it is `:corrupt`, and nothing is changed; this holds too
+  when the damage is to the length, so that the frame seems to reach the end of the file.
   """
   @spec open(Path.t(), Lease.t()) :: {:ok, t(), [commit()]} | {:error, term()}
   def open(dir, %Lease{} = lease) do
@@ -131,17 +132,49 @@ defmodule Forge.Journal do
       parse(rest, at + 8 + size, [commit | commits])
     else
       # Only the last frame can be one that a crash left half written.
-      _damaged -> if zeros?(rest), do: {:ok, Enum.reverse(commits), at}, else: {:error, :corrupt}
+      _damaged ->
+        if zeros?(rest),
+          do: cut_tail(<<size::32, crc::32, payload::binary, rest::binary>>, at, commits),
+          else: {:error, :corrupt}
     end
   end
 
-  # A length that is not all there: the last write was cut.
-  defp parse(<<size::32, _crc::32, rest::binary>>, at, commits)
+  # A length that is not all there: the last write was cut, unless the length is what is damaged.
+  defp parse(<<size::32, _crc::32, rest::binary>> = tail, at, commits)
        when size <= @max_frame and byte_size(rest) < size,
-       do: {:ok, Enum.reverse(commits), at}
+       do: cut_tail(tail, at, commits)
 
   defp parse(short, at, commits) when byte_size(short) < 8, do: {:ok, Enum.reverse(commits), at}
   defp parse(_other, _at, _commits), do: {:error, :corrupt}
+
+  # What is left from `at` can be removed only if no commit that follows it is in there.
+  defp cut_tail(tail, at, commits) do
+    if later_commit?(tail, length_of(commits)),
+      do: {:error, :corrupt},
+      else: {:ok, Enum.reverse(commits), at}
+  end
+
+  # A payload starts with `{"`. A header never occurs within one: its first byte is below a space,
+  # which JSON text does not hold.
+  defp later_commit?(tail, seq) do
+    tail
+    |> :binary.matches("{\"")
+    |> Enum.any?(fn
+      {start, _length} when start >= 8 ->
+        case binary_part(tail, start - 8, byte_size(tail) - start + 8) do
+          <<size::32, crc::32, payload::binary-size(size), _rest::binary>>
+          when size <= @max_frame ->
+            :erlang.crc32(payload) == crc and
+              match?({:ok, %{"seq" => later}} when later > seq, JSON.decode(payload))
+
+          _not_a_frame ->
+            false
+        end
+
+      _in_the_header ->
+        false
+    end)
+  end
 
   defp ready(fd, dir, created, size, length) do
     with :ok <- cut(fd, size, length),

@@ -342,6 +342,34 @@ defmodule Forge.SessionTest do
     assert_sound(context)
   end
 
+  test "a session that keeps dying at rest is given up in its journal", context do
+    {host, pid} = host(context, max_failures: 0)
+    :ok = input(host, "u1")
+    eventually(fn -> of_kind(context, "rest") != [] end)
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+
+    for _death <- 1..2 do
+      session =
+        eventually(fn ->
+          case GenServer.call(warden, :session) do
+            {:ok, session} -> Process.alive?(session) && session
+            _not_running -> false
+          end
+        end)
+
+      monitor = Process.monitor(session)
+      Process.exit(session, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^session, _reason}
+    end
+
+    eventually(fn -> of_kind(context, "gave_up") != [] end)
+    assert input(host, "u2") == {:error, :gave_up}
+    stop(pid)
+
+    {host, _pid} = host(context)
+    assert input(host, "u2") == {:error, :gave_up}
+  end
+
   test "a cancel stops what runs and holds the queue until the next input", context do
     {host, _pid} =
       host(context, executor: {Executor, runs: context.runs, mode: :block, report: self()})

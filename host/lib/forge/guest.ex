@@ -147,7 +147,8 @@ defmodule Forge.Guest do
 
     with {:ok, port} <- open(executor, options),
          :ok <- greet(port, token) do
-      # `started` holds the job of each caller of `job_start` that may still be on its way.
+      # `started` holds the request and the job of each caller of `job_start` that may still be on
+      # its way.
       {:ok, %{port: port, next: 1, pending: %{}, started: %{}}}
     else
       {:error, reason} -> {:stop, reason}
@@ -222,7 +223,7 @@ defmodule Forge.Guest do
 
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
       when is_map_key(state.started, monitor) do
-    {{job, owner}, started} = Map.pop(state.started, monitor)
+    {{_id, job, owner}, started} = Map.pop(state.started, monitor)
     state = %{state | started: started}
 
     if reason == :normal,
@@ -271,16 +272,16 @@ defmodule Forge.Guest do
       {entry, pending} ->
         answer = outcome(final)
         send(entry.caller, {:forge_guest, self(), id, {:final, answer}})
-        answered(%{state | pending: pending}, entry, answer)
+        answered(%{state | pending: pending}, id, entry, answer)
     end
   end
 
   # A caller that has its job's id still has to hand it on. It is watched until it ends: one that
   # is killed or crashes, before or after this answer, has not, and its job is ended.
-  defp answered(state, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
-    do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner})}
+  defp answered(state, id, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
+    do: %{state | started: Map.put(state.started, entry.monitor, {id, job, entry.owner})}
 
-  defp answered(state, entry, _answer) do
+  defp answered(state, _id, entry, _answer) do
     Process.demonitor(entry.monitor, [:flush])
     state
   end
@@ -305,7 +306,7 @@ defmodule Forge.Guest do
   defp abandon(state, id) do
     case state.pending[id] do
       nil ->
-        state
+        end_unclaimed(state, id)
 
       %{caller: nil} ->
         state
@@ -318,6 +319,18 @@ defmodule Forge.Guest do
       entry ->
         Process.demonitor(entry.monitor, [:flush])
         kill(%{state | pending: Map.delete(state.pending, id)}, id)
+    end
+  end
+
+  # A caller that gave up as its `job_start` was answered never takes the job's id.
+  defp end_unclaimed(state, id) do
+    case Enum.find(state.started, fn {_monitor, {request, _job, _owner}} -> request == id end) do
+      {monitor, {_id, job, owner}} ->
+        Process.demonitor(monitor, [:flush])
+        end_job(%{state | started: Map.delete(state.started, monitor)}, job, owner)
+
+      nil ->
+        state
     end
   end
 

@@ -117,13 +117,13 @@ defmodule Forge.Executor.Guest.Commands do
       "max_output_bytes" => @job_output_bytes
     }
 
-    {answer, output} =
+    {answer, {output, held}} =
       Guest.stream(
         guest(opts),
         "job_wait",
         fields,
-        nothing(),
-        collect(emit),
+        {nothing(), %{"stdout" => "", "stderr" => ""}},
+        collect_whole(emit),
         [timeout: timeout + @answer_margin_ms] ++ extra
       )
 
@@ -132,6 +132,11 @@ defmodule Forge.Executor.Guest.Commands do
         running = state["state"] == "running" or state["more"]
         {stdout, stdout_next} = chunk(output["stdout"], state["stdout_next"], running)
         {stderr, stderr_next} = chunk(output["stderr"], state["stderr_next"], running)
+
+        # With no look to come, what was held back of a cut character goes out as it is.
+        unless running do
+          for {name, tail} <- held, tail != "", do: emit.({name, tail})
+        end
 
         content = %{
           "job" => job,
@@ -190,6 +195,18 @@ defmodule Forge.Executor.Guest.Commands do
     fn name, data, output ->
       emit.({name, data})
       Map.update!(output, name, &[&1, data])
+    end
+  end
+
+  # As `collect/1`, but tells of whole characters only, since the next look reads a cut one again.
+  defp collect_whole(emit) do
+    fn name, data, {output, held} ->
+      data_after_held = held[name] <> data
+      whole = byte_size(data_after_held) - cut_bytes(data_after_held)
+      <<told::binary-size(whole), tail::binary>> = data_after_held
+      if told != "", do: emit.({name, told})
+
+      {Map.update!(output, name, &[&1, data]), %{held | name => tail}}
     end
   end
 

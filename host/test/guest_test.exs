@@ -34,6 +34,15 @@ defmodule Forge.GuestTest do
     Tools.run(%{id: "c1", name: name, args: args}, emit, guest: context.guest)
   end
 
+  # The standard output that subscribers have been told of so far.
+  defp told(text \\ "") do
+    receive do
+      {:output, {"stdout", data}} -> told(text <> data)
+    after
+      0 -> text
+    end
+  end
+
   defp eventually(check, tries \\ 1_000) do
     cond do
       result = check.() ->
@@ -175,6 +184,42 @@ defmodule Forge.GuestTest do
       {:ok, pid} -> eventually(fn -> not running?(String.trim(pid)) end)
       {:error, :enoent} -> :ok
     end
+  end
+
+  test "a job whose caller gave up as it was answered is ended", context do
+    command = "echo $$ > pid; exec sleep 100"
+    fields = %{"argv" => ["/bin/sh", "-c", command], "owner" => "s1"}
+
+    # What a caller does whose wait runs out just as the answer arrives.
+    {:ok, id} = GenServer.call(context.guest, {:request, "job_start", fields})
+    assert_receive {:forge_guest, _guest, ^id, {:final, {:ok, _job}}}, 20_000
+    pid = written_pid(Path.join(context.tree, "pid"))
+    :ok = GenServer.call(context.guest, {:abandon, id})
+
+    eventually(fn -> not running?(pid) end)
+  end
+
+  test "a character that a look cuts is told of once, whole", context do
+    command = "printf 'a\\303'; while [ ! -e go ]; do sleep 0.01; done; printf '\\251\\n'"
+    assert {:ok, %{"job" => job}} = run(context, "job_start", %{"command" => command})
+
+    eventually(fn ->
+      match?({:ok, %{"stdout" => "a"}}, run(context, "job_poll", %{"job" => job}))
+    end)
+
+    assert told() == "a"
+
+    File.write!(Path.join(context.tree, "go"), "")
+    call = %{id: "c2", name: "job_wait", args: %{"job" => job}, context: %{stdout: 1, stderr: 0}}
+    test = self()
+
+    emit = fn output ->
+      send(test, {:output, output})
+      :ok
+    end
+
+    assert {:ok, %{"stdout" => "é\n"}} = Tools.run(call, emit, guest: context.guest)
+    assert told() == "é\n"
   end
 
   test "a job stays when its caller ends as it should, and goes when it does not", context do
