@@ -7,9 +7,13 @@
 {"out":{"type":"model.request","body":{"call":1,"nudge":false}}}
 {"in":{"type":"model.done","body":{"stop":"tool_use","text":"","calls":[{"id":"s1","name":"shell","args":{"cmd":"rm -r build"}},{"id":"s2","name":"shell","args":{"cmd":"id"}}]}}}
 {"out":{"type":"hook.invoke","body":{"point":"before_tool","id":"s1","name":"shell","args":{"cmd":"rm -r build"}}}}
-{"in":{"type":"hook.result","body":{"stop":false,"args":{"cmd":"ls build"}}}}
+{"in":{"type":"hook.result","body":{"id":"s2","stop":true}}}
+{"out":{"type":"error","body":{"reason":"unknown_call"}}}
+{"in":{"type":"hook.result","body":{"stop":true}}}
+{"out":{"type":"error","body":{"reason":"unknown_call"}}}
+{"in":{"type":"hook.result","body":{"id":"s1","stop":false,"args":{"cmd":"ls build"}}}}
 {"out":{"type":"hook.invoke","body":{"point":"before_tool","id":"s2","name":"shell","args":{"cmd":"id"}}}}
-{"in":{"type":"hook.result","body":{"stop":false,"args":{}}}}
+{"in":{"type":"hook.result","body":{"id":"s2","stop":false,"args":{}}}}
 {"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"assistant","calls":[{"id":"s1","name":"shell","args":{"cmd":"ls build"}},{"id":"s2","name":"shell","args":{}}]}]}}}
 {"in":{"type":"journal.ack","body":{"n":1}}}
 {"out":{"type":"approval.request","body":{"id":"s1","name":"shell","args":{"cmd":"ls build"}}}}

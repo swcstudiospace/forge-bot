@@ -1,0 +1,67 @@
+# Origin: wanda
+load("//toolchain:elixir_test.bzl", "elixir_test")
+
+# The bridge gives Wanda's tools to a model outside (README.md). Its tests start the real core and
+# guest executor, so they need a Rattle compiler.
+filegroup(
+    name = "lib",
+    srcs = glob(["lib/**/*.ex"]),
+)
+
+# A bridge that runs by itself, which deploy/install.sh unpacks.
+genrule(
+    name = "release",
+    srcs = [
+        "//host:lib",
+        ":lib",
+        "@beam//:files",
+        "@beam//:otp/bin/erl",
+        "@beam//:elixir/bin/elixir",
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
+    ],
+    outs = ["wanda-bridge.tar.gz"],
+    cmd = " ".join([
+        "bash $(location release.sh) $@",
+        "$(location @beam//:otp/bin/erl)",
+        "$(location @beam//:elixir/bin/elixir)",
+        "$$(for f in $(locations //core/main:wanda_core); do",
+        "case $$f in */wanda_core) echo $$f ;; esac; done)",
+        "$(location //guest:wanda-executor)",
+        "$(locations //host:lib)",
+        "$(locations :lib)",
+    ]),
+    tools = ["release.sh"],
+    visibility = ["//visibility:public"],
+)
+
+elixir_test(
+    name = "bridge_test",
+    size = "medium",
+    srcs = [
+        ":lib",
+        "//host:lib",
+    ],
+    data = [
+        "//core/main:wanda_core",
+        "//guest:wanda-executor",
+    ],
+    tests = ["test/bridge_test.exs"],
+)
+
+elixir_test(
+    name = "release_test",
+    size = "medium",
+    data = [":release"],
+    tests = ["test/release_test.exs"],
+)
+
+elixir_test(
+    name = "format_test",
+    size = "small",
+    data = glob([
+        "lib/**/*.ex",
+        "test/**/*.exs",
+    ]),
+    tests = ["//toolchain:format_check.exs"],
+)

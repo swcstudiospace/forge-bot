@@ -69,7 +69,8 @@ defmodule Wanda.Executor.Guest.Files do
          :ok <- whole_number(limit, 1, 10_000, "limit"),
          {:ok, result} <- request(opts, "list", %{"path" => path, "limit" => limit}) do
       entries = Enum.map(result["entries"], &Map.take(&1, ["name", "kind", "size"]))
-      {:ok, %{"entries" => entries, "truncated" => result["truncated"]}}
+      listing = %{"entries" => entries, "truncated" => result["truncated"]}
+      {:ok, Map.merge(listing, Map.take(result, ["skipped"]))}
     end
   end
 
@@ -161,11 +162,13 @@ defmodule Wanda.Executor.Guest.Files do
     end
   end
 
-  # What was written is the model's own, so all of its lines are known to it.
+  # What was written is the model's own, so all of its lines are known to it. Every change to a
+  # file goes through here.
   defp put(opts, path, data, expected) do
     fields = %{"path" => path, "data_b64" => Base.encode64(data), "expect_hash" => expected}
 
-    with {:ok, %{"hash" => hash}} <- request(opts, "write", fields) do
+    with :ok <- outside_git(path),
+         {:ok, %{"hash" => hash}} <- request(opts, "write", fields) do
       total = length(Text.lines(data))
 
       {:ok,
@@ -463,12 +466,63 @@ defmodule Wanda.Executor.Guest.Files do
     end
   end
 
+  # Git runs what its directory names (hooks, `core.fsmonitor`) under the approval of an ordinary
+  # `git` command. The case of a name does not matter to some file systems.
+  defp outside_git(path) do
+    names = path |> Shown.normalize() |> String.split("/")
+
+    if Enum.any?(names, &(String.downcase(&1, :ascii) == ".git")),
+      do: {:error, "nothing under .git is written or edited"},
+      else: :ok
+  end
+
   defp request(opts, op, fields) do
     case Guest.request(Keyword.fetch!(opts, :guest), op, fields) do
-      {:ok, result} -> {:ok, result}
-      {:error, code, message} -> {:error, "#{code}: #{message}"}
+      {:ok, result} ->
+        if answers?(op, fields, result),
+          do: {:ok, result},
+          else: {:error, "internal: an answer that cannot be read"}
+
+      {:error, code, message} ->
+        {:error, "#{code}: #{message}"}
     end
   end
+
+  # A guest of another version may leave out what is read here.
+  defp answers?("read", fields, %{"data_b64" => data, "hash" => hash, "eof" => eof} = result),
+    do:
+      is_binary(data) and hash?(hash) and is_boolean(eof) and
+        (not is_map_key(fields, "from_line") or window?(result))
+
+  defp answers?("stat", _fields, _result), do: true
+  defp answers?("write", _fields, %{"hash" => hash}), do: hash?(hash)
+
+  defp answers?("list", _fields, %{"entries" => entries, "truncated" => truncated}),
+    do: is_list(entries) and Enum.all?(entries, &is_map/1) and is_boolean(truncated)
+
+  defp answers?("search", _fields, %{"files" => files, "truncated" => cut, "skipped" => skipped}),
+    do: is_list(files) and Enum.all?(files, &file?/1) and is_boolean(cut) and is_integer(skipped)
+
+  defp answers?(_op, _fields, _result), do: false
+
+  defp window?(%{"total_lines" => total, "cut" => cut}),
+    do: is_integer(total) and is_boolean(cut)
+
+  defp window?(_result), do: false
+
+  defp file?(%{"path" => path, "hash" => hash, "total_lines" => total, "matches" => matches}),
+    do:
+      is_binary(path) and hash?(hash) and is_integer(total) and is_list(matches) and
+        Enum.all?(matches, &line_match?/1)
+
+  defp file?(_file), do: false
+
+  defp line_match?(%{"line" => line, "text" => text, "cut" => cut}),
+    do: is_integer(line) and line >= 1 and is_binary(text) and is_boolean(cut)
+
+  defp line_match?(_match), do: false
+
+  defp hash?(hash), do: is_binary(hash) and byte_size(hash) >= @tag_size
 
   defp core(opts), do: Keyword.fetch!(opts, :core)
 

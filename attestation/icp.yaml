@@ -1,0 +1,19 @@
+# Origin: wanda
+canisters:
+  - name: forge-attestation
+    # Init takes the app-level controllers, so install with
+    # --args '(vec { principal "<controller>" })' (see README.md).
+    build:
+      steps:
+        - type: script
+          command: ./build-canister.sh
+
+networks:
+  - name: local
+    mode: managed
+
+environments:
+  - name: local
+    network: local
+    canisters:
+      - forge-attestation
