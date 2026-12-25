@@ -86,7 +86,8 @@ tree="$(readlink -f "$tree")"
 [[ $tree != / && $tree != /home && $tree != /data && $tree != /etc ]] || die "--tree is too wide"
 user="${user:-$(stat -c %U "$tree")}"
 [[ $user != root ]] || die "the tools may not run as root"
-user_home="$(getent passwd "$user" | cut -d: -f6)"
+# `|| true`: with no such user, the check below says so instead of the script just ending.
+user_home="$(getent passwd "$user" | cut -d: -f6 || true)"
 [[ -n $user_home ]] || die "there is no user $user"
 user_home="$(readlink -f "$user_home")"
 
@@ -110,7 +111,7 @@ for home_path in "${homes[@]}"; do
 done
 [[ $tree != */.* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
-allow="$(grep -E '^[[:space:]]*allow[[:space:]]+[0-9a-fA-F:./]+;' "$allow_from" | sed -E 's/^[[:space:]]*/        /' | sort -u)"
+allow="$(grep -E '^[[:space:]]*allow[[:space:]]+[0-9a-fA-F:./]+;' "$allow_from" | sed -E 's/^[[:space:]]*/        /' | sort -u || true)"
 [[ -n $allow ]] || die "$allow_from has no allow lines"
 for tool in node nginx certbot systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 # PrivatePIDs, which keeps a command from seeing other processes, is silently ignored before 257.
@@ -204,10 +205,16 @@ printf '%s\n' "$full" >"$site"
 ln -sfn "$site" /etc/nginx/sites-enabled/wanda-connector
 check_nginx
 
-sleep 3
+# Both start in their own time, and the front finds the bridge when it listens.
+health=""
+for ((second = 0; second < 90; second++)); do
+	health="$(curl -fsS -m 5 -H "Host: $domain" http://127.0.0.1:8790/health 2>/dev/null || true)"
+	[[ $health != *'"bridge":true'* ]] || break
+	sleep 1
+done
 systemctl is-active --quiet wanda-bridge.service || die "the bridge did not start: journalctl -u wanda-bridge"
 systemctl is-active --quiet wanda-connector.service || die "the front did not start: journalctl -u wanda-connector"
-health="$(curl -fsS -m 10 -H "Host: $domain" http://127.0.0.1:8790/health)" || die "the front does not answer"
+[[ -n $health ]] || die "the front does not answer: journalctl -u wanda-connector"
 [[ $health == *'"bridge":true'* ]] || die "the front cannot reach the bridge: $health"
 
 echo

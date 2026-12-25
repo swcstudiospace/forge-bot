@@ -42,15 +42,18 @@ defmodule Wanda.Bridge.Executor do
 
   def run(call, emit, opts), do: Tools.run(call, emit, opts)
 
-  # Asks again for half as much until the text fits, or there is nothing left to halve.
+  # Asks again for half as much until the text fits. One line or entry that does not fit by itself
+  # is not given at all, so that nothing counts as shown that could be cut off on the way.
   defp fitted(%{name: name, args: args} = call, emit, opts) do
     case Tools.run(call, emit, opts) do
       {:ok, content} = result ->
         lines = count(name, content)
 
-        if text_bytes(content) > @max_text and lines > 1,
-          do: fitted(%{call | args: Map.put(args, "limit", div(lines, 2))}, emit, opts),
-          else: result
+        cond do
+          text_bytes(content) <= @max_text -> result
+          lines > 1 -> fitted(%{call | args: Map.put(args, "limit", div(lines, 2))}, emit, opts)
+          true -> {:error, "one line or entry of the result is too large to give whole"}
+        end
 
       failed ->
         failed

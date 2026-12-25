@@ -290,7 +290,7 @@ defmodule Wanda.Bridge.Calls do
     number = state.number + 1
     notice = "A new Wanda session started (#{why}): read files again before you change them."
     retire(state, name(state.number))
-    prune(state.state, number - @kept)
+    prune(state.state, number - @kept + 1)
     subscribe(%{state | number: number, session: name(number), notice: notice})
   end
 

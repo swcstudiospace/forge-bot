@@ -256,7 +256,7 @@ defmodule Wanda.BridgeTest do
 
     assert %{"ok" => true, "content" => content} = call(bridge, "job_wait", %{"job" => job})
     assert inspect(content) =~ "kept"
-    assert length(File.ls!(context.state)) <= 5
+    assert length(File.ls!(context.state)) <= 4
   end
 
   test "a full session is left for a new one, and the caller is told", context do
