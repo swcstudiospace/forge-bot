@@ -72,13 +72,13 @@ principal_crc_ok() {
     [ "$v" -lt 32 ] || return 1
     # Invariant: accbits < 8 here (loop below drains to <8 each
     # iteration), so accbits+5 < 13 and the mask cannot overflow.
-    acc=$(( ((acc << 5) | v) & ((1 << (accbits + 5)) - 1) ))
+    acc=$((((acc << 5) | v) & ((1 << (accbits + 5)) - 1)))
     accbits=$((accbits + 5))
     while [ "$accbits" -ge 8 ]; do
-      byte=$(( (acc >> (accbits - 8)) & 0xFF ))
+      byte=$(((acc >> (accbits - 8)) & 0xFF))
       bytes+=("$byte")
       accbits=$((accbits - 8))
-      acc=$(( acc & ((1 << accbits) - 1) ))
+      acc=$((acc & ((1 << accbits) - 1)))
     done
   done
   [ "$acc" -eq 0 ] || return 1
@@ -104,16 +104,16 @@ principal_crc_ok() {
   for ((n = 0; n < 256; n++)); do
     c2=$n
     for ((k = 0; k < 8; k++)); do
-      if [ $((c2 & 1)) -ne 0 ]; then c2=$(( 0xEDB88320 ^ (c2 >> 1) )); else c2=$((c2 >> 1)); fi
+      if [ $((c2 & 1)) -ne 0 ]; then c2=$((0xEDB88320 ^ (c2 >> 1))); else c2=$((c2 >> 1)); fi
     done
     table[n]=$c2
   done
   for ((i = 4; i < ${#bytes[@]}; i++)); do
-    idx=$(( (crc ^ bytes[i]) & 0xFF ))
-    crc=$(( table[idx] ^ (crc >> 8) ))
+    idx=$(((crc ^ bytes[i]) & 0xFF))
+    crc=$((table[idx] ^ (crc >> 8)))
   done
   crc=$((crc ^ 4294967295))
-  expected=$(( (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3] ))
+  expected=$(((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]))
   [ "$crc" -eq "$expected" ]
 }
 
@@ -129,8 +129,8 @@ fi
 # separated by '-', then a final 1..5-char group (e.g. aaaaa-aa for
 # the 0-byte blob, up to 53 chars / 29-byte blob, capped in
 # principal_crc_ok); the old {4,} requirement refused short blobs.
-if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$OVE_PRINCIPAL" \
-   || ! principal_crc_ok "$OVE_PRINCIPAL"; then
+if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$OVE_PRINCIPAL" ||
+  ! principal_crc_ok "$OVE_PRINCIPAL"; then
   echo "REFUSED: OVE_PRINCIPAL is not a valid ICP principal (lowercase base32 groups separated by '-', CRC32 checksum over the blob)." >&2
   exit 2
 fi
@@ -139,9 +139,10 @@ fi
 # signing sole controller. Refuse pre-spend instead of discovering
 # the mismatch only after create has spent ~2 ICP.
 case $OVE_PRINCIPAL in
-  aaaaa-aa|2vxsx-fae)
-    echo "REFUSED: OVE_PRINCIPAL=$OVE_PRINCIPAL is a non-signing special principal (management/anonymous) and cannot be a signing sole controller." >&2
-    exit 2 ;;
+aaaaa-aa | 2vxsx-fae)
+  echo "REFUSED: OVE_PRINCIPAL=$OVE_PRINCIPAL is a non-signing special principal (management/anonymous) and cannot be a signing sole controller." >&2
+  exit 2
+  ;;
 esac
 # A signing identity principal has a 29-byte blob (53 hyphen-stripped
 # chars, decoded 33 bytes incl. CRC). Shorter CRC-valid principals
@@ -189,7 +190,7 @@ parse_ledger_e8s() {
   [ "$n" = "1" ] || return 1
   e8s=$(printf '%s\n' "$reply" | grep -oE 'e8s = [0-9_]+' | sed -E 's/^e8s = //' | tr -d '_')
   case $e8s in
-    ''|*[!0-9]*) return 1 ;;
+  '' | *[!0-9]*) return 1 ;;
   esac
   printf '%s' "$e8s"
 }
@@ -213,8 +214,8 @@ extract_canister_id() {
   if [ -z "$ids" ]; then
     ids=$(printf '%s\n' "$out" | grep -oE "$principal" || true)
   fi
-  ids=$(printf '%s\n' "$ids" | sort -u | grep -vxF -e "${FORGE_PRINCIPAL:-none}" -e "${OVE_PRINCIPAL:-none}" \
-    | while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done || true)
+  ids=$(printf '%s\n' "$ids" | sort -u | grep -vxF -e "${FORGE_PRINCIPAL:-none}" -e "${OVE_PRINCIPAL:-none}" |
+    while read -r _c; do principal_crc_ok "$_c" && printf '%s\n' "$_c"; done || true)
   if [ "$(printf '%s\n' "$ids" | grep -c . || true)" != "1" ]; then return 1; fi
   printf '%s' "$ids"
 }
@@ -278,8 +279,8 @@ verify_sole_controller() {
   local _n=0 _tok
   for _tok in $controllers; do
     _n=$((_n + 1))
-    if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$_tok" \
-       || ! principal_crc_ok "$_tok"; then
+    if ! grep -Eq '^([a-z2-7]{5}-)*[a-z2-7]{1,5}$' <<<"$_tok" ||
+      ! principal_crc_ok "$_tok"; then
       echo "REFUSED: extracted controller token '${_tok}' is not a whole valid principal." >&2
       return 1
     fi
@@ -438,8 +439,10 @@ fi
 CREATE_HELP=$("$ICP_CLI" canister create --help 2>&1 || true)
 for need_flag in --controller --with-icp; do
   case $CREATE_HELP in
-    *"$need_flag"*) ;;
-    *) echo "REFUSED: icp-cli canister create lacks $need_flag support; refusing to spend ~2 ICP on an unverifiable create." >&2; exit 4 ;;
+  *"$need_flag"*) ;;
+  *)
+    echo "REFUSED: icp-cli canister create lacks $need_flag support; refusing to spend ~2 ICP on an unverifiable create." >&2; exit 4
+    ;;
   esac
 done
 ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
@@ -453,8 +456,10 @@ ICP_VERSION=$("$ICP_CLI" --version 2>&1 || true)
 # CLI version and refuse a valid pinned build.
 ICP_VERSION_TOKEN=$(icp_version_token "$ICP_VERSION")
 case $ICP_VERSION_TOKEN in
-  1.11.0) ;;
-  *) echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4 ;;
+1.11.0) ;;
+*)
+  echo "REFUSED: icp-cli version '${ICP_VERSION:-<unknown>}' is not the pinned 1.11.0 build; refusing to spend ~2 ICP on unverified --controller semantics." >&2; exit 4
+  ;;
 esac
 if [ "${ICP_CONTROLLER_SOLE_VERIFIED:-}" != "1" ]; then
   echo "REFUSED: set ICP_CONTROLLER_SOLE_VERIFIED=1 to attest you verified icp-cli 1.11.0 treats --controller as the SOLE controller (replacing, not supplementing, the Forge caller) in its docs/source for 1.11.0. --help presence does not prove this and post-create verification is too late to prevent the ~2 ICP spend." >&2
@@ -464,7 +469,7 @@ fi
 # if parsing fails, the paid canister can still be found. Prove it is writable first.
 CREATE_LOG="${ICP_CREATE_LOG:-$HOME/forge-icp-stage/create-reply-$(date -u +%Y%m%dT%H%M%SZ).log}"
 mkdir -p "$(dirname "$CREATE_LOG")"
-: >> "$CREATE_LOG"
+: >>"$CREATE_LOG"
 # Create detached so install targets the verified new canister id, never a
 # name-resolved (possibly pre-existing, differently-controlled) canister.
 # No `|| true`: under set -e a failed create aborts here.

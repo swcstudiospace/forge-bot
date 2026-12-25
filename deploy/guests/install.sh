@@ -42,7 +42,9 @@ tls=$state/tls
 ca=$tls/nomad-agent-ca.pem
 management=$state/nomad-management.token
 
-die() { echo "install: $*" >&2; exit 1; }
+die() {
+  echo "install: $*" >&2; exit 1
+}
 step() { echo "== $*"; }
 
 [[ $EUID -eq 0 ]] || die "run it with sudo"
@@ -59,7 +61,7 @@ docker_runtimes() { # docker_runtimes add|remove
   install -d -m 0755 "$(dirname "$daemon")"
   # Beside the file it replaces, so that the change is one rename: Docker never reads half of it.
   next=$(mktemp "$daemon.XXXXXX")
-  python3 -I - "$1" "$daemon" "$next" <<'PY' || { rm -f "$next"; exit 1; }
+  python3 -I - "$1" "$daemon" "$next" <<'PY' || {
 import json, os, sys
 action, path, out = sys.argv[1:]
 config = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
@@ -80,8 +82,14 @@ with open(out, "w") as file:
     json.dump(config, file, indent=2)
     file.write("\n")
 PY
+    rm -f "$next"
+    exit 1
+  }
   dockerd --validate --config-file="$next" >/dev/null ||
-    { rm -f "$next"; die "Docker would refuse the new $daemon; nothing changed"; }
+    {
+      rm -f "$next"
+      die "Docker would refuse the new $daemon; nothing changed"
+    }
   if [[ -f $daemon && ! -f $daemon.before-wanda ]]; then cp -p "$daemon" "$daemon.before-wanda"; fi
   # Who could read the old file can read the new one, and no one else.
   if [[ -f $daemon ]]; then chmod --reference="$daemon" "$next"; else chmod 0644 "$next"; fi
@@ -314,7 +322,10 @@ if [[ ! -s $management ]]; then
   # trusted, and the script says so and stops.
   answer=$(nomad acl bootstrap -json) || die "Nomad's access control was already set up by something \
 else: stop wanda-nomad, look for who did it, move $data away and run this again"
-  (umask 077; python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' <<<"$answer" >"$management.new")
+  (
+    umask 077
+    python3 -I -c 'import json,sys;print(json.load(sys.stdin)["SecretID"])' <<<"$answer" >"$management.new"
+  )
   mv "$management.new" "$management"
   unset answer
 fi
@@ -368,7 +379,10 @@ for kernel in "${kernels[@]}"; do # each kernel's guest must start, answer and e
     [[ -z $allocation ]] || break
     sleep 0.2
   done
-  [[ -n $allocation ]] || { nomad job status -namespace wanda "$job"; die "no $kernel guest started"; }
+  [[ -n $allocation ]] || {
+    nomad job status -namespace wanda "$job"
+    die "no $kernel guest started"
+  }
   inside() { timeout 60 nomad alloc exec -namespace wanda -i=false -t=false -task guest "$allocation" "$@"; }
   echo "$kernel: $(inside uname -srm)"
   # The network must be the loopback interface and nothing else.

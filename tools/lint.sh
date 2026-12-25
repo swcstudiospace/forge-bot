@@ -65,7 +65,7 @@ buildifier)
 actionlint)
   # pyflakes is not pinned, so actionlint must not pick up the host's.
   list "${workflow_files[@]}"
-  "${tools[0]}" -config-file .github/actionlint.yaml -shellcheck "${tools[1]}" -pyflakes= "${files[@]}"
+  "${tools[0]}" -shellcheck "${tools[1]}" -pyflakes= "${files[@]}"
   ;;
 zizmor)
   list "${workflow_files[@]}"
