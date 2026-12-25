@@ -1,12 +1,10 @@
 # Origin: wanda
-# Versions pinned by hand in workflows and toolchain/ (tools, OTP, Elixir, Rust) are not covered.
+# Versions pinned by hand in workflows and toolchain/ (tools, OTP, Elixir, Rust) are not covered,
+# and neither are Bazel modules: MODULE.bazel takes Rattle from .rattle/, which a script fetches,
+# so Dependabot cannot resolve the module graph.
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
-  - package-ecosystem: bazel
     directory: /
     schedule:
       interval: weekly
