@@ -13,7 +13,8 @@ defmodule Wanda.Bridge.Server do
   Every request with an `id` gets one answer with that `id`, in the order the answers are ready. A
   connection that closes cancels its calls.
 
-  Options: `bridge` (the name of a `Wanda.Bridge`), `path` (the socket) and `access`.
+  Options: `bridge` (the name of a `Wanda.Bridge`), `access`, and the socket: `fd`, one that is
+  listened on already and handed to this system, or `path`, one to make and listen on.
   """
 
   use GenServer
@@ -30,12 +31,8 @@ defmodule Wanda.Bridge.Server do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
-    path = Keyword.fetch!(opts, :path)
 
-    with :ok <- unused(path),
-         {:ok, socket} <- listen(path),
-         # Only the owner and the group of the socket's directory may connect.
-         :ok <- File.chmod(path, 0o660) do
+    with {:ok, socket, path} <- socket(Keyword.get(opts, :fd), opts) do
       hello = %{
         type: "ready",
         v: @version,
@@ -60,7 +57,23 @@ defmodule Wanda.Bridge.Server do
   @impl true
   def terminate(_reason, state) do
     :gen_tcp.close(state.socket)
-    File.rm(state.path)
+    # A socket that was handed over is not this system's to remove.
+    if state.path, do: File.rm(state.path)
+  end
+
+  # Gives the listening socket, and the path that was made for it, if one was.
+  defp socket(nil, opts) do
+    path = Keyword.fetch!(opts, :path)
+
+    with :ok <- unused(path),
+         {:ok, socket} <- listen(ifaddr: {:local, path}),
+         # Only the owner and the group of the socket's directory may connect.
+         :ok <- File.chmod(path, 0o660),
+         do: {:ok, socket, path}
+  end
+
+  defp socket(fd, _opts) do
+    with {:ok, socket} <- listen([:local, fd: fd]), do: {:ok, socket, nil}
   end
 
   # A socket left by a bridge that was killed is removed. Anything else at the path is not ours.
@@ -74,15 +87,9 @@ defmodule Wanda.Bridge.Server do
     end
   end
 
-  defp listen(path) do
-    :gen_tcp.listen(0, [
-      :binary,
-      ifaddr: {:local, path},
-      packet: 4,
-      packet_size: @max_frame,
-      active: false
-    ])
-  end
+  defp listen(address),
+    do:
+      :gen_tcp.listen(0, address ++ [:binary, packet: 4, packet_size: @max_frame, active: false])
 
   defp accept(socket, bridge, hello) do
     case :gen_tcp.accept(socket) do

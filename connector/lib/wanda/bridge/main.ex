@@ -5,7 +5,8 @@ defmodule Wanda.Bridge.Main do
 
     * `WANDA_BRIDGE_TREE` the work tree of the tools
     * `WANDA_BRIDGE_STATE` the directory of the sessions, outside the tree
-    * `WANDA_BRIDGE_SOCKET` the Unix socket to listen on
+    * `WANDA_BRIDGE_SOCKET` the Unix socket to listen on, unless one is handed over as systemd
+      does it (`LISTEN_PID`, `LISTEN_FDS`; deploy/wanda-bridge.socket)
     * `WANDA_BRIDGE_CORE` and `WANDA_BRIDGE_EXECUTOR` the two binaries
     * `WANDA_BRIDGE_ACCESS` `read` (the default), `edit` or `work`
     * `WANDA_BRIDGE_POLICY` a policy file outside the tree (optional)
@@ -22,7 +23,11 @@ defmodule Wanda.Bridge.Main do
     # A start that fails is told, not crashed on.
     Process.flag(:trap_exit, true)
 
-    case start(System.get_env()) do
+    env = System.get_env()
+    # The tools run as children of this system, and have no socket of theirs to be told of.
+    Enum.each(~w(LISTEN_PID LISTEN_FDS LISTEN_FDNAMES), &System.delete_env/1)
+
+    case start(env) do
       {:ok, supervisor} ->
         watch(supervisor)
 
@@ -36,9 +41,12 @@ defmodule Wanda.Bridge.Main do
   @spec start(%{optional(String.t()) => String.t()}) :: {:ok, pid()} | {:error, String.t()}
   def start(env) do
     with {:ok, config} <- config(env) do
+      server =
+        [bridge: Wanda.Bridge, access: config[:access]] ++ Keyword.take(config, [:path, :fd])
+
       children = [
-        {Bridge, [name: Wanda.Bridge] ++ Keyword.delete(config, :path)},
-        {Bridge.Server, bridge: Wanda.Bridge, path: config[:path], access: config[:access]}
+        {Bridge, [name: Wanda.Bridge] ++ Keyword.drop(config, [:path, :fd])},
+        {Bridge.Server, server}
       ]
 
       case Supervisor.start_link(children, strategy: :rest_for_one) do
@@ -53,23 +61,24 @@ defmodule Wanda.Bridge.Main do
   def config(env) do
     with {:ok, tree} <- path(env, "WANDA_BRIDGE_TREE"),
          {:ok, state} <- path(env, "WANDA_BRIDGE_STATE"),
-         {:ok, socket} <- path(env, "WANDA_BRIDGE_SOCKET"),
+         {:ok, listener} <- listener(env),
          {:ok, core} <- path(env, "WANDA_BRIDGE_CORE"),
          {:ok, executor} <- path(env, "WANDA_BRIDGE_EXECUTOR"),
          {:ok, access} <- access(Map.get(env, "WANDA_BRIDGE_ACCESS", "read")),
          {:ok, policy} <- policy(env),
          :ok <- check(File.dir?(tree), "WANDA_BRIDGE_TREE is not a directory"),
          :ok <- apart(tree, state, "WANDA_BRIDGE_STATE"),
-         :ok <- apart(tree, socket, "WANDA_BRIDGE_SOCKET"),
+         :ok <- apart(tree, listener[:path], "WANDA_BRIDGE_SOCKET"),
          :ok <- apart(tree, policy, "WANDA_BRIDGE_POLICY") do
       {:ok,
-       tree: tree,
-       state: state,
-       path: socket,
-       core: Core.command(core),
-       executor: executor,
-       access: access,
-       policy: policy}
+       [
+         tree: tree,
+         state: state,
+         core: Core.command(core),
+         executor: executor,
+         access: access,
+         policy: policy
+       ] ++ listener}
     end
   end
 
@@ -78,6 +87,15 @@ defmodule Wanda.Bridge.Main do
       "/" <> _rest = path -> {:ok, Path.expand(path)}
       "" -> {:error, "#{name} is not set"}
       _relative -> {:error, "#{name} must be an absolute path"}
+    end
+  end
+
+  # The first handed-over descriptor is 3 (sd_listen_fds).
+  defp listener(env) do
+    if env["LISTEN_FDS"] == "1" and env["LISTEN_PID"] == System.pid() do
+      {:ok, fd: 3}
+    else
+      with {:ok, socket} <- path(env, "WANDA_BRIDGE_SOCKET"), do: {:ok, path: socket}
     end
   end
 

@@ -61,11 +61,10 @@ home=/opt/wanda-connector
 etc=/etc/wanda-connector
 units=/etc/systemd/system
 site=/etc/nginx/sites-available/wanda-connector
-tmpfiles=/etc/tmpfiles.d/wanda-connector.conf
 
 if [[ $uninstall == yes ]]; then
-	systemctl disable --now wanda-connector.service wanda-bridge.service 2>/dev/null || true
-	rm -f -- "$units/wanda-connector.service" "$units/wanda-bridge.service" "$tmpfiles" \
+	systemctl disable --now wanda-connector.service wanda-bridge.socket wanda-bridge.service 2>/dev/null || true
+	rm -f -- "$units/wanda-connector.service" "$units/wanda-bridge.service" "$units/wanda-bridge.socket" \
 		/etc/nginx/sites-enabled/wanda-connector "$site"
 	rm -rf -- "$home" /run/wanda-bridge
 	systemctl daemon-reload
@@ -134,13 +133,17 @@ done < <(printf '%s\n' "$dist" && cat "$dist/source")
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 ! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
-allow="$(grep -E '^[[:space:]]*allow[[:space:]]+[0-9a-fA-F:./]+;' "$allow_from" | sed -E 's/^[[:space:]]*/        /' | sort -u || true)"
+# Only the address is taken from a line, so nothing else of that file gets into the new site.
+allow="$(sed -nE 's/^[[:space:]]*allow[[:space:]]+([0-9a-fA-F:./]+);.*/        allow \1;/p' "$allow_from" | sort -u)"
 [[ -n $allow ]] || die "$allow_from has no allow lines"
 for tool in node nginx certbot systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 # PrivatePIDs, which keeps a command from seeing other processes, is silently ignored before 257.
 version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 ((version >= 257)) || die "systemd $version is too old: 257 or later is needed"
 grep -qw avx2 /proc/cpuinfo || command -v qemu-x86_64 >/dev/null || die "qemu-x86_64 is needed on this processor"
+# A command runs as the bridge's user: unless the kernel stops it, it could take the bridge over.
+[[ $access != work ]] || grep -qx '[1-3]' /proc/sys/kernel/yama/ptrace_scope 2>/dev/null ||
+	die "--access work needs kernel.yama.ptrace_scope of 1 or more"
 node="$(command -v node)"
 [[ ! -f $etc/front.env ]] || grep -qx "PUBLIC_URL=https://$domain" "$etc/front.env" ||
 	die "$etc/front.env is for another name; move it away first"
@@ -149,7 +152,7 @@ getent group wanda-bridge >/dev/null || groupadd --system wanda-bridge
 id wanda-front >/dev/null 2>&1 ||
 	useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin wanda-front
 
-systemctl stop wanda-connector.service wanda-bridge.service 2>/dev/null || true
+systemctl stop wanda-connector.service wanda-bridge.socket wanda-bridge.service 2>/dev/null || true
 
 # The new files are made beside the old ones and then swapped in.
 new="$home.new"
@@ -164,15 +167,10 @@ rm -rf -- "$home"
 mv "$new" "$home"
 "$home/bridge/otp/Install" -minimal "$home/bridge/otp" >/dev/null
 
-# The socket's folder gives what is made in it to the group that the front is in.
-printf 'd /run/wanda-bridge 2750 %s wanda-bridge -\n' "$user" >"$tmpfiles"
-systemd-tmpfiles --create "$tmpfiles"
-
 install -d -m 0755 "$etc"
 printf '%s\n' \
 	"WANDA_BRIDGE_TREE=$tree" \
 	"WANDA_BRIDGE_STATE=/var/lib/wanda-bridge/sessions" \
-	"WANDA_BRIDGE_SOCKET=/run/wanda-bridge/bridge.sock" \
 	"WANDA_BRIDGE_ACCESS=$access" >"$etc/bridge.env"
 # The owner's own rules for single tools, if there are any (connector/README.md). They are root's,
 # so that no tool can change what limits it.
@@ -211,10 +209,11 @@ unit="${unit//@TREE_ACCESS@/$tree_access}"
 unit="${unit//@NETWORK@/$network_line}"
 unit="${unit//@HOMES@/$hidden}"
 printf '%s\n' "$unit" >"$units/wanda-bridge.service"
+install -m 0644 "$dist/deploy/wanda-bridge.socket" "$units/wanda-bridge.socket"
 unit="$(<"$dist/deploy/wanda-connector.service")"
 printf '%s\n' "${unit//@NODE@/$node}" >"$units/wanda-connector.service"
 systemctl daemon-reload
-systemctl enable --now wanda-bridge.service wanda-connector.service
+systemctl enable --now wanda-bridge.socket wanda-bridge.service wanda-connector.service
 
 template="$(<"$dist/deploy/nginx.conf")"
 full="${template//@DOMAIN@/$domain}"

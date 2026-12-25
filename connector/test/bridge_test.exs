@@ -284,6 +284,36 @@ defmodule Wanda.BridgeTest do
     refute exists?(context, "x")
   end
 
+  test "a socket that is handed over is served, and left in place", context do
+    bridge = bridge(context, :read)
+    # A socket's path is short by the operating system's rule.
+    path = "/tmp/wanda-fd-#{System.pid()}-#{System.unique_integer([:positive])}"
+    on_exit(fn -> File.rm(path) end)
+
+    # One that listens already, as systemd's does. The process that made it lives on, so that only
+    # the server ever closes it.
+    test = self()
+
+    spawn(fn ->
+      {:ok, made} = :socket.open(:local, :stream)
+      :ok = :socket.bind(made, %{family: :local, path: path})
+      :ok = :socket.listen(made)
+      {:ok, fd} = :socket.getopt(made, {:otp, :fd})
+      send(test, {:fd, fd})
+      Process.sleep(:infinity)
+    end)
+
+    assert_receive {:fd, fd}, 5_000
+
+    start_supervised!({Bridge.Server, bridge: bridge, access: :read, fd: fd})
+    {:ok, client} = :gen_tcp.connect({:local, path}, 0, [:binary, packet: 4, active: false])
+    assert {:ok, frame} = :gen_tcp.recv(client, 0, 5_000)
+    assert %{"type" => "ready", "access" => "read"} = JSON.decode!(frame)
+
+    :ok = stop_supervised!(Bridge.Server)
+    assert File.exists?(path)
+  end
+
   test "a bridge does not start with what governs it inside the work tree", context do
     env = %{
       "WANDA_BRIDGE_TREE" => context.tree,
@@ -295,6 +325,18 @@ defmodule Wanda.BridgeTest do
 
     assert {:ok, config} = Main.config(env)
     assert config[:access] == :read and config[:policy] == nil
+
+    # A socket that systemd hands over is taken in place of a path, when it is meant for this system.
+    handed =
+      env
+      |> Map.delete("WANDA_BRIDGE_SOCKET")
+      |> Map.merge(%{"LISTEN_FDS" => "1", "LISTEN_PID" => System.pid()})
+
+    assert {:ok, config} = Main.config(handed)
+    assert config[:fd] == 3 and config[:path] == nil
+
+    assert {:error, "WANDA_BRIDGE_SOCKET is not set"} =
+             Main.config(%{handed | "LISTEN_PID" => "1"})
 
     link = Path.join(context.base, "link")
     File.ln_s!(context.tree, link)

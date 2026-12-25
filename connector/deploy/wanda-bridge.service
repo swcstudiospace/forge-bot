@@ -1,12 +1,12 @@
 # Wanda's tools for the Claude connector. deploy/install.sh fills in the @...@ words.
 [Unit]
 Description=Wanda bridge (Wanda's tools for the Claude connector)
-After=local-fs.target systemd-tmpfiles-setup.service
+Requires=wanda-bridge.socket
+After=local-fs.target wanda-bridge.socket
 
 [Service]
 Type=simple
 User=@USER@
-SupplementaryGroups=wanda-bridge
 EnvironmentFile=/etc/wanda-connector/bridge.env
 Environment=HOME=/var/lib/wanda-bridge
 StateDirectory=wanda-bridge
@@ -20,12 +20,11 @@ MemoryMax=8G
 
 # A tool can write the work tree and nothing else of the owner's, cannot become another user and
 # sees no other process. An empty file system lies over /run and over every home, so that no
-# socket, key or sign-in in them can be reached, also one that is made later. Only the work tree
-# and the socket's folder are put back.
+# socket, key or sign-in in them can be reached, also one that is made later, and also the
+# bridge's own, which wanda-bridge.socket hands over. Only the work tree is put back.
 NoNewPrivileges=true
 ProtectSystem=strict
 TemporaryFileSystem=/run:ro /home:ro /root:ro @HOMES@
-BindPaths=/run/wanda-bridge
 BindReadOnlyPaths=-/run/systemd/resolve
 @TREE_ACCESS@
 InaccessiblePaths=-/etc/wanda-connector -/var/lib/wanda-connector -/var/lib/docker -/var/lib/lxd -/var/snap
