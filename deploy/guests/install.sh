@@ -103,7 +103,10 @@ listed_runtimes() { docker info --format '{{range $name, $_ := .Runtimes}}{{$nam
 
 docker_runtimes() { # docker_runtimes add|remove
   daemon_rewrite "$1"
-  systemctl reload docker
+  systemctl reload docker || {
+    daemon_rewrite tidy # no empty list is left behind
+    die "Docker did not reload its configuration"
+  }
   [[ $1 == remove ]] || return 0
   for _ in $(seq 50); do # Docker reads it in its own time
     [[ $(listed_runtimes) == *kata-linux* ]] || break
@@ -139,7 +142,10 @@ uninstall() {
   step "removing the runtimes, Nomad and Kata"
   docker_runtimes remove
   # Docker's configuration goes only if this script made the file and nothing else is left in it.
-  if grep -qxF "$daemon" "$owned" && [[ -f $daemon && $(<"$daemon") == '{}' ]]; then rm -f "$daemon"; fi
+  if grep -qxF "$daemon" "$owned" && [[ -f $daemon ]] &&
+    python3 -I -c 'import json,sys;sys.exit(json.load(open(sys.argv[1]))!={})' "$daemon"; then
+    rm -f "$daemon"
+  fi
   rm -f "$unit" "$config" /usr/local/bin/nomad
   rmdir /etc/nomad.d 2>/dev/null || true
   for kernel in "${kernels[@]}"; do
