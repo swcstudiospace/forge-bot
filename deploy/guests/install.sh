@@ -114,6 +114,8 @@ claim() {
 
 uninstall() {
   [[ -f $owned ]] || die "there is no install of this script to take out"
+  [[ ! -e /etc/nomad.d/wanda-connector.hcl ]] ||
+    die "the connector runs its commands in these guests: take it out first (connector/README.md)"
   work_image=$(cat "$state/work-image" 2>/dev/null || echo "$work_image")
   step "stopping Nomad and its guests"
   systemctl disable --now wanda-nomad 2>/dev/null || true
@@ -246,6 +248,7 @@ built=$(docker build -q -f "$here/Dockerfile" "$repo")
 # A tag that names these contents: a guest that is started again keeps the image it was made with.
 image=wanda-guest:${built#sha256:}
 docker tag "$built" "$image"
+echo "$image" >"$state/guest-image" # for the connector's guest (connector/deploy/guest.sh)
 for kernel in "${kernels[@]}"; do
   # With a memory limit, as Nomad starts one.
   timeout 180 docker run --rm --network none --memory "${guest_memory}m" --runtime "kata-$kernel" "$image" uname -srm ||

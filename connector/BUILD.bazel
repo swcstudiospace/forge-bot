@@ -49,6 +49,7 @@ elixir_test(
     size = "medium",
     srcs = [
         ":lib",
+        "//host:fake_nomad",
         "//host:lib",
     ],
     data = [
@@ -61,6 +62,7 @@ elixir_test(
 elixir_test(
     name = "release_test",
     size = "medium",
+    srcs = ["//host:fake_nomad"],
     data = [":release"],
     tests = ["test/release_test.exs"],
 )

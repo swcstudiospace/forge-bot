@@ -12,9 +12,16 @@ defmodule Wanda.Bridge do
   the ones that change files, and `:work` adds commands and jobs, whose approval step is then left
   to the caller. A policy file may narrow any of them further.
 
+  The tools run in an executor on this machine, or with `guests` in a guest machine
+  (`Wanda.Guests`, docs/GUESTS.md) that mounts the work tree, so that what a command does stays in
+  there. A bridge has one guest, for every call and every one of its sessions. The guest is made
+  when a call first needs it, and found again after a restart.
+
   Options: `name`, `state` (the directory of the sessions), `tree` (the work tree), `core` (from
-  `Wanda.Core.command/1`), `executor` (the binary), `access`, `policy` (a file for
-  `Wanda.Policy.JsonFile`, or nil), `max_journal_bytes`, `rotate_at_bytes` and `call_timeout_ms`.
+  `Wanda.Core.command/1`), `executor` (the binary, unless `guests` is given), `guests` (the options
+  of `Wanda.Guests` without `name`, where `work` is where the guest mounts `tree`), `access`,
+  `policy` (a file for `Wanda.Policy.JsonFile`, or nil), `max_journal_bytes`, `rotate_at_bytes` and
+  `call_timeout_ms`.
   """
 
   use Supervisor
@@ -90,8 +97,9 @@ defmodule Wanda.Bridge do
     access = Keyword.fetch!(opts, :access)
     state = Keyword.fetch!(opts, :state)
     core = Keyword.fetch!(opts, :core)
-    guest = Module.concat(name, Guest)
+    tree = Keyword.fetch!(opts, :tree)
     host = Module.concat(name, Host)
+    {runs_tools, placed} = tool_place(opts, name, tree)
     File.mkdir_p!(state)
     # The journals hold what the tools returned, which is for this user only.
     File.chmod!(state, 0o700)
@@ -105,8 +113,7 @@ defmodule Wanda.Bridge do
     max_journal = Keyword.get(opts, :max_journal_bytes, @max_journal_bytes)
 
     children = [
-      {Wanda.Guest,
-       executor: Keyword.fetch!(opts, :executor), root: Keyword.fetch!(opts, :tree), name: guest},
+      runs_tools,
       {Calls,
        name: calls(name),
        host: host,
@@ -122,13 +129,26 @@ defmodule Wanda.Bridge do
        core: core,
        tools: tools(access),
        provider: {Wanda.Bridge.Provider, calls(name)},
-       executor:
-         {Wanda.Bridge.Executor, guest: guest, core: core, tree: Keyword.fetch!(opts, :tree)},
+       executor: {Wanda.Bridge.Executor, [core: core, tree: tree] ++ placed},
        policy: policy,
        max_journal_bytes: max_journal}
     ]
 
     # What waits in `Calls` and what the host runs for it are only of use together.
     Supervisor.init(children, strategy: :one_for_all)
+  end
+
+  # The child that the tools run in, and the option that tells the tools where it is.
+  defp tool_place(opts, name, tree) do
+    case Keyword.fetch(opts, :guests) do
+      {:ok, guests} ->
+        pool = Module.concat(name, Guests)
+        {{Wanda.Guests, Keyword.put(guests, :name, pool)}, guests: pool}
+
+      :error ->
+        guest = Module.concat(name, Guest)
+        executor = Keyword.fetch!(opts, :executor)
+        {{Wanda.Guest, executor: executor, root: tree, name: guest}, guest: guest}
+    end
   end
 end

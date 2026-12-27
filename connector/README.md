@@ -1,13 +1,16 @@
 # Wanda connector for Claude
 
-Gives Claude Wanda's tools: reading, searching and editing files in one work tree on your server, and, if you allow it, running commands there. Claude does the thinking; Wanda does the work, under her own rules.
+Gives Claude Wanda's tools: reading, searching and editing files in one work tree on your server, and, if you allow it, running commands on them in a guest machine. Claude does the thinking; Wanda does the work, under her own rules.
 
 ```
 Claude ── HTTPS, OAuth ──> nginx ──> wanda-connector (sign-in and MCP, its own user)
                                           │ Unix socket
                                           v
-                                     wanda-bridge (your user, no network)
-                                     Wanda.Host: journal, core policy, guest executor
+                                     wanda-bridge (your user; network to this machine's Nomad at most)
+                                     Wanda.Host: journal, core policy, executor
+                                          │ with --access work
+                                          v
+                                     a Kata guest: the work tree at /work, no network
 ```
 
 This is the "Claude drives" side of [SPEC section 13.3](../docs/SPEC.md): Wanda serves tools, and the turn loop is the model's.
@@ -21,6 +24,8 @@ This is the "Claude drives" side of [SPEC section 13.3](../docs/SPEC.md): Wanda 
 | `work` | those, and `shell`, `job_start`, `job_poll`, `job_wait`, `job_kill` |
 
 There is also `wanda_status`. The tools are the ones Wanda declares, so a tool she gains later shows up without a change here.
+
+With `work`, every tool runs in a guest ([docs/GUESTS.md](../docs/GUESTS.md)): a Kata virtual machine that sees the work tree at `/work` and nothing else of the server, has no network, and runs as the tree's owner. It has `sh`, Git, Python 3, Node 22 with npm, make and gcc. It keeps running between calls. With `read` and `edit`, the tools run on the server, as your user, in a fence: an empty file system lies over `/run` and every home folder, and they have no network.
 
 Calls run one at a time, each as one turn of one Wanda session, so:
 
@@ -36,13 +41,18 @@ A session is left for a new one before its journal is full. Claude is told, and 
 
 - Claude can read every file in the work tree, `.env` files included.
 - In `work` access, Wanda does not ask before a command. What asks is Claude's own permission setting for the tool, so leave those tools on "Needs approval" unless you mean otherwise.
-- Commands run on the server itself, as your user, not in a guest machine of their own. Wanda has guests (roadmap phase 10), and the connector does not use them yet. The service lays an empty file system over `/run` and over every home folder, so no socket, key or sign-in there is reachable; it gives commands no network, no `sudo` or Docker, and no view of other processes. Outside the homes they can read what your user can read. That is a fence, not a virtual machine.
-- Commands can write the work tree and the bridge's own session files, since they run as the bridge's user. They cannot write the policy, and cannot reach the bridge's socket, which systemd makes and hands to the bridge.
-- What a tool writes in the work tree can run later, outside the fence, such as a build script. `edit` and `write` leave `.git` folders alone, so they cannot set up a Git hook; commands can.
+- Commands run in the guest. They can read and write the work tree and the guest's `/tmp`, and reach no network and nothing else of the server.
+- What a tool writes in the work tree can run later, outside the guest, such as a build script. `edit` and `write` leave `.git` folders alone, so they cannot set up a Git hook; commands can.
 
 ## Install
 
 You need systemd 257 or later, a DNS name that points straight at the server (not through a proxy), nginx with certbot, Node 22, the Rattle compiler for the pinned commit, and `qemu-x86_64` on a processor without AVX2.
+
+For `--access work`, install Wanda's guests on the server first, from a checkout (they need KVM and Docker; [docs/GUESTS.md](../docs/GUESTS.md)):
+
+```sh
+sudo deploy/guests/install.sh
+```
 
 As yourself, from a clone that is **not** inside the folder that the tools will work in. What you build there is installed as root, so no tool may be able to change it; the install refuses a tree that overlaps the clone or the built folder.
 
@@ -63,7 +73,7 @@ sudo ~/wanda-connector-dist/deploy/install.sh \
   --allow-from /etc/nginx/sites-available/a-site-that-admits-only-claude
 ```
 
-`--allow-from` copies the `allow` lines of a site of yours, so that only [Anthropic's addresses](https://platform.claude.com/docs/en/api/ip-addresses) reach the connector; the sign-in page is open to your browser. Add `--network` if commands must reach the network, services of this server's own included. Where certbot has no account yet, add `--agree-tos --email ADDRESS`.
+`--allow-from` copies the `allow` lines of a site of yours, so that only [Anthropic's addresses](https://platform.claude.com/docs/en/api/ip-addresses) reach the connector; the sign-in page is open to your browser. Where certbot has no account yet, add `--agree-tos --email ADDRESS`. With `--access work`, the guest has the Linux kernel unless `--kernel asterinas` says otherwise (which cannot make named pipes in the tree, [docs/GUESTS.md](../docs/GUESTS.md)).
 
 The first run prints the connector URL, the OAuth client ID and secret, an owner password and an authenticator secret, once. Save them in your password manager.
 
@@ -88,8 +98,8 @@ sudo ~/wanda-connector-dist/deploy/install.sh --uninstall          # keeps secre
 sudo ~/wanda-connector-dist/deploy/install.sh --uninstall --purge
 ```
 
-To update, pull in that clone, build and install again: the secrets stay. If you give `--access` more than it had, Claude must sign in again, since each sign-in holds only for what its page showed. To change the sign-in secrets, delete `/etc/wanda-connector/front.env` and install again.
+To update, pull in that clone, build and install again: the secrets stay. The guest keeps the image of the connector's last install, so after `deploy/guests/install.sh` brings a new one, install the connector again. Take the connector out before the guests: `deploy/guests/install.sh --uninstall` refuses while the connector uses them. If you give `--access` more than it had, Claude must sign in again, since each sign-in holds only for what its page showed. To change the sign-in secrets, delete `/etc/wanda-connector/front.env` and install again.
 
 ## Tests
 
-`bazel test //connector/...` runs the bridge through the real core and guest executor, and runs the packed release over its socket. `npm test` in this folder runs the front.
+`bazel test //connector/...` runs the bridge through the real core and guest executor, with a stand-in Nomad for `work`'s guest, and runs the packed release over its socket. `npm test` in this folder runs the front.
