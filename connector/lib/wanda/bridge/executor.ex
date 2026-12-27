@@ -14,7 +14,11 @@ defmodule Wanda.Bridge.Executor do
   Git runs commands that its own folder names, outside any fence, so `edit` and `write` change
   nothing in a `.git` folder and go through no link that could lead into one.
 
-  Its options are those of `Wanda.Executor.Guest`, and `tree`, the work tree.
+  A command or a wait gets no more time than its call has left, as a wait for the owner's approval
+  comes out of it.
+
+  Its options are those of `Wanda.Executor.Guest`, `tree`, the work tree, and `ends`, an `:atomics`
+  that holds when the running call's command must have ended, in monotonic milliseconds.
   """
 
   @behaviour Wanda.Executor
@@ -26,6 +30,8 @@ defmodule Wanda.Bridge.Executor do
   @max_text 65_536
   @max_stream 61_440
   @cut "\n[... cut ...]\n"
+  # The least time that a command or a wait is begun with.
+  @least_ms 1_000
 
   @impl true
   def context(call, messages, opts), do: Tools.context(call, messages, opts)
@@ -38,9 +44,17 @@ defmodule Wanda.Bridge.Executor do
        when name in ~w(read search list) and is_map(args),
        do: fitted(call, emit, opts)
 
-  defp owned(%{name: "shell"} = call, emit, opts) do
-    case Tools.run(call, emit, opts) do
-      {outcome, content} -> {outcome, cut(content)}
+  defp owned(%{name: name, args: args} = call, emit, opts)
+       when name in ~w(shell job_wait) and is_map(args) do
+    left = :atomics.get(Keyword.fetch!(opts, :ends), 1) - System.monotonic_time(:millisecond)
+
+    if left < @least_ms do
+      {:error, "not run: too little of the call's time was left for it"}
+    else
+      case Tools.run(%{call | args: within(args, left)}, emit, opts) do
+        {outcome, content} when name == "shell" -> {outcome, cut(content)}
+        result -> result
+      end
     end
   end
 
@@ -52,6 +66,11 @@ defmodule Wanda.Bridge.Executor do
   end
 
   defp owned(call, emit, opts), do: Tools.run(call, emit, opts)
+
+  defp within(%{"timeout_ms" => timeout} = args, left) when is_integer(timeout),
+    do: %{args | "timeout_ms" => min(timeout, left)}
+
+  defp within(args, _left), do: args
 
   # A hard link needs no check: the guest writes a new file and renames it into place, which leaves
   # what the other name holds as it was.

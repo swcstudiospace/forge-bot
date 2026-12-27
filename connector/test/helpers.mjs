@@ -14,6 +14,7 @@ export const PASSWORD = 'correct horse battery staple';
 export const CLIENT_ID = 'wanda-test-client';
 export const CLIENT_SECRET = 'test-client-secret-0123456789-abcdefgh';
 export const TOTP_SECRET = base32Encode(Buffer.from('12345678901234567890'));
+export const TASK_TOKEN = 'test-task-token-0123456789-abcdefghij';
 const PASSWORD_HASH = hashPassword(PASSWORD);
 
 export const DECLARED = [
@@ -43,13 +44,50 @@ export function testConfig(env = {}) {
     OAUTH_CLIENT_ID: CLIENT_ID,
     OAUTH_CLIENT_SECRET: CLIENT_SECRET,
     WANDA_BRIDGE_SOCKET: path.join(dir, 'b.sock'),
+    TASK_TOKEN,
     ...env,
   });
 }
 
+export async function until(check) {
+  for (let i = 0; i < 500; i += 1) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('it did not happen');
+}
+
+export const TASK = Object.freeze({
+  id: '0123456789abcdef',
+  title: 'Fix the build',
+  instructions: 'first line\nsecond line',
+  source: 'kanban',
+  status: 'queued',
+  report: null,
+  created_at: '2026-01-02T03:04:05Z',
+  taken_at: null,
+  finished_at: null,
+});
+
+const answered = (content) => ({ ok: true, content });
+
+// What the bridge answers to the ops other than a call, unless `ops` says otherwise.
+const OPS = Object.freeze({
+  task_create: ({ title, instructions, source }) => answered({ ...TASK, title, instructions, source: source ?? '' }),
+  task_get: () => answered(TASK),
+  task_list: () => {
+    const { id, title, source, status, created_at } = TASK;
+    return answered({ tasks: [{ id, title, source, status, created_at }] });
+  },
+  task_take: () => answered({ ...TASK, status: 'taken', taken_at: '2026-01-02T03:05:00Z' }),
+  task_report: ({ status, report }) => answered({ ...TASK, status, report, finished_at: '2026-01-02T03:06:00Z' }),
+  approvals: () => answered({ approvals: [] }),
+  approve: () => answered(null),
+});
+
 // A stand-in for the bridge on a real socket, which records what it was asked. `answer` gives the
-// reply to a call, or undefined to leave it open.
-export async function fakeBridge(t, socketPath, { access = 'work', tools = DECLARED, answer, version = 1 } = {}) {
+// reply to a call, or undefined to leave it open; `ops` replaces the reply to another op.
+export async function fakeBridge(t, socketPath, { access = 'work', tools = DECLARED, answer, ops, version = 2 } = {}) {
   const calls = [];
   const lines = new Set();
   const server = net.createServer((line) => {
@@ -68,7 +106,11 @@ export async function fakeBridge(t, socketPath, { access = 'work', tools = DECLA
           return;
         }
         if (message.op === 'status') {
-          send({ id: message.id, ok: true, status: 'ok', content: { access, session: 'bridge-1' } });
+          send({ id: message.id, ok: true, status: 'ok', content: { access, session: 'bridge-1', task: null } });
+          return;
+        }
+        if (message.op !== 'call') {
+          send({ id: message.id, ...(ops?.[message.op] ?? OPS[message.op])(message) });
           return;
         }
         const reply = answer ? answer(message) : { ok: true, status: 'ok', content: 'done' };
@@ -85,8 +127,8 @@ export async function fakeBridge(t, socketPath, { access = 'work', tools = DECLA
   return { calls, stop };
 }
 
-export async function startConnector(t, { clock, maxAddresses, bridgeOptions } = {}) {
-  const config = testConfig();
+export async function startConnector(t, { clock, maxAddresses, bridgeOptions, env } = {}) {
+  const config = testConfig(env);
   const fake = await fakeBridge(t, config.bridgeSocket, bridgeOptions);
   const logs = [];
   const now = clock ?? Date.now;
@@ -98,7 +140,7 @@ export async function startConnector(t, { clock, maxAddresses, bridgeOptions } =
   bridge.start();
   await bridge.ready();
   const auth = createAuth(config, { now, log: (line) => logs.push(line), maxAddresses, access: bridge.access });
-  const app = createApp(config, { bridge, auth, log: (...line) => logs.push(line.join(' ')) });
+  const app = createApp(config, { bridge, auth, now, log: (...line) => logs.push(line.join(' ')) });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });

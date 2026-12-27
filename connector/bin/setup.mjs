@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Origin: cosmo:cosmo-connector/bin/setup.mjs
-// Make the owner's sign-in secrets. Run it yourself: the password and the
-// authenticator secret are printed once, to your terminal, and nowhere else.
+// Make the owner's sign-in secrets and the task creator's token. Run it yourself: the password,
+// the authenticator secret and the token are printed once, to your terminal, and nowhere else.
 //   node bin/setup.mjs https://wanda.example.com env-file
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,12 +24,14 @@ const password = randomToken(24);
 const totpSecret = base32Encode(crypto.randomBytes(20));
 const clientId = `wanda-${randomToken(12)}`;
 const clientSecret = randomToken(32);
+const taskToken = randomToken(32);
 const lines = [
   `PUBLIC_URL=${url.origin}`,
   `OWNER_PASSWORD_HASH=${hashPassword(password)}`,
   `TOTP_SECRET=${totpSecret}`,
   `OAUTH_CLIENT_ID=${clientId}`,
   `OAUTH_CLIENT_SECRET=${clientSecret}`,
+  `TASK_TOKEN=${taskToken}`,
   '',
 ].join('\n');
 
@@ -53,4 +55,5 @@ Save these now. They are not shown again.
   Owner password:        ${password}
   Authenticator secret:  ${totpSecret}
   Authenticator link:    otpauth://totp/${label}?secret=${totpSecret}&issuer=Wanda
+  Task token:            ${taskToken}
 `);

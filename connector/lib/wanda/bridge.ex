@@ -6,11 +6,17 @@ defmodule Wanda.Bridge do
 
   Each call is one input of one Wanda session and one turn of its core, so it is decided by the
   core's policy, journalled before it runs and never run twice. A call runs only while the caller
-  that made it still waits: after a restart, a cancel or a deadline it is not run.
+  that made it still waits: after a restart, a cancel or a deadline it is not run. A call with a
+  `call_id` is the exception to the first part: it goes on when its caller has gone, and asking
+  again with the same id gives what it came to without running it again (`Wanda.Bridge.Calls`).
 
   `access` says which tools there are at all: `:read` has the ones that only read, `:edit` adds
   the ones that change files, and `:work` adds commands and jobs, whose approval step is then left
-  to the caller. A policy file may narrow any of them further.
+  to the caller. A policy file may narrow any of them further. What it marks `ask` waits for the
+  owner (`Wanda.Bridge.Approvals`) and is refused if nobody answers.
+
+  Tasks that others leave for the model (`Wanda.Bridge.Tasks`) are kept with the sessions, and the
+  calls of a task are journalled in a session of its own.
 
   The tools run in an executor on this machine, or with `guests` in a guest machine
   (`Wanda.Guests`, docs/GUESTS.md) that mounts the work tree, so that what a command does stays in
@@ -26,7 +32,7 @@ defmodule Wanda.Bridge do
 
   use Supervisor
 
-  alias Wanda.Bridge.Calls
+  alias Wanda.Bridge.{Approvals, Calls, Tasks}
   alias Wanda.Executor.Guest, as: Tools
 
   # The classes of tools that each access has. `:work` has every tool.
@@ -67,19 +73,31 @@ defmodule Wanda.Bridge do
   @doc """
   Makes one call and waits for what it comes to. `ref` names it, for `cancel/2`. The result has
   `ok`, `status` and `content`, and `why` or `notice` where there is something to say.
+
+  Options: `call_id`, under which the call is run once, and `task`, the taken task that it is for.
   """
-  @spec call(atom(), term(), String.t(), map()) :: result()
-  def call(bridge, ref, name, args),
-    do: GenServer.call(calls(bridge), {:call, ref, name, args}, :infinity)
+  @spec call(atom(), term(), String.t(), map(), keyword()) :: result()
+  def call(bridge, ref, name, args, opts \\ []),
+    do: GenServer.call(calls(bridge), request(ref, name, args, opts), :infinity)
 
   @doc """
-  As `call/4`, without waiting: the answer comes as a message, which `:gen_server.check_response/3`
+  As `call/5`, without waiting: the answer comes as a message, which `:gen_server.check_response/3`
   reads, under `label`. A later request of the same process, such as its cancel, is taken after it.
   """
-  @spec send_call(atom(), term(), String.t(), term(), term(), :gen_server.request_id_collection()) ::
-          :gen_server.request_id_collection()
-  def send_call(bridge, ref, name, args, label, requests),
-    do: :gen_server.send_request(calls(bridge), {:call, ref, name, args}, label, requests)
+  @spec send_call(
+          atom(),
+          term(),
+          String.t(),
+          term(),
+          term(),
+          :gen_server.request_id_collection(),
+          keyword()
+        ) :: :gen_server.request_id_collection()
+  def send_call(bridge, ref, name, args, label, requests, opts \\ []),
+    do: :gen_server.send_request(calls(bridge), request(ref, name, args, opts), label, requests)
+
+  defp request(ref, name, args, opts),
+    do: {:call, ref, name, args, opts[:call_id], opts[:task]}
 
   @doc "Ends a call: one that is waiting is never run, and one that is running is stopped."
   @spec cancel(atom(), term()) :: :ok
@@ -88,8 +106,44 @@ defmodule Wanda.Bridge do
   @spec status(atom()) :: map()
   def status(bridge), do: GenServer.call(calls(bridge), :status, :infinity)
 
+  @doc "Queues a task, as `Wanda.Bridge.Tasks.create/2`."
+  def task_create(bridge, attrs), do: Tasks.create(tasks(bridge), attrs)
+
+  def task_get(bridge, id), do: Tasks.get(tasks(bridge), id)
+
+  def task_list(bridge), do: Tasks.list(tasks(bridge))
+
+  def task_take(bridge, id), do: Tasks.take(tasks(bridge), id)
+
+  @doc "Finishes a task, as `Wanda.Bridge.Tasks.report/4`, and stops its session."
+  def task_report(bridge, id, status, report) do
+    with {:ok, task} <- Tasks.report(tasks(bridge), id, status, report) do
+      :ok = Calls.reported(calls(bridge), task["id"])
+      {:ok, task}
+    end
+  end
+
+  @doc "The calls that wait for the owner, each with the task of the call that runs, or nil."
+  @spec approvals(atom()) :: [map()]
+  def approvals(bridge) do
+    case Approvals.list(approver(bridge)) do
+      [] ->
+        []
+
+      pending ->
+        task = Calls.running_task(calls(bridge))
+        Enum.map(pending, &Map.put(&1, "task", task))
+    end
+  end
+
+  @doc "Allows or refuses a call that waits, as `Wanda.Bridge.Approvals.answer/3`."
+  def approve(bridge, approval, allow), do: Approvals.answer(approver(bridge), approval, allow)
+
   @doc false
   def calls(bridge), do: Module.concat(bridge, Calls)
+
+  defp tasks(bridge), do: Module.concat(bridge, "Tasks")
+  defp approver(bridge), do: Module.concat(bridge, "Approvals")
 
   @impl true
   def init(opts) do
@@ -104,6 +158,10 @@ defmodule Wanda.Bridge do
     # The journals hold what the tools returned, which is for this user only.
     File.chmod!(state, 0o700)
 
+    # When the running call's command must have ended, in monotonic milliseconds: what a call waits
+    # for the owner's approval comes out of its command's time.
+    ends = :atomics.new(1, signed: true)
+
     policy =
       case Keyword.get(opts, :policy) do
         nil -> nil
@@ -114,24 +172,33 @@ defmodule Wanda.Bridge do
 
     children = [
       runs_tools,
+      {Tasks, name: tasks(name), root: state},
+      {Approvals, name: approver(name)},
       {Calls,
        name: calls(name),
        host: host,
        state: state,
        access: access,
        tools: tools(access),
+       tasks: tasks(name),
+       approvals: approver(name),
+       ends: ends,
        rotate_at_bytes: Keyword.get(opts, :rotate_at_bytes, @rotate_at_bytes),
        call_timeout_ms: Keyword.get(opts, :call_timeout_ms, @call_timeout_ms),
        max_wait_ms: @max_wait_ms},
+      # A wait for the owner is ended by the call's own deadline, which says that nobody approved.
       {Wanda.Host,
        name: host,
        root: state,
        core: core,
        tools: tools(access),
        provider: {Wanda.Bridge.Provider, calls(name)},
-       executor: {Wanda.Bridge.Executor, [core: core, tree: tree] ++ placed},
+       executor: {Wanda.Bridge.Executor, [core: core, tree: tree, ends: ends] ++ placed},
        policy: policy,
-       max_journal_bytes: max_journal}
+       approver: {Approvals, approver(name)},
+       max_journal_bytes: max_journal},
+      # Once the host is there, and before the bridge takes a call.
+      %{id: :end_left, start: {Calls, :end_left, [calls(name)]}}
     ]
 
     # What waits in `Calls` and what the host runs for it are only of use together.

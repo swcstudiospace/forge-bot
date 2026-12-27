@@ -1,16 +1,25 @@
 # Origin: wanda
 defmodule Wanda.Bridge.Calls do
   @moduledoc """
-  Takes the calls of a bridge to its Wanda session, one turn at a time, and gives each caller what
+  Takes the calls of a bridge to its Wanda sessions, one turn at a time, and gives each caller what
   its call came to.
 
-  One call is in the session at a time, so that a result can only be its own. The session is left
-  for a new one before its journal is full.
+  One call is in a session at a time, so that a result can only be its own. A call of a task runs in
+  that task's own session, `task-<id>`, and only while the task is taken. Every other call runs in
+  the bridge's session, which is left for a new one before its journal is full.
+
+  A call with a `call_id` is run once. While it waits or runs, the same id with the same tool,
+  arguments and task joins it, and once it is over, the id gives what the journal holds of it. Such
+  a call is
+  given to the host as input `c-<call_id>` with a digest of its arguments, so that the ids of the
+  journals that are kept are known again after a restart. It goes on when its caller goes away,
+  which ends a call without one.
   """
 
   use GenServer
 
-  alias Wanda.{Host, Journal}
+  alias Wanda.Bridge.{Approvals, Tasks}
+  alias Wanda.{Host, Journal, Projection}
 
   # Under what the session takes of one reply's arguments.
   @max_args_bytes 524_288
@@ -22,24 +31,33 @@ defmodule Wanda.Bridge.Calls do
   # What is kept of a call's time for its answer, and the least that is worth beginning with.
   @margin_ms 10_000
   @least_ms 15_000
-  # A session that cannot take anything more is left for a new one.
-  # How many sessions' journals stay on disk.
+  # How many of the bridge's sessions' journals stay on disk.
   @kept 4
+  # A session that cannot take anything more is left for a new one.
   @spent [:crashed, :gave_up, :corrupt, :locked, :journal_full]
+  @call_id ~r/\A[A-Za-z0-9_-]{1,60}\z/
+  @session ~r/\A(?:bridge-[1-9][0-9]{0,8}|task-[0-9a-f]{16})\z/
 
   defstruct [
     :host,
     :state,
     :access,
     :tools,
+    :tasks,
+    :approvals,
     :rotate_at_bytes,
     :call_timeout_ms,
     :max_wait_ms,
+    # Where the executor reads when the running call's command must have ended.
+    :ends,
     :boot,
-    :session,
     :number,
     :notice,
     :current,
+    # The call ids that were given to a session: the tool, digest, task and session of each.
+    remembered: %{},
+    # The sessions that a restart cut in the middle of a turn.
+    left: [],
     seq: 0,
     subscribed: MapSet.new(),
     queue: []
@@ -54,30 +72,50 @@ defmodule Wanda.Bridge.Calls do
   @doc false
   def result(calls, input, message), do: GenServer.cast(calls, {:result, input, message})
 
+  # A turn that a restart cut would ask again for an approval that it was waiting for, and run its
+  # call for nobody. So those turns are ended once the host is there, as a child of the bridge.
+  @doc false
+  def end_left(calls), do: GenServer.call(calls, :end_left, :infinity)
+
+  # The session of a task that was reported is stopped.
+  @doc false
+  def reported(calls, task), do: GenServer.call(calls, {:reported, task}, :infinity)
+
+  @doc false
+  def running_task(calls), do: GenServer.call(calls, :running_task, :infinity)
+
   @impl true
   def init(opts) do
+    root = Keyword.fetch!(opts, :state)
+    {remembered, left} = read_kept(root)
+
     {:ok,
      %__MODULE__{
        host: Keyword.fetch!(opts, :host),
-       state: Keyword.fetch!(opts, :state),
+       state: root,
        access: Keyword.fetch!(opts, :access),
        tools: MapSet.new(Keyword.fetch!(opts, :tools), & &1["name"]),
+       tasks: Keyword.fetch!(opts, :tasks),
+       approvals: Keyword.fetch!(opts, :approvals),
        rotate_at_bytes: Keyword.fetch!(opts, :rotate_at_bytes),
        call_timeout_ms: Keyword.fetch!(opts, :call_timeout_ms),
        max_wait_ms: Keyword.fetch!(opts, :max_wait_ms),
+       ends: Keyword.fetch!(opts, :ends),
        boot: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
-       number: newest(Keyword.fetch!(opts, :state))
+       number: newest(root),
+       remembered: remembered,
+       left: left
      }}
   end
 
   @impl true
-  def handle_call({:call, ref, name, args}, from, state) do
+  def handle_call({:call, ref, name, args, call_id, task}, from, state) do
     cond do
+      call_id != nil and not call_id?(call_id) ->
+        {:reply, refused("call_id must be 1 to 60 letters, digits, _ or -"), state}
+
       not MapSet.member?(state.tools, name) ->
         {:reply, refused("there is no such tool here"), state}
-
-      length(state.queue) >= @max_waiting ->
-        {:reply, refused("too many calls are waiting"), state}
 
       not is_map(args) ->
         {:reply, refused("the arguments are not an object"), state}
@@ -86,30 +124,19 @@ defmodule Wanda.Bridge.Calls do
         {:reply, refused(why), state}
 
       true ->
-        # A call whose caller has gone is not run, or is stopped.
-        {caller, _tag} = from
-        watch = Process.monitor(caller)
-        call = %{ref: ref, name: name, args: args, from: from, watch: watch, arrived: now()}
-        {:noreply, next(%{state | queue: state.queue ++ [call]})}
+        digest = if call_id, do: digest(args)
+        call = %{name: name, args: args, call_id: call_id, digest: digest, task: task}
+        take(call, ref, from, state)
     end
   end
 
-  def handle_call({:cancel, ref}, _from, %{current: %{ref: ref} = current} = state) do
-    state = %{state | current: %{current | cancelled: true}}
-    # The turn ends, and says so to the subscribers, which is when the caller is answered.
-    _ = Host.cancel(state.host, state.session)
-    {:reply, :ok, state}
-  end
-
   def handle_call({:cancel, ref}, _from, state) do
-    case Enum.split_with(state.queue, &(&1.ref == ref)) do
-      {[], _queue} ->
-        {:reply, :ok, state}
-
-      {cancelled, queue} ->
-        for call <- cancelled, do: answer(call, refused("cancelled before it ran"))
-
-        {:reply, :ok, %{state | queue: queue}}
+    if state.current && asked?(state.current, ref) do
+      {:reply, :ok, stop(state)}
+    else
+      {cancelled, queue} = Enum.split_with(state.queue, &asked?(&1, ref))
+      for call <- cancelled, do: answer(call, refused("cancelled before it ran"))
+      {:reply, :ok, %{state | queue: queue}}
     end
   end
 
@@ -121,12 +148,33 @@ defmodule Wanda.Bridge.Calls do
   def handle_call(:status, _from, state) do
     status = %{
       "access" => Atom.to_string(state.access),
-      "session" => state.session || name(state.number),
+      "session" => name(state.number),
       "running" => state.current && state.current.name,
+      "task" => state.current && state.current.task,
       "waiting" => length(state.queue)
     }
 
     {:reply, status, state}
+  end
+
+  def handle_call(:running_task, _from, state),
+    do: {:reply, state.current && state.current.task, state}
+
+  def handle_call(:end_left, _from, state) do
+    for session <- state.left do
+      _ = Host.cancel(state.host, session)
+      retire(state, session)
+    end
+
+    # It starts no process: the supervisor goes on to the next child.
+    {:reply, :ignore, %{state | left: []}}
+  end
+
+  # A call that still runs in the task's session ends first, and `finish/2` stops it then.
+  def handle_call({:reported, task}, _from, state) do
+    session = task_session(task)
+    _ = unless match?(%{session: ^session}, state.current), do: retire(state, session)
+    {:reply, :ok, state}
   end
 
   @impl true
@@ -138,7 +186,7 @@ defmodule Wanda.Bridge.Calls do
   @impl true
   def handle_info(
         {:wanda, session, {:turn_ended, reason}},
-        %{session: session, current: %{} = current} = state
+        %{current: %{session: session} = current} = state
       ) do
     case outcome(state, current, reason) do
       # An earlier turn's end, which was still on its way.
@@ -147,26 +195,108 @@ defmodule Wanda.Bridge.Calls do
     end
   end
 
-  def handle_info({:deadline, input}, %{current: %{input: input}} = state) do
-    _ = Host.cancel(state.host, state.session)
-    result = failed("may_have_had_effects", "the call did not finish in time")
+  def handle_info({:deadline, input}, %{current: %{input: input} = current} = state) do
+    # Before the cancel: from here on no approval can start the call.
+    result =
+      if Approvals.expire(state.approvals),
+        do: refused("nobody approved it in time"),
+        else: failed("may_have_had_effects", "the call did not finish in time")
+
+    _ = Host.cancel(state.host, current.session)
     {:noreply, state |> finish(result) |> next()}
   end
 
-  def handle_info(
-        {:DOWN, watch, :process, _caller, _reason},
-        %{current: %{watch: watch} = current} = state
-      ) do
-    state = %{state | current: %{current | cancelled: true}}
-    _ = Host.cancel(state.host, state.session)
-    {:noreply, state}
-  end
+  def handle_info({:DOWN, watch, :process, _caller, _reason}, state) do
+    case state.current && leave(state.current, watch) do
+      :stop ->
+        {:noreply, stop(state)}
 
-  def handle_info({:DOWN, watch, :process, _caller, _reason}, state),
-    do: {:noreply, %{state | queue: Enum.reject(state.queue, &(&1.watch == watch))}}
+      {:stay, current} ->
+        {:noreply, %{state | current: current}}
+
+      nil ->
+        {:noreply, %{state | queue: Enum.flat_map(state.queue, &waiting_without(&1, watch))}}
+    end
+  end
 
   # Deltas, output, and the ends of turns that nobody waits for.
   def handle_info(_message, state), do: {:noreply, state}
+
+  # Joins the call of the same id, gives what became of it, or queues it.
+  defp take(%{call_id: nil} = call, ref, from, state), do: enqueue(call, ref, from, state)
+
+  defp take(%{call_id: id} = call, ref, from, state) do
+    case in_flight(state, id) || Map.get(state.remembered, id) do
+      nil ->
+        enqueue(call, ref, from, state)
+
+      %{name: name, digest: digest, task: task} = known
+      when name == call.name and digest == call.digest and task == call.task ->
+        if is_map_key(known, :waiters),
+          do: {:noreply, join(state, id, waiter(ref, from))},
+          else: {:reply, recorded(state, known.session, id), state}
+
+      _other ->
+        {:reply, refused("this call_id was used for another call"), state}
+    end
+  end
+
+  defp enqueue(call, ref, from, state) do
+    cond do
+      length(state.queue) >= @max_waiting ->
+        {:reply, refused("too many calls are waiting"), state}
+
+      why = task_refusal(state, call.task) ->
+        {:reply, refused(why), state}
+
+      true ->
+        call = Map.merge(call, %{waiters: [waiter(ref, from)], arrived: now()})
+        {:noreply, next(%{state | queue: state.queue ++ [call]})}
+    end
+  end
+
+  defp in_flight(%{current: %{call_id: id} = current}, id), do: current
+  defp in_flight(state, id), do: Enum.find(state.queue, &(&1.call_id == id))
+
+  defp join(%{current: %{call_id: id} = current} = state, id, waiter),
+    do: %{state | current: add(current, waiter)}
+
+  defp join(state, id, waiter) do
+    queue = Enum.map(state.queue, &if(&1.call_id == id, do: add(&1, waiter), else: &1))
+    %{state | queue: queue}
+  end
+
+  defp add(call, waiter), do: %{call | waiters: call.waiters ++ [waiter]}
+
+  # A caller that has gone is monitored, so that a call without an id can end with it.
+  defp waiter(ref, {caller, _tag} = from),
+    do: %{ref: ref, from: from, watch: Process.monitor(caller)}
+
+  defp asked?(call, ref), do: Enum.any?(call.waiters, &(&1.ref == ref))
+
+  # What becomes of a call when the caller behind `watch` goes: nil where it is not one of its own.
+  defp leave(call, watch) do
+    case Enum.split_with(call.waiters, &(&1.watch == watch)) do
+      {[], _waiters} -> nil
+      {_gone, _waiters} when call.call_id == nil -> :stop
+      {_gone, waiters} -> {:stay, %{call | waiters: waiters}}
+    end
+  end
+
+  defp waiting_without(call, watch) do
+    case leave(call, watch) do
+      nil -> [call]
+      :stop -> []
+      {:stay, call} -> [call]
+    end
+  end
+
+  # Ends the running turn, which says so to the subscribers: that is when its callers are answered.
+  defp stop(%{current: current} = state) do
+    state = %{state | current: %{current | cancelled: true}}
+    _ = Host.cancel(state.host, current.session)
+    state
+  end
 
   defp next(%{current: nil, queue: [call | queue]} = state) do
     state = %{state | queue: queue}
@@ -178,48 +308,114 @@ defmodule Wanda.Bridge.Calls do
       next(state)
     else
       margin = min(@margin_ms, div(state.call_timeout_ms, 10))
-      call = %{call | args: clamp(call.name, call.args, min(state.max_wait_ms, left - margin))}
-
-      case give(usable_session(state), Map.put(call, :left, left), 0) do
-        {:ok, state} -> state
-        {:error, reason, state} -> abandon(state, call, reason) |> next()
-      end
+      args = clamp(call.name, call.args, min(state.max_wait_ms, left - margin))
+      begin(state, Map.merge(call, %{args: args, left: left, ends: now() + left - margin}))
     end
   end
 
   defp next(state), do: state
 
-  defp give(state, call, attempt) do
-    input = "#{state.boot}-#{state.seq}"
+  # The task may have been finished, or its journal filled, while the call waited.
+  defp begin(state, call) do
+    case session_for(state, call.task) do
+      {:ok, session, state} ->
+        case give(state, session, call, 0) do
+          {:ok, state} -> state
+          {:error, reason, state} -> abandon(state, call, reason) |> next()
+        end
+
+      {:error, why} ->
+        answer(call, refused(why))
+        next(state)
+    end
+  end
+
+  defp session_for(state, nil) do
+    state =
+      if journal_bytes(state, name(state.number)) >= state.rotate_at_bytes,
+        do: rotate(state, "the last one was full"),
+        else: state
+
+    session = name(state.number)
+    {:ok, session, subscribe(state, session)}
+  end
+
+  # A task's session is never left for another, so that all of a task is in one journal.
+  defp session_for(state, task) do
+    session = task_session(task)
+
+    cond do
+      why = task_refusal(state, task) ->
+        {:error, why}
+
+      journal_bytes(state, session) >= state.rotate_at_bytes ->
+        {:error, "the task's journal is full"}
+
+      true ->
+        {:ok, session, subscribe(state, session)}
+    end
+  end
+
+  # Why a call of this task cannot run, or nil.
+  defp task_refusal(_state, nil), do: nil
+
+  defp task_refusal(state, task) when is_binary(task) do
+    case Tasks.get(state.tasks, task) do
+      {:ok, %{"status" => "taken"}} -> nil
+      {:ok, %{"status" => "queued"}} -> "take the task first"
+      {:ok, _finished} -> "the task is finished"
+      {:error, _status, _message} -> "there is no such task"
+    end
+  end
+
+  defp task_refusal(_state, _not_an_id), do: "there is no such task"
+
+  defp give(state, session, call, attempt) do
+    input = if call.call_id, do: "c-" <> call.call_id, else: "#{state.boot}-#{state.seq}"
 
     # In place before the input is given: the turn may ask whether it is still wanted.
     current =
       call
-      |> Map.take([:ref, :name, :from, :watch])
-      |> Map.merge(%{input: input, result: nil, cancelled: false, timer: nil})
+      |> Map.take([:name, :call_id, :digest, :task, :waiters])
+      |> Map.merge(%{input: input, session: session, result: nil, cancelled: false, timer: nil})
 
     state = %{state | seq: state.seq + 1, current: current}
+    :atomics.put(state.ends, 1, call.ends)
+    asked = %{"name" => call.name, "args" => call.args}
+    asked = if call.call_id, do: Map.put(asked, "digest", call.digest), else: asked
 
     taken =
-      Host.input(state.host, state.session, %{
+      Host.input(state.host, session, %{
         id: input,
         lane: :steering,
         source: :operator,
-        content: %{"call" => %{"name" => call.name, "args" => call.args}}
+        content: %{"call" => asked}
       })
 
     case taken do
       :ok ->
         timer = Process.send_after(self(), {:deadline, input}, call.left)
-        {:ok, %{state | current: %{state.current | timer: timer}}}
+        {:ok, remember(%{state | current: %{current | timer: timer}}, current)}
 
-      {:error, reason} when reason in @spent and attempt == 0 ->
+      {:error, reason} when reason in @spent and attempt == 0 and call.task == nil ->
         state = rotate(%{state | current: nil}, "the last one could not take more")
-        give(state, call, attempt + 1)
+        session = name(state.number)
+        give(subscribe(state, session), session, call, attempt + 1)
+
+      # The session may have taken it, so its id is not run again.
+      {:error, :interrupted} ->
+        {:error, :interrupted, %{remember(state, current) | current: nil}}
 
       {:error, reason} ->
         {:error, reason, %{state | current: nil}}
     end
+  end
+
+  defp remember(state, %{call_id: nil}), do: state
+
+  defp remember(state, current) do
+    known = Map.take(current, [:name, :digest, :task, :session])
+    %{state | remembered: Map.put(state.remembered, current.call_id, known)}
   end
 
   defp abandon(state, call, reason) do
@@ -229,25 +425,41 @@ defmodule Wanda.Bridge.Calls do
 
   defp finish(%{current: current} = state, result) do
     _ = if current.timer, do: Process.cancel_timer(current.timer)
+    state = tell(state, current, result)
 
-    result =
-      if state.notice, do: Map.put(result, "notice", state.notice), else: result
+    # A task that was reported while its call ran.
+    _ = if current.task && task_refusal(state, current.task), do: retire(state, current.session)
 
+    %{state | current: nil}
+  end
+
+  # The notice is about the files that the bridge's own session has read, so it goes with a call of
+  # that session, and waits for one whose caller hears it.
+  defp tell(%{notice: notice} = state, %{task: nil} = current, result) when notice != nil do
+    answer(current, Map.put(result, "notice", notice))
+
+    if current.cancelled or current.waiters == [],
+      do: state,
+      else: %{state | notice: nil}
+  end
+
+  defp tell(state, current, result) do
     answer(current, result)
-    # A caller that cancelled has gone, so the next one is told.
-    %{state | current: nil, notice: if(current.cancelled, do: state.notice)}
+    state
   end
 
   defp answer(call, result) do
-    Process.demonitor(call.watch, [:flush])
-    GenServer.reply(call.from, result)
+    Enum.each(call.waiters, fn waiter ->
+      Process.demonitor(waiter.watch, [:flush])
+      GenServer.reply(waiter.from, result)
+    end)
   end
 
   # What the current call came to, now that a turn has ended.
   defp outcome(_state, %{result: %{} = message}, _reason), do: told(message)
 
   defp outcome(state, %{input: input} = current, reason) do
-    case Host.status(state.host, state.session) do
+    case Host.status(state.host, current.session) do
       {:ok, projection} ->
         cond do
           Enum.any?(projection.queue, &(&1["id"] == input)) -> :pending
@@ -257,17 +469,51 @@ defmodule Wanda.Bridge.Calls do
         end
 
       {:error, why} ->
-        failed("unknown", "the session cannot be read (#{inspect(why)})")
+        unread(why)
     end
   end
 
-  # The messages are newest first. The result of this input is newer than it.
+  # What the journal holds of a call that is over.
+  defp recorded(state, session, call_id) do
+    input = "c-" <> call_id
+
+    case Host.status(state.host, session) do
+      {:ok, projection} ->
+        cond do
+          message = answer_to(projection.messages, input) ->
+            told(message)
+
+          holds?(projection, input) ->
+            failed("may_have_had_effects", "the call was interrupted and is not run again")
+
+          true ->
+            failed("unknown", "the call's answer is no longer kept; it is not run again")
+        end
+
+      {:error, why} ->
+        unread(why)
+    end
+  end
+
+  defp holds?(projection, input),
+    do:
+      MapSet.member?(projection.admitted, input) or
+        Enum.any?(projection.queue, &(&1["id"] == input))
+
+  # The messages are newest first. The result of an input is between it and the next one.
   defp answer_to(messages, input) do
     {newer, older} =
       Enum.split_while(messages, &(not (&1["role"] == "user" and &1["id"] == input)))
 
-    if older != [], do: Enum.find(newer, &(&1["role"] == "tool"))
+    if older != [] do
+      newer
+      |> Enum.reverse()
+      |> Enum.take_while(&(&1["role"] != "user"))
+      |> Enum.find(&(&1["role"] == "tool"))
+    end
   end
+
+  defp unread(why), do: failed("unknown", "the session cannot be read (#{inspect(why)})")
 
   defp unanswered(%{cancelled: true}, _reason), do: failed("not_executed", "cancelled")
 
@@ -293,6 +539,14 @@ defmodule Wanda.Bridge.Calls do
     _error -> "the arguments have no JSON form"
   end
 
+  defp call_id?(call_id), do: is_binary(call_id) and Regex.match?(@call_id, call_id)
+
+  defp digest(args) do
+    :sha256
+    |> :crypto.hash(:erlang.term_to_binary(args, [:deterministic]))
+    |> Base.encode16(case: :lower)
+  end
+
   # A command or a wait ends before its caller stops waiting, also one that names no time. A job
   # goes on for as long as it asks.
   defp clamp(name, args, most) when name in @waits do
@@ -306,21 +560,12 @@ defmodule Wanda.Bridge.Calls do
 
   defp now, do: System.monotonic_time(:millisecond)
 
-  defp usable_session(state) do
-    state =
-      if journal_bytes(state) >= state.rotate_at_bytes,
-        do: rotate(state, "the last one was full"),
-        else: %{state | session: name(state.number)}
-
-    subscribe(state)
-  end
-
   defp rotate(state, why) do
     number = state.number + 1
     notice = "A new Wanda session started (#{why}): read files again before you change them."
     retire(state, name(state.number))
     prune(state.state, number - @kept + 1)
-    subscribe(%{state | number: number, session: name(number), notice: notice})
+    %{state | number: number, notice: notice}
   end
 
   # The session that is left holds its whole journal in memory until it is stopped. The host has
@@ -346,7 +591,7 @@ defmodule Wanda.Bridge.Calls do
     :ok
   end
 
-  defp subscribe(%{session: session} = state) do
+  defp subscribe(state, session) do
     if MapSet.member?(state.subscribed, session) do
       state
     else
@@ -355,21 +600,53 @@ defmodule Wanda.Bridge.Calls do
     end
   end
 
-  defp journal_bytes(state) do
-    case File.stat(Journal.path(Path.join(state.state, name(state.number)))) do
+  defp journal_bytes(state, session) do
+    case File.stat(Journal.path(Path.join(state.state, session))) do
       {:ok, %File.Stat{size: size}} -> size
       {:error, _none} -> 0
     end
   end
 
+  # The call ids of the journals that are kept, and the sessions that are in the middle of a turn.
+  # A journal that cannot be read is skipped: its session does not start either.
+  defp read_kept(root) do
+    for session <- entries(root),
+        Regex.match?(@session, session),
+        {:ok, commits} <- [Journal.read(Path.join(root, session))],
+        {:ok, projection} <- [Projection.load(commits)],
+        reduce: {%{}, []} do
+      {remembered, left} ->
+        left = if projection.turn, do: [session | left], else: left
+        {Map.merge(remembered, call_ids(projection, session)), left}
+    end
+  end
+
+  # The inputs that are waiting have no role yet.
+  defp call_ids(projection, session) do
+    for message <- projection.queue ++ projection.messages,
+        Map.get(message, "role", "user") == "user",
+        %{"id" => "c-" <> call_id, "content" => %{"call" => call}} <- [message],
+        into: %{} do
+      known = %{name: call["name"], digest: call["digest"], session: session}
+      {call_id, Map.put(known, :task, task_of(session))}
+    end
+  end
+
+  defp task_of("task-" <> task), do: task
+  defp task_of(_session), do: nil
+
   defp name(number), do: "bridge-#{number}"
+
+  defp task_session(task), do: "task-" <> task
 
   # The session that was last in use, so that what was read before a restart still counts.
   defp newest(state), do: Enum.max(numbers(state), fn -> 1 end)
 
-  defp numbers(state) do
+  defp numbers(state), do: state |> entries() |> Enum.flat_map(&numbered/1)
+
+  defp entries(state) do
     case File.ls(state) do
-      {:ok, entries} -> Enum.flat_map(entries, &numbered/1)
+      {:ok, entries} -> entries
       {:error, _none} -> []
     end
   end

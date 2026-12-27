@@ -208,6 +208,13 @@ fresh="no"
 if [[ ! -f $etc/front.env ]]; then
   fresh="yes"
   (umask 077 && "$node" "$home/app/bin/setup.mjs" "https://$domain" "$etc/front.env")
+elif ! grep -q '^TASK_TOKEN=.' "$etc/front.env"; then
+  # An install from before the task inbox gains its token. printf is the shell's own, so the token
+  # is on no command line.
+  token="$(head -c 32 /dev/urandom | base64 | tr -d '=\n' | tr '+/' '-_')"
+  [[ -z $(tail -c 1 "$etc/front.env") ]] || echo >>"$etc/front.env"
+  printf 'TASK_TOKEN=%s\n' "$token" >>"$etc/front.env"
+  printf '\nSave this now. It is not shown again.\n\n  Task token:            %s\n\n' "$token"
 fi
 
 # In work access the guest writes the tree, not the bridge, which only has to reach Nomad.
@@ -280,3 +287,4 @@ if [[ $fresh == no ]]; then
 fi
 echo "Add it in Claude: Settings > Connectors > Add custom connector, with the URL and, under"
 echo "advanced settings, the OAuth client ID and secret."
+echo "Calls that your policy marks ask wait for you at https://$domain/approvals."
