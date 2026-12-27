@@ -54,9 +54,9 @@ owner=${SUDO_USER:-}
 install -m 0644 /dev/null "$log"
 exec > >(tee -a "$log") 2>&1
 
-# The two runtimes, added to or taken out of Docker's configuration, which is checked before it is
-# used.
-docker_runtimes() { # docker_runtimes add|remove
+# Docker's configuration with the two runtimes added or taken out, or with an empty list of runtimes
+# taken out; it is checked before it is used.
+daemon_rewrite() { # daemon_rewrite add|remove|tidy
   local next # the new configuration, written beside the old one
   install -d -m 0755 "$(dirname "$daemon")"
   # Beside the file it replaces, so that the change is one rename: Docker never reads half of it.
@@ -72,9 +72,11 @@ for kernel in ("asterinas", "linux"):
         if runtimes.get(name, wanted) != wanted:
             sys.exit(f"{path} already has another runtime named {name}")
         runtimes[name] = wanted
-    elif runtimes.get(name) == wanted:  # only a runtime that is ours is removed
+    elif action == "remove" and runtimes.get(name) == wanted:  # only a runtime that is ours is removed
         del runtimes[name]
-if runtimes:
+# Docker keeps the runtimes it has unless the file names others: after a removal the list stays, also
+# when empty, until Docker has read it.
+if runtimes or action == "remove":
     config["runtimes"] = runtimes
 else:
     config.pop("runtimes", None)
@@ -95,7 +97,23 @@ PY
   if [[ -f $daemon ]]; then chmod --reference="$daemon" "$next"; else chmod 0644 "$next"; fi
   sync "$next"
   mv "$next" "$daemon"
-  systemctl reload docker
+}
+
+listed_runtimes() { docker info --format '{{range $name, $_ := .Runtimes}}{{$name}} {{end}}'; }
+
+docker_runtimes() { # docker_runtimes add|remove
+  daemon_rewrite "$1"
+  systemctl reload docker || {
+    daemon_rewrite tidy # no empty list is left behind
+    die "Docker did not reload its configuration"
+  }
+  [[ $1 == remove ]] || return 0
+  for _ in $(seq 50); do # Docker reads it in its own time
+    [[ $(listed_runtimes) == *kata-linux* ]] || break
+    sleep 0.2
+  done
+  [[ $(listed_runtimes) != *kata-linux* ]] || echo "install: Docker lists Wanda's runtimes until it restarts" >&2
+  daemon_rewrite tidy
 }
 
 # claim PATH...: takes places that are free or this script's already, and remembers them. It takes all
@@ -123,12 +141,21 @@ uninstall() {
   docker images -q wanda-guest | sort -u | xargs -r docker rmi -f >/dev/null
   step "removing the runtimes, Nomad and Kata"
   docker_runtimes remove
+  # Docker's configuration goes only if this script made the file and nothing else is left in it.
+  if grep -qxF "$daemon" "$owned" && [[ -f $daemon ]] &&
+    python3 -I -c 'import json,sys;sys.exit(json.load(open(sys.argv[1]))!={})' "$daemon"; then
+    rm -f "$daemon"
+  fi
   rm -f "$unit" "$config" /usr/local/bin/nomad
   rmdir /etc/nomad.d 2>/dev/null || true
   for kernel in "${kernels[@]}"; do
     rm -f "/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml"
   done
+  rmdir /etc/kata-containers 2>/dev/null || true
+  # Kata leaves its folders behind, empty.
+  find /run/kata-containers -depth -type d -empty -delete 2>/dev/null || true
   systemctl daemon-reload
+  systemctl reset-failed wanda-nomad.service 2>/dev/null || true # Nomad ends with a failure when stopped
   # What Nomad mounted under its guests' folders goes first, then the work trees' own filesystem.
   findmnt -rn -o TARGET | { grep "^$data/alloc/" || true; } | sort -r | while read -r at; do umount "$at"; done
   systemctl disable --now "$work_unit" 2>/dev/null || true
@@ -167,6 +194,7 @@ places=(/usr/local/bin/nomad /opt/kata /etc/nomad.d "$unit" "/etc/systemd/system
 for kernel in "${kernels[@]}"; do
   places+=("/usr/local/bin/containerd-shim-kata-$kernel-v2" "/etc/kata-containers/wanda-$kernel.toml")
 done
+[[ -e $daemon ]] || places+=("$daemon")
 claim "${places[@]}"
 install -d -m 0755 "$cache"
 
@@ -236,7 +264,7 @@ step "Docker runtimes"
 running=$(docker ps -q | wc -l)
 docker_runtimes add
 for _ in $(seq 50); do
-  [[ $(docker info --format '{{range $name, $_ := .Runtimes}}{{$name}} {{end}}') != *kata-linux* ]] || break
+  [[ $(listed_runtimes) != *kata-linux* ]] || break
   sleep 0.2
 done
 [[ $(docker ps -q | wc -l) -ge $running ]] || die "a running container stopped; look before going on"

@@ -8,7 +8,7 @@ A wave holds the phases whose dependencies are all in earlier waves, so its phas
 
 | Wave | Phases | Milestones | Waits on the owner |
 |---|---|---|---|
-| 1 | 10 (merged; 10.3 and 10.5 open) | v2.0 | |
+| 1 | 10 (merged; 10.5 open) | v2.0 | |
 | 2 | 11 | v2.0 | |
 | 3 | 12, 18, 22 | v3.0, v4.0, v5.0 | What the Space may call |
 | 4 | 13, 15, 19, 20 | v3.0, v4.0 | |
@@ -41,12 +41,12 @@ Acceptance:
   3. A guest has no network unless granted.
 Constraints: an Asterinas guest cannot create named pipes in the shared folder (03-01 summary).
 Needs the owner: root for the install.
-State: merged as pull request 13. Both guest kernels pass the live test; the uninstall has not been run end to end.
+State: merged as pull request 13. Both guest kernels pass the live test, and install, uninstall and reinstall have run on the server (10-02).
 ```
 
 - [x] 10.1 Guest image and job definition, with a token that can only dispatch and attach. Shows: tests with a stand-in Nomad.
 - [x] 10.2 One guest per session in the host, ended with the session. Shows: two sessions that cannot see each other.
-- [ ] 10.3 Install and uninstall that leave nothing behind. Shows: a clean install, uninstall and reinstall on the server.
+- [x] 10.3 Install and uninstall that leave nothing behind. Shows: a clean install, uninstall and reinstall on the server.
 - [x] 10.4 Live check of both guest kernels through Nomad. Shows: the live test's output for each kernel.
 - [ ] 10.5 Point the Claude connector's `work` access at guests. Shows: a command from the connector that runs in a guest.
 
