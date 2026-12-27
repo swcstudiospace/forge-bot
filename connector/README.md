@@ -47,7 +47,7 @@ You need systemd 257 or later, a DNS name that points straight at the server (no
 Build as yourself. What you build is installed as root, so no tool may be able to change it or the clone it comes from:
 
 - With `--access edit` or `work`, the clone and the folder that the tools work in must be apart.
-- With `--access read`, where no tool writes and that folder is mounted read-only, the clone may be that folder.
+- With `--access read`, where no tool writes and that folder is mounted read-only, the clone may be that folder. The install makes sure that the bridge cannot write the clone before it lets Claude in.
 - The built folder is always apart from it.
 
 The install refuses anything else. A build takes the clone as it is at that moment, uncommitted files included, so build when nothing else is changing it. If Claude has had `edit` or `work` access to a folder, read what changed there before you ever build from it.
