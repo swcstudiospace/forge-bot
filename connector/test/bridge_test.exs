@@ -6,7 +6,7 @@ defmodule Wanda.BridgeTest do
   """
   use ExUnit.Case, async: true
 
-  alias Wanda.{Bridge, Core, Host}
+  alias Wanda.{Bridge, Core, FakeNomad, Guests, Host}
   alias Wanda.Bridge.Main
 
   @moduletag timeout: 280_000
@@ -28,6 +28,12 @@ defmodule Wanda.BridgeTest do
   defp bridge(context, access, opts \\ []) do
     name = :"bridge#{System.unique_integer([:positive])}"
 
+    # A bridge with guests has no executor of its own.
+    opts =
+      if opts[:guests],
+        do: opts,
+        else: [executor: Path.expand("guest/wanda-executor")] ++ opts
+
     start_supervised!(
       {Bridge,
        [
@@ -35,7 +41,6 @@ defmodule Wanda.BridgeTest do
          state: context.state,
          tree: context.tree,
          core: Core.command(Path.expand("core/main/wanda_core")),
-         executor: Path.expand("guest/wanda-executor"),
          access: access
        ] ++ opts},
       id: name
@@ -43,6 +48,27 @@ defmodule Wanda.BridgeTest do
 
     name
   end
+
+  # The guests of a `:work` bridge, from a Nomad that stands in: its guest has the tree at /work.
+  defp guests(context) do
+    dir = Path.join(context.base, "nomad")
+    File.mkdir_p!(dir)
+    token = "secret-#{System.unique_integer([:positive])}"
+    names = [namespace: "wanda-connector", job: "wanda-connector"]
+    {address, nomad} = FakeNomad.start(dir, token, names)
+    cli = FakeNomad.cli(dir, Path.expand("guest/wanda-executor"), root: context.tree)
+
+    options = [
+      nomad: [address: address, token: token, plaintext: true] ++ names,
+      kernel: "linux",
+      cli: cli,
+      work: "/work"
+    ]
+
+    %{options: options, nomad: nomad, calls: Path.join(dir, "calls")}
+  end
+
+  defp dispatched(guests), do: Agent.get(guests.nomad, & &1.dispatched)
 
   defp call(bridge, name, args), do: Bridge.call(bridge, make_ref(), name, args)
   defp shell(bridge, command), do: call(bridge, "shell", %{"command" => command})
@@ -119,6 +145,65 @@ defmodule Wanda.BridgeTest do
              call(bridge, "job_wait", %{"job" => job, "timeout_ms" => 60_000_000})
 
     assert inspect(content) =~ "from-job"
+  end
+
+  test "with guests, commands and file tools work on the tree from one guest", context do
+    put(context, "a", "one\n")
+    guests = guests(context)
+    bridge = bridge(context, :work, guests: guests.options)
+
+    assert %{"ok" => true, "content" => %{"stdout" => "one\n"}} = shell(bridge, "cat a")
+
+    assert %{"ok" => true, "content" => %{"content" => "1:one\n"}} =
+             call(bridge, "read", %{"path" => "a"})
+
+    assert %{"ok" => true} = call(bridge, "write", %{"path" => "b", "content" => "two\n"})
+    assert File.read!(Path.join(context.tree, "b")) == "two\n"
+
+    assert %{"ok" => true, "content" => %{"job" => job}} =
+             call(bridge, "job_start", %{"command" => "cat b"})
+
+    assert %{"ok" => true, "content" => content} = call(bridge, "job_wait", %{"job" => job})
+    assert inspect(content) =~ "two"
+
+    assert [%{meta: meta}] = dispatched(guests)
+    assert meta == %{"kernel" => "linux", "session" => Guests.key("bridge")}
+
+    assert [attachment] = guests.calls |> File.read!() |> String.split("\n", trim: true)
+    assert attachment =~ "alloc exec -namespace wanda-connector -i -t=false -e none -task guest"
+    assert attachment =~ "wanda-executor --token-frame --sole --root /work"
+  end
+
+  test "with guests, nothing runs when there is no guest to run it in", context do
+    guests = guests(context)
+    options = put_in(guests.options, [:nomad, :token], "wrong")
+    bridge = bridge(context, :work, guests: options)
+
+    for {name, args} <- [
+          {"shell", %{"command" => "touch x"}},
+          {"write", %{"path" => "x", "content" => "x\n"}}
+        ] do
+      assert %{"ok" => false, "content" => content} = call(bridge, name, args)
+      assert content =~ "403"
+    end
+
+    refute exists?(context, "x")
+  end
+
+  test "with guests, one guest and its jobs outlast a change of session", context do
+    guests = guests(context)
+    bridge = bridge(context, :work, guests: guests.options, rotate_at_bytes: 1)
+
+    assert %{"content" => %{"job" => job}} =
+             call(bridge, "job_start", %{"command" => "echo kept"})
+
+    for _ <- 1..3, do: assert(%{"ok" => true} = shell(bridge, "true"))
+
+    assert %{"ok" => true, "content" => content} = call(bridge, "job_wait", %{"job" => job})
+    assert inspect(content) =~ "kept"
+    refute Bridge.status(bridge)["session"] == "bridge-1"
+    assert [_only] = dispatched(guests)
+    assert [_one_attachment] = guests.calls |> File.read!() |> String.split("\n", trim: true)
   end
 
   test "the operator's policy narrows the tools, and one that cannot be read denies", context do

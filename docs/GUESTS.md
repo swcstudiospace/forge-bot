@@ -7,7 +7,7 @@ Each session's tools run in a machine of its own: a Kata guest, scheduled by a s
 | Part | What it is |
 |---|---|
 | `deploy/guests/wanda-guest.nomad.hcl` | The one job: a parameterized batch job, dispatched once for a session |
-| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python and the executor: base images pinned by digest, Git and Python to a minor version |
+| `deploy/guests/Dockerfile` | The guest image: Alpine with `sh`, Git, Python, Node, make, gcc and the executor: base images pinned by digest, the tools to a minor version (Node and npm to a major one) |
 | `deploy/guests/nomad.hcl`, `wanda-nomad.service` | Nomad, server and client in one, on 127.0.0.1 only, with access control and TLS on |
 | `deploy/guests/host-policy.hcl` | What the host's token can do |
 | `deploy/guests/install.sh` | Puts all of it on a server, and takes it out again |
@@ -19,12 +19,22 @@ The job fixes it, and the host cannot change it:
 - **No network.** `network_mode = "none"`: a guest has its loopback interface and nothing else. Nothing grants a network yet.
 - **A machine of its own.** The Docker runtime is `kata-asterinas` or `kata-linux`, and Nomad is set to allow only those two.
 - **Little power inside.** Every capability is dropped, no process may gain privileges, and there are at most 1,024 processes (the Asterinas kernel does not yet enforce that number).
-- **A fixed image.** The root filesystem is read-only, so a session cannot replace what the next attachment starts. A session writes to its work tree and to `/tmp`, which is in memory.
+- **A fixed image.** The root filesystem is read-only, so a session cannot replace what the next attachment starts. A session writes to its work tree and to `/tmp`, which is in memory and runs no programs (`noexec`).
 - **One virtual CPU.** The job sets no hard CPU limit, so the machine keeps Kata's one virtual CPU: a busy or forking session takes no more of the server's processors for what it runs, whatever its guest kernel enforces.
 - **A fixed size.** 2,000 MHz and 2 GiB are set aside for it; the virtual machine is sized once, as it starts, at 512 MB and the 2 GiB. The Asterinas kernel fails a write to `memory.max`, so a guest with a memory limit does not start on it: the `kata-asterinas` shim takes the limit out of the container's description, and the machine's size alone is the limit. That size is set at install, so a change to the job's memory is a change to `guest_memory` in `install.sh` too.
 - **One work tree,** the allocation's shared folder, at `/alloc/data`. It is not the next guest's: a guest that is lost is not made again in its place. All work trees share one filesystem of a fixed size, apart from the machine's: 100 GB in `/data/wanda-guests` where there is a `/data`, unless `WANDA_WORK_SIZE` and `WANDA_WORK_DIR` say otherwise at install.
 
 Its first process is `wanda-executor --hold`, which only keeps the guest up. Under Kata the guest's one container has no process numbering of its own: process 1 is Kata's agent, not the holder. So the executor knows the guest by its control group, whose lowest numbered process is the holder.
+
+## The connector's guest
+
+The Claude connector runs its `work` tools in a guest of its own ([connector/README.md](../connector/README.md)). `connector/deploy/guest.sh` sets it up on top of this install:
+
+- A Nomad host volume for the connector's work tree, declared in `/etc/nomad.d/wanda-connector.hcl`. Nomad reads the whole folder.
+- One job, `wanda-connector`, in its own namespace of the same name (`connector/deploy/wanda-connector-guest.nomad.hcl`). It is like the job of a session's guest, but it mounts the tree at `/work` and runs as the tree's owner.
+- A token and a client certificate for the bridge. The token reaches that namespace only, so the bridge cannot touch a session's guest.
+
+`Wanda.Guests.discard/2` empties a guest's own tree, `/alloc/data`, and never a mounted one such as `/work`.
 
 ## How the host uses it
 
@@ -70,7 +80,7 @@ On the server, from a checkout:
 sudo deploy/guests/install.sh
 ```
 
-It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image under a tag that names its contents (so a later install does not change what an existing guest restarts with), starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state, the guest images, the downloads and the log included, and keeps the file that holds the work trees. The layers of the image build stay in Docker's build cache, which is Docker's to clear (`docker builder prune`).
+It makes the filesystem for the work trees, installs Nomad 2.1.1 and the Kata release `3.28.0-20261222-asterinas`, each checked against a pinned digest, adds two Docker runtimes and reloads Docker without restarting it, builds the guest image under a tag that names its contents (so a later install does not change what an existing guest restarts with), starts Nomad, and ends by starting one guest of each kernel. Its log is `/var/log/wanda-guests-install.log`. It needs Docker, KVM and `qemu-system-x86`, and refuses a server where Nomad or Kata are already set up. `--uninstall` takes it out again, Nomad's state, the guest images, the downloads and the log included, and keeps the file that holds the work trees. It refuses while the connector's guest is set up. The layers of the image build stay in Docker's build cache, which is Docker's to clear (`docker builder prune`).
 
 Then, from the account that runs the host, try it with both kernels:
 

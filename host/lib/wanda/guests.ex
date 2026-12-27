@@ -8,8 +8,12 @@ defmodule Wanda.Guests do
   one, is found again after the host has restarted, and lasts until it is discarded.
 
   Options: `name`, `nomad` (the options of `Wanda.Nomad.new/1`: a token and the certificates), `kernel` (the guest kernel, which
-  the job file turns into a runtime), `cli` (the `nomad` program) and optionally `wait`, how many
-  milliseconds a guest may take to start (60,000).
+  the job file turns into a runtime), `cli` (the `nomad` program) and optionally `work`, the
+  executor's work tree in the guest (`/alloc/data`), and `wait`, how many milliseconds a guest may
+  take to start (60,000).
+
+  A `work` other than `/alloc/data` is a tree that the job mounts in the guest. `discard/2` never
+  empties it: it empties `/alloc/data` only.
   """
 
   use Supervisor
@@ -43,6 +47,7 @@ defmodule Wanda.Guests do
       nomad: Wanda.Nomad.new(Keyword.fetch!(opts, :nomad)),
       kernel: Keyword.fetch!(opts, :kernel),
       cli: Keyword.fetch!(opts, :cli),
+      work: Keyword.get(opts, :work, "/alloc/data"),
       wait: Keyword.get(opts, :wait, 60_000)
     }
 
