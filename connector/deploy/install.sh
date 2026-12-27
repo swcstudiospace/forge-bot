@@ -135,8 +135,11 @@ done
 # What is built is installed as root, so no tool may be able to change it or what it is built
 # from: neither may lie in the tree, and the tree may not lie in them. With --access read no tool
 # writes and the tree is mounted read-only, so there the checkout, though never the built folder,
-# may overlap the tree. That mount is checked once the bridge is up.
+# may overlap the tree.
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
+# For read access the checkout is left out here: deploy/read-only.awk then checks the mounts.
+guarded="$dist"
+[[ $access == read ]] || guarded+=$'\n'"$(cat "$dist/source")"
 while IFS= read -r built; do
   built="$(readlink -f "$built")"
   while IFS= read -r way; do
@@ -144,7 +147,7 @@ while IFS= read -r built; do
       die "--tree overlaps $built, which the next install runs as root: keep the built folder apart from the tree, and the clone too unless --access is read"
     fi
   done < <(aliases "$built")
-done < <(printf '%s\n' "$dist" && { [[ $access == read ]] || cat "$dist/source"; })
+done <<<"$guarded"
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 ! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
@@ -232,8 +235,11 @@ systemctl start wanda-bridge.socket wanda-bridge.service
 # --access read is all that lets the tree overlap the checkout, so before the connector is enabled
 # the bridge's own list of mounts must show the tree as read-only.
 if [[ $access == read ]]; then
+  # With no process, MainPID is 0 and there is no /proc/0/mountinfo, so this fails then too.
   bridge_pid="$(systemctl show -P MainPID wanda-bridge.service)"
-  if ! awk -v tree="$tree" -f "$dist/deploy/read-only.awk" "/proc/$bridge_pid/mountinfo"; then
+  # The folders that the unit lays an empty file system over (TemporaryFileSystem=).
+  covered="/home /root /run ${homes[*]}"
+  if ! awk -v tree="$tree" -v covered="$covered" -f "$dist/deploy/read-only.awk" "/proc/$bridge_pid/mountinfo"; then
     systemctl disable --now wanda-connector.service wanda-bridge.socket wanda-bridge.service
     die "the bridge does not see $tree as read-only, so the connector is off: journalctl -u wanda-bridge"
   fi

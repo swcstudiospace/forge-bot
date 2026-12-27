@@ -4,22 +4,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 const connector = path.join(import.meta.dirname, '..');
 // install.sh needs GNU tools and findmnt, and will not let the tools run as root.
 const skip = process.platform !== 'linux' || process.getuid() === 0;
-// The overlap check is the first one on the tree. So a tree that passes it is refused by a later
-// one: --allow-from, whose file is missing on purpose. In a clone inside a hidden folder, such as
-// ~/.cache, the tree is hidden too, and the check for that comes before --allow-from.
-const laterRefusal = fs.realpathSync(connector).includes('/.')
-  ? /--tree may not be a hidden folder/
-  : /--allow-from must be/;
+// Where the fixtures are made: not under /tmp or in a hidden folder, such as ~/.cache, because
+// install.sh accepts no tree there.
+const fixtures = fs.realpathSync(connector).includes('/.') ? os.homedir() : connector;
+// The overlap check is the first one on the tree, so a tree that passes it reaches --allow-from,
+// whose file is missing on purpose.
+const pastOverlap = /--allow-from must be/;
 
-// A checkout and a built folder beside it, not under /tmp, where install.sh accepts no tree.
+// A checkout and a built folder beside it.
 function layout(t) {
-  const base = fs.mkdtempSync(path.join(connector, 'install-test-'));
+  const base = fs.mkdtempSync(path.join(fixtures, 'install-test-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const repos = path.join(base, 'repos');
   const checkout = path.join(repos, 'checkout');
@@ -53,7 +54,7 @@ test('with read access the tree may be the checkout it was built from, or hold i
   for (const tree of [checkout, repos]) {
     const run = install(tree, 'read');
     assert.equal(run.status, 1);
-    assert.match(run.stderr, laterRefusal);
+    assert.match(run.stderr, pastOverlap);
   }
 });
 
@@ -79,18 +80,30 @@ test('the built folder stays apart from the tree, whatever the access', { skip }
   }
 });
 
-test('only a tree mounted read-only, with all that is mounted below it, passes', () => {
+test('only a tree that the mounts leave no way to write passes', () => {
   const awk = path.join(connector, 'deploy/read-only.awk');
+  // Each mount: where, options, the folder of its device that it shows, and the device.
   const passes = (...mounts) => {
-    const input = mounts.map(([at, options]) => `36 35 8:1 / ${at} ${options} shared:1 - ext4 /dev/sda1 rw\n`);
-    return spawnSync('awk', ['-v', 'tree=/data/repos/app', '-f', awk], { input: input.join('') }).status === 0;
+    const input = mounts.map(
+      ([at, options, folder = '/', device = '8:1']) =>
+        `36 35 ${device} ${folder} ${at} ${options} shared:1 - ext4 /dev/sda1 rw\n`,
+    );
+    const args = ['-v', 'tree=/data/me/repos/app', '-v', 'covered=/home /root /run /data/me', '-f', awk];
+    return spawnSync('awk', args, { input: input.join('') }).status === 0;
   };
-  const root = ['/', 'rw,relatime'];
-  const tree = ['/data/repos/app', 'ro,nosuid,relatime'];
-  assert.ok(passes(root, tree, ['/data/repos/app-2', 'rw'], ['/data/repos/app/sub', 'ro']));
-  assert.ok(!passes(root), 'the tree is not mounted');
-  assert.ok(!passes(root, ['/data/repos/app', 'rw,relatime']), 'the tree is writable');
-  assert.ok(!passes(root, tree, ['/data/repos/app/sub', 'rw']), 'a mount below it is writable');
-  assert.ok(!passes(root, ['/data/repos/app/sub', 'ro']), 'only a mount below it is there');
+  const root = ['/', 'ro,relatime', '/', '9:9'];
+  const data = ['/data', 'ro,relatime'];
+  const tree = ['/data/me/repos/app', 'ro,nosuid,relatime', '/me/repos/app'];
+  const shadowed = ['/home/me', 'rw,relatime', '/me'];
+  const beside = ['/data/me/repos/app-2', 'rw', '/me/repos/app-2'];
+  const state = ['/var/lib/wanda-bridge', 'rw', '/var/lib/wanda-bridge', '9:9'];
+  assert.ok(passes(root, data, shadowed, tree, beside, state, ['/data/me/repos/app/sub', 'ro', '/x', '9:9']));
+  assert.ok(!passes(root, data), 'the tree is not mounted');
+  assert.ok(!passes(root, data, ['/data/me/repos/app', 'rw,relatime', '/me/repos/app']), 'the tree is writable');
+  assert.ok(!passes(root, tree, ['/data/me/repos/app/sub', 'rw', '/x', '9:9']), 'a mount below it is writable');
+  assert.ok(!passes(root, ['/data/me/repos/app/sub', 'ro']), 'only a mount below it is there');
+  assert.ok(!passes(root, tree, ['/srv/app', 'rw', '/me/repos/app']), 'the same folder is writable elsewhere');
+  assert.ok(!passes(root, tree, ['/srv/git', 'rw', '/me/repos/app/.git']), 'a folder of it is writable elsewhere');
+  assert.ok(!passes(root, tree, ['/srv/disk', 'rw', '/']), 'its whole device is writable elsewhere');
   assert.ok(!passes());
 });
