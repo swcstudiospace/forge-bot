@@ -135,7 +135,7 @@ done
 # What is built is installed as root, so no tool may be able to change it or what it is built
 # from: neither may lie in the tree, and the tree may not lie in them. With --access read no tool
 # writes and the tree is mounted read-only, so there the checkout, though never the built folder,
-# may overlap the tree; the bridge is shown unable to write the checkout before the front starts.
+# may overlap the tree. That mount is checked once the bridge is up.
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
 while IFS= read -r built; do
   built="$(readlink -f "$built")"
@@ -151,7 +151,7 @@ done < <(printf '%s\n' "$dist" && { [[ $access == read ]] || cat "$dist/source";
 # Only the address is taken from a line, so nothing else of that file gets into the new site.
 allow="$(sed -nE 's/^[[:space:]]*allow[[:space:]]+([0-9a-fA-F:./]+)[[:space:]]*;.*/        allow \1;/p' "$allow_from" | sort -u)"
 [[ -n $allow ]] || die "$allow_from has no allow lines"
-for tool in node nginx certbot curl systemctl findmnt nsenter; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+for tool in node nginx certbot curl systemctl findmnt; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 # PrivatePIDs, which keeps a command from seeing other processes, is silently ignored before 257.
 version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 ((version >= 257)) || die "systemd $version is too old: 257 or later is needed"
@@ -228,31 +228,17 @@ install -m 0644 "$dist/deploy/wanda-bridge.socket" "$units/wanda-bridge.socket"
 unit="$(<"$dist/deploy/wanda-connector.service")"
 printf '%s\n' "${unit//@NODE@/$node}" >"$units/wanda-connector.service"
 systemctl daemon-reload
-systemctl enable wanda-bridge.socket wanda-bridge.service wanda-connector.service
 systemctl start wanda-bridge.socket wanda-bridge.service
-# Tools are called only through the front, so it starts only once the bridge, in its own mounts,
-# cannot write any name of the checkout that it may share the tree with. Root's test -w fails only
-# where the mount is read-only or the path is hidden. Its status is echoed after a prefix that only
-# the shell inside the bridge's mounts prints, so a failure of nsenter itself (which may also exit 1)
-# is told apart from test's answer; anything but test's status 1 stops the bridge and the install.
+# --access read is all that lets the tree overlap the checkout, so before the connector is enabled
+# the bridge's own list of mounts must show the tree as read-only.
 if [[ $access == read ]]; then
   bridge_pid="$(systemctl show -P MainPID wanda-bridge.service)"
-  if [[ $bridge_pid == 0 ]]; then
-    systemctl stop wanda-bridge.socket wanda-bridge.service
-    die "the bridge did not start: journalctl -u wanda-bridge"
+  if ! awk -v tree="$tree" -f "$dist/deploy/read-only.awk" "/proc/$bridge_pid/mountinfo"; then
+    systemctl disable --now wanda-connector.service wanda-bridge.socket wanda-bridge.service
+    die "the bridge does not see $tree as read-only, so the connector is off: journalctl -u wanda-bridge"
   fi
-  while IFS= read -r built; do
-    while IFS= read -r way; do
-      # shellcheck disable=SC2016 # single quotes are intentional: the shell in the bridge's mounts expands $1 and $?
-      answer="$(nsenter -t "$bridge_pid" -m -- sh -c 'test -w "$1"; echo "test:$?"' sh "$way")" || true
-      if [[ $answer != test:1 ]]; then
-        systemctl stop wanda-bridge.socket wanda-bridge.service
-        [[ $answer == test:0 ]] || die "could not check in the bridge's mounts whether it can write $way (${answer:-nsenter failed})"
-        die "the bridge can write $way, which the next install builds from: the tree is not mounted read-only"
-      fi
-    done < <(aliases "$(readlink -f "$built")")
-  done <"$dist/source"
 fi
+systemctl enable wanda-bridge.socket wanda-bridge.service wanda-connector.service
 systemctl start wanda-connector.service
 
 template="$(<"$dist/deploy/nginx.conf")"
