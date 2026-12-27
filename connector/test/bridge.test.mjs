@@ -92,7 +92,7 @@ test('with no bridge, a call says that it did not run', async (t) => {
 
 test('a bridge that speaks another protocol is not used', async (t) => {
   const socketPath = socket();
-  const fake = await fakeBridge(t, socketPath, { version: 2 });
+  const fake = await fakeBridge(t, socketPath, { version: 1 });
   const { bridge, logs } = line(t, socketPath, { readyTimeoutMs: 300 });
   assert.equal((await bridge.call('read', {})).status, 'not_executed');
   assert.match(logs.join('\n'), /another protocol/);

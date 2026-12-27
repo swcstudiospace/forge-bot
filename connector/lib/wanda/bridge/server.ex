@@ -4,14 +4,22 @@ defmodule Wanda.Bridge.Server do
   A bridge on a Unix socket, for the connector that faces the network (connector/README.md).
 
   Each frame is a 4-byte big-endian length and a JSON object. A connection is first told
-  `{"type": "ready", "v": 1, "access": ..., "tools": [...]}`, and then asks:
+  `{"type": "ready", "v": 2, "access": ..., "tools": [...]}`, and then asks:
 
-      {"id": 1, "op": "call", "name": "read", "args": {...}}
+      {"id": 1, "op": "call", "name": "read", "args": {...}, "call_id": "...", "task": "..."}
       {"id": 2, "op": "cancel", "target": 1}
       {"id": 3, "op": "status"}
+      {"id": 4, "op": "task_create", "title": "...", "instructions": "...", "source": "..."}
+      {"id": 5, "op": "task_list"}
+      {"id": 6, "op": "task_get", "task": "..."}
+      {"id": 7, "op": "task_take", "task": "..."}
+      {"id": 8, "op": "task_report", "task": "...", "status": "done", "report": "..."}
+      {"id": 9, "op": "approvals"}
+      {"id": 10, "op": "approve", "approval": "...", "allow": true}
 
-  Every request with an `id` gets one answer with that `id`, in the order the answers are ready. A
-  connection that closes cancels its calls.
+  `call_id`, `task` of a call and `source` may be left out. Every request with an `id` gets one
+  answer with that `id`, in the order the answers are ready. A connection that closes cancels its
+  calls that have no `call_id`.
 
   Options: `bridge` (the name of a `Wanda.Bridge`), `access`, and the socket: `fd`, one that is
   listened on already and handed to this system, or `path`, one to make and listen on.
@@ -21,7 +29,7 @@ defmodule Wanda.Bridge.Server do
 
   alias Wanda.Bridge
 
-  @version 1
+  @version 2
   @max_frame 8_388_608
   @declared ~w(name class description parameters)
 
@@ -193,8 +201,10 @@ defmodule Wanda.Bridge.Server do
     if is_binary(name) and not is_map_key(state.calls, id) do
       ref = {self(), id}
       args = Map.get(message, "args", %{})
-      requests = Bridge.send_call(state.bridge, ref, name, args, id, state.requests)
-      %{state | requests: requests, calls: Map.put(state.calls, id, ref)}
+      opts = [call_id: message["call_id"], task: message["task"]]
+      requests = Bridge.send_call(state.bridge, ref, name, args, id, state.requests, opts)
+      call = {ref, opts[:call_id]}
+      %{state | requests: requests, calls: Map.put(state.calls, id, call)}
     else
       refuse(socket, id, "a call needs a name and an id of its own")
       state
@@ -204,7 +214,7 @@ defmodule Wanda.Bridge.Server do
   defp request({:ok, %{"id" => id, "op" => "cancel", "target" => target}}, socket, state)
        when is_integer(id) do
     case state.calls do
-      %{^target => ref} -> Bridge.cancel(state.bridge, ref)
+      %{^target => {ref, _call_id}} -> Bridge.cancel(state.bridge, ref)
       _unknown -> :ok
     end
 
@@ -214,6 +224,16 @@ defmodule Wanda.Bridge.Server do
 
   defp request({:ok, %{"id" => id, "op" => "status"}}, socket, state) when is_integer(id) do
     _ = reply(socket, %{"id" => id, "ok" => true, "content" => Bridge.status(state.bridge)})
+    state
+  end
+
+  defp request({:ok, %{"id" => id, "op" => op} = message}, socket, state) when is_integer(id) do
+    _ =
+      case asked(op, state.bridge, message) do
+        :unknown -> refuse(socket, id, "not a request that this bridge knows")
+        answer -> reply(socket, answer(id, answer))
+      end
+
     state
   end
 
@@ -227,6 +247,37 @@ defmodule Wanda.Bridge.Server do
     _ = :gen_tcp.shutdown(socket, :read_write)
     state
   end
+
+  # What the requests that are answered at once ask of the bridge.
+  defp asked("task_create", bridge, message),
+    do: Bridge.task_create(bridge, Map.take(message, ~w(title instructions source)))
+
+  defp asked("task_list", bridge, _message),
+    do: {:ok, %{"tasks" => Bridge.task_list(bridge)}}
+
+  defp asked("task_get", bridge, message), do: Bridge.task_get(bridge, message["task"])
+  defp asked("task_take", bridge, message), do: Bridge.task_take(bridge, message["task"])
+
+  defp asked("task_report", bridge, message),
+    do: Bridge.task_report(bridge, message["task"], message["status"], message["report"])
+
+  defp asked("approvals", bridge, _message),
+    do: {:ok, %{"approvals" => Bridge.approvals(bridge)}}
+
+  defp asked("approve", bridge, %{"approval" => approval, "allow" => allow})
+       when is_binary(approval) and is_boolean(allow),
+       do: Bridge.approve(bridge, approval, allow)
+
+  defp asked("approve", _bridge, _message),
+    do: {:error, "invalid", "an approval needs its id and whether to allow it"}
+
+  defp asked(_op, _bridge, _message), do: :unknown
+
+  defp answer(id, :ok), do: %{"id" => id, "ok" => true, "content" => nil}
+  defp answer(id, {:ok, content}), do: %{"id" => id, "ok" => true, "content" => content}
+
+  defp answer(id, {:error, status, why}),
+    do: %{"id" => id, "ok" => false, "status" => status, "content" => why}
 
   defp refuse(socket, id, why) do
     _ = reply(socket, %{"id" => id, "ok" => false, "status" => "not_executed", "content" => why})
@@ -258,6 +309,9 @@ defmodule Wanda.Bridge.Server do
     })
   end
 
-  defp cancel_all(state),
-    do: Enum.each(state.calls, fn {_id, ref} -> Bridge.cancel(state.bridge, ref) end)
+  # A call with an id goes on: its caller may ask for it again.
+  defp cancel_all(state) do
+    for {_id, {ref, nil}} <- state.calls, do: Bridge.cancel(state.bridge, ref)
+    :ok
+  end
 end

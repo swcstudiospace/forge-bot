@@ -51,6 +51,10 @@ export function loadConfig(env = process.env) {
   const clientSecret = required(env, 'OAUTH_CLIENT_SECRET');
   if (clientSecret.length < 32) throw new Error('OAUTH_CLIENT_SECRET must be at least 32 characters');
 
+  // Without a token there is no task API.
+  const taskToken = env.TASK_TOKEN || null;
+  if (taskToken && taskToken.length < 32) throw new Error('TASK_TOKEN must be at least 32 characters');
+
   const bridgeSocket = env.WANDA_BRIDGE_SOCKET || '/run/wanda-bridge/bridge.sock';
   if (!path.isAbsolute(bridgeSocket)) throw new Error('WANDA_BRIDGE_SOCKET must be an absolute path');
 
@@ -70,6 +74,7 @@ export function loadConfig(env = process.env) {
     stateDir: expandHome(env.STATE_DIR || '~/.local/state/wanda-connector'),
     passwordHash,
     totpSecret,
+    taskToken,
     redirectUris: Object.freeze([CLAUDE_CALLBACK]),
     bridgeSocket,
     accessTokenTtl,

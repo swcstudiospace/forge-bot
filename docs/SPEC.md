@@ -272,7 +272,15 @@ The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.ag
 
 ### 13.2 Phoenix surface
 
-Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 22. Every event is authorised on the server.
+Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). Until then the connector of 13.3 takes their tasks and the owner's approvals. LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 22. Every event is authorised on the server.
+
+### 13.3 The tool server
+
+The [Claude connector](../connector/README.md) is Wanda's MCP server for Claude Duet. The loop is the model's; each tool call is one input of one session, decided by the core's policy and journalled before it runs.
+
+- **Call ids.** A call with a `call_id` is answered once: the same id again gets the recorded answer without running it, and a dropped connection does not stop it. A call that a restart cut is reported, never run again.
+- **Approvals.** A call that the policy marks `ask` waits until the owner approves it, on a page of the connector, with the password and an authenticator code; unanswered, it is refused. The wait comes out of the call's time.
+- **Tasks.** KanbanOS and the Space create tasks over HTTP with a token of their own. Claude Duet takes one, makes its calls under it (journalled in the task's own session) and reports; the creator reads the report back.
 
 ## 14. Build, quality and merge gates
 
