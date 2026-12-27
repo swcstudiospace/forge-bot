@@ -39,6 +39,7 @@ See PROJECT.md Key Decisions.
 - [Phase 11] The live task needs `wanda.swcstudio.space` to point at the server, and the connector installed there.
 - [CI] Only the runner pool has the Rattle compiler, so the Bazel job runs only there.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
+- [Phase 11] The owner waived the review score: PR #45 merged with no Muse review (its providers failed), PR #46 at 3/5.
 
 ## Session Continuity
 

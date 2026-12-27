@@ -28,7 +28,7 @@ Also: `bazel test //:dialyzer_test //connector/... //host/... //tools/...` 27/27
 - The wait for an approval did not count against a command's time, so an approved command could be cut off midway. It now gets only what is left.
 - A cancel could miss its call where a later client reused the request id, and an approval could still start a call as its deadline passed. Both are closed.
 
-The Muse reviewer gave no review (its providers failed), so the PR was merged on the owner's word with every other check green.
+The owner waived the review gate, a Muse score of 5: PR #45 was merged with every other check green and no Muse review, as its providers failed. The correctness and security reviews above stood in for it.
 
 ## Known limits
 
