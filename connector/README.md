@@ -41,7 +41,7 @@ A session is left for a new one before its journal is full. Claude is told, and 
 
 - Claude can read every file in the work tree, `.env` files included.
 - In `work` access, Wanda does not ask before a command. What asks is Claude's own permission setting for the tool, so leave those tools on "Needs approval" unless you mean otherwise.
-- Commands run in the guest. They can read and write the work tree and the guest's `/tmp`, and reach no network and nothing else of the server.
+- Commands run in the guest. They can read and write the work tree and the guest's `/tmp`, and reach no network and nothing else of the server. No program runs from `/tmp` (it is mounted `noexec`), so build and run programs in the tree.
 - What a tool writes in the work tree can run later, outside the guest, such as a build script. `edit` and `write` leave `.git` folders alone, so they cannot set up a Git hook; commands can.
 
 ## Install

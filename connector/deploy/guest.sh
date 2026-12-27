@@ -94,6 +94,9 @@ remove() {
     systemctl start wanda-nomad
     connect
     wait_leader
+    local allocations allocation
+    allocations=$(asked "$NOMAD_ADDR/v1/allocations?namespace=$name" |
+      python3 -I -c 'import json,sys;print("\n".join(a["ID"] for a in json.load(sys.stdin)))')
     purge_jobs
     delete_tokens
     ! nomad acl policy info "$name" >/dev/null 2>&1 || nomad acl policy delete "$name"
@@ -105,6 +108,10 @@ remove() {
       done
       ! nomad namespace status "$name" >/dev/null 2>&1 || nomad namespace delete "$name"
     fi
+    # Their containers have ended. The restart below would cut short Nomad's own removing of them.
+    for allocation in $allocations; do
+      docker rm -f "guest-$allocation" >/dev/null 2>&1 || true
+    done
   fi
   if [[ -f $config ]]; then
     rm -f "$config"
