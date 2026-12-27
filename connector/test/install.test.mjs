@@ -10,8 +10,9 @@ import test from 'node:test';
 const connector = path.join(import.meta.dirname, '..');
 // install.sh needs GNU tools and findmnt, and will not let the tools run as root.
 const skip = process.platform !== 'linux' || process.getuid() === 0;
-// What it says once the overlap check has passed (the second when this clone lies in a hidden folder).
-const accepted = /--allow-from must be|hidden folder/;
+// install.sh refuses a tree in a hidden folder only after the overlap check, so read access is
+// checked where that refusal cannot stand in for the --allow-from one that proves the check passed.
+const hiddenClone = fs.realpathSync(connector).includes('/.');
 
 // A checkout and a built folder beside it, not under /tmp, where install.sh accepts no tree.
 function layout(t) {
@@ -44,12 +45,12 @@ function layout(t) {
   return { base, repos, checkout, dist, install };
 }
 
-test('with read access the tree may be the checkout it was built from, or hold it', { skip }, (t) => {
+test('with read access the tree may be the checkout it was built from, or hold it', { skip: skip || hiddenClone }, (t) => {
   const { repos, checkout, install } = layout(t);
   for (const tree of [checkout, repos]) {
     const run = install(tree, 'read');
     assert.equal(run.status, 1);
-    assert.match(run.stderr, accepted);
+    assert.match(run.stderr, /--allow-from must be/);
   }
 });
 
