@@ -142,7 +142,7 @@ Wanda starts as a walking skeleton with its biggest unknown tested first: does a
   1. Two sessions cannot see each other's files or processes
   2. Switching the guest kernel is a configuration change
   3. A guest has no network unless granted
-**Plans**: 1 plan (10-01)
+**Plans**: 2 plans (10-01, 10-02)
 
 #### Phase 11: MCP tool server
 **Goal**: Claude Duet runs a real task with Wanda's guest and tools over MCP
@@ -311,7 +311,7 @@ Wanda starts as a walking skeleton with its biggest unknown tested first: does a
 | 7. Guest executor and end to end | v1.0 | 1/1 | Complete | 2026-12-24 |
 | 8. Coding tools | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
-| 10. Wanda's own machine | v2.0 | 1/1 | Complete | 2026-12-24 |
+| 10. Wanda's own machine | v2.0 | 2/2 | Complete | 2026-12-27 |
 | 11. MCP tool server | v2.0 | 0/TBD | Not started | - |
 | 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |
