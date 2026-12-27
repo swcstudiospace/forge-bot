@@ -11,7 +11,8 @@ Usage:
   sudo DIST/deploy/install.sh --uninstall [--purge]
 
   --domain      the public name of the connector; its DNS must point here first
-  --tree        the one directory that the tools work in
+  --tree        the one directory that the tools work in. Only with --access read may it
+                overlap the checkout that the connector was built from
   --access      read: read and search. edit: also change files.
                 work: also run commands, without Wanda asking first
   --allow-from  an nginx site of yours whose allow lines admit Claude's servers only
@@ -132,16 +133,18 @@ for home_path in "${homes[@]}"; do
     die "the home folder $home_path cannot be named in a unit file"
 done
 # What is built is installed as root, so no tool may be able to change it or what it is built
-# from: neither may lie in the tree, and the tree may not lie in them.
+# from: neither may lie in the tree, and the tree may not lie in them. With --access read no tool
+# writes and the tree is mounted read-only, so there the checkout, though never the built folder,
+# may overlap the tree.
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
 while IFS= read -r built; do
   built="$(readlink -f "$built")"
   while IFS= read -r way; do
     if holds "$tree" "$way" || holds "$way" "$tree"; then
-      die "--tree overlaps $built, which the next install runs as root: build from a clone, into a folder, apart from the tree"
+      die "--tree overlaps $built, which the next install runs as root: keep the built folder apart from the tree, and the clone too unless --access is read"
     fi
   done < <(aliases "$built")
-done < <(printf '%s\n' "$dist" && cat "$dist/source")
+done < <(printf '%s\n' "$dist" && { [[ $access == read ]] || cat "$dist/source"; })
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 ! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
