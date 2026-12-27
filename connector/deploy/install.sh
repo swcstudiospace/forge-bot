@@ -232,18 +232,22 @@ systemctl enable wanda-bridge.socket wanda-bridge.service wanda-connector.servic
 systemctl start wanda-bridge.socket wanda-bridge.service
 # Tools are called only through the front, so it starts only once the bridge, in its own mounts,
 # cannot write any name of the checkout that it may share the tree with. Root's test -w fails only
-# where the mount is read-only or the path is hidden; only its status 1 is that answer, so any
-# other failure (nsenter, or test missing from the bridge's mounts) stops the install.
+# where the mount is read-only or the path is hidden. Its status is echoed after a prefix that only
+# the shell inside the bridge's mounts prints, so a failure of nsenter itself (which may also exit 1)
+# is told apart from test's answer; anything but test's status 1 stops the bridge and the install.
 if [[ $access == read ]]; then
   bridge_pid="$(systemctl show -P MainPID wanda-bridge.service)"
-  [[ $bridge_pid != 0 ]] || die "the bridge did not start: journalctl -u wanda-bridge"
+  if [[ $bridge_pid == 0 ]]; then
+    systemctl stop wanda-bridge.socket wanda-bridge.service
+    die "the bridge did not start: journalctl -u wanda-bridge"
+  fi
   while IFS= read -r built; do
     while IFS= read -r way; do
-      writable=0
-      nsenter -t "$bridge_pid" -m -- test -w "$way" || writable=$?
-      if ((writable != 1)); then
+      # shellcheck disable=SC2016 # single quotes are intentional: the shell in the bridge's mounts expands $1 and $?
+      answer="$(nsenter -t "$bridge_pid" -m -- sh -c 'test -w "$1"; echo "test:$?"' sh "$way")" || true
+      if [[ $answer != test:1 ]]; then
         systemctl stop wanda-bridge.socket wanda-bridge.service
-        ((writable == 0)) || die "could not check in the bridge's mounts whether it can write $way (status $writable)"
+        [[ $answer == test:0 ]] || die "could not check in the bridge's mounts whether it can write $way (${answer:-nsenter failed})"
         die "the bridge can write $way, which the next install builds from: the tree is not mounted read-only"
       fi
     done < <(aliases "$(readlink -f "$built")")
