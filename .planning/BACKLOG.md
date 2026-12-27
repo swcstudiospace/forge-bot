@@ -67,9 +67,9 @@ Acceptance:
   3. A scripted MCP client passes the same tests.
 ```
 
-- [ ] 11.1 The MCP server for the guest tools, with policy and approvals. Shows: a scripted MCP client passes the tests.
-- [ ] 11.2 Calls persisted before they are acknowledged, answered once by id. Shows: duplicate-call tests.
-- [ ] 11.3 Reconnect without a lost or doubled call. Shows: a test that drops the link mid-call.
+- [x] 11.1 The MCP server for the guest tools, with policy and approvals. Shows: a scripted MCP client passes the tests.
+- [x] 11.2 Calls persisted before they are acknowledged, answered once by id. Shows: duplicate-call tests.
+- [x] 11.3 Reconnect without a lost or doubled call. Shows: a test that drops the link mid-call.
 - [ ] 11.4 Sessions created from KanbanOS or the Space, reporting back. Shows: the live task.
 
 ## Wave 3

@@ -34,8 +34,8 @@
 
 - [x] **EXEC-01**: The executor answers every request with exactly one final frame and streams output as it arrives
 - [x] **EXEC-02**: No request reads or writes outside its work tree, including through links
-- [ ] **EXEC-03**: Each session's tools run in its own guest with no network unless granted
-- [ ] **EXEC-04**: The guest kernel is selected by configuration (Asterinas or Linux) with no code change
+- [x] **EXEC-03**: Each session's tools run in its own guest with no network unless granted
+- [x] **EXEC-04**: The guest kernel is selected by configuration (Asterinas or Linux) with no code change
 
 ### Tools and policy
 
@@ -48,7 +48,7 @@
 ### Session Provider and Space
 
 - [ ] **SP-01**: A session created from KanbanOS or the Space runs in Wanda and reports back to it
-- [ ] **SP-02**: A dropped connection resumes without a lost or doubled turn
+- [x] **SP-02**: A dropped connection resumes without a lost or doubled turn
 - [ ] **SP-03**: The Space shows a Wanda session's progress and can answer an approval, authorised on the server
 - [ ] **SP-04**: Wanda takes over the Space's work from Omega Prime with a tested way back
 
@@ -112,8 +112,9 @@
 | EXEC-01, EXEC-02 | 7 | Done |
 | TOOL-01, TOOL-02, TOOL-03 | 8 | Complete |
 | TOOL-04, TOOL-05 | 9 | Complete |
-| EXEC-03, EXEC-04 | 10 | Pending |
-| SP-01, SP-02 | 11 | Pending |
+| EXEC-03, EXEC-04 | 10 | Complete |
+| SP-01 | 11 | Pending |
+| SP-02 | 11 | Complete |
 | CTX-01, CTX-02 | 12 | Pending |
 | SKL-01, SKL-02 | 13 | Pending |
 | SKL-03 | 14 | Pending |

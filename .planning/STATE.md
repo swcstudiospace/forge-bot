@@ -4,8 +4,8 @@ status: executing
 progress:
   total_phases: 25
   completed_phases: 10
-  total_plans: 9
-  completed_plans: 9
+  total_plans: 10
+  completed_plans: 10
   percent: 40
 ---
 
@@ -20,10 +20,10 @@ See: .planning/PROJECT.md (updated 2026-12-22)
 
 ## Current Position
 
-Phase: 10 of 25 (Wanda's own machine), complete
-Plan: 10-01, done
-Status: Phase 2 dropped; Phase 11 (the MCP tool server) is next
-Last activity: 2026-12-24 — phase 10: both guest kernels pass `guests_live_test` through Nomad on the server
+Phase: 11 of 25 (MCP tool server), built; the live task is open
+Plan: 11-01, done
+Status: Phase 2 dropped; 11.4's live Claude Duet task waits for the DNS name and a deploy
+Last activity: 2026-12-27 — phase 11: a scripted MCP client passed against a connector installed on the server
 
 Progress: [████░░░░░░] 40%
 
@@ -36,11 +36,12 @@ See PROJECT.md Key Decisions.
 ### Blockers/Concerns
 
 - [Phase 10] An Asterinas guest cannot create named pipes in the shared folder (03-01 summary).
+- [Phase 11] The live task needs `wanda.swcstudio.space` to point at the server, and the connector installed there.
 - [CI] Only the runner pool has the Rattle compiler, so the Bazel job runs only there.
 - [Phase 1] Merged below a review score of 5, on the owner's word.
 
 ## Session Continuity
 
-Last session: 2026-12-24
-Stopped at: phase 10 complete
+Last session: 2026-12-27
+Stopped at: phase 11 built; the live task is open
 Resume file: None
