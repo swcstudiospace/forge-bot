@@ -6,7 +6,9 @@ Requires=wanda-bridge.socket
 After=local-fs.target wanda-bridge.socket
 
 [Service]
-Type=simple
+# Not "simple": the install looks into the bridge's mounts as soon as it has started, and with
+# "exec" systemd has made them by then.
+Type=exec
 User=@USER@
 EnvironmentFile=/etc/wanda-connector/bridge.env
 @GUESTS@
