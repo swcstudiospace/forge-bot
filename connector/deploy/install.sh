@@ -96,8 +96,6 @@ dist="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 [[ $domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$ ]] || die "--domain is not a host name"
 [[ $access == read || $access == edit || $access == work ]] || die "--access must be read, edit or work"
 [[ $kernel == linux || $kernel == asterinas ]] || die "--kernel must be linux or asterinas"
-[[ $access != work || -f /etc/wanda/guest-image ]] ||
-  die "install Wanda's guests first: sudo deploy/guests/install.sh"
 [[ $tree == /* && -d $tree ]] || die "--tree must be a directory, given from /"
 tree="$(readlink -f "$tree")"
 [[ $tree =~ ^/[A-Za-z0-9_./-]+$ ]] || die "--tree may hold only letters, digits, _ . - and /"
@@ -161,6 +159,8 @@ while IFS= read -r built; do
     fi
   done < <(aliases "$built")
 done <<<"$guarded"
+[[ $access != work || -f /etc/wanda/guest-image ]] ||
+  die "install Wanda's guests first: sudo deploy/guests/install.sh"
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 ! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
