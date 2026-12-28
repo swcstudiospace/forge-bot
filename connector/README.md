@@ -84,7 +84,15 @@ For `--access work`, install Wanda's guests on the server first, from a checkout
 sudo deploy/guests/install.sh
 ```
 
-As yourself, from a clone that is **not** inside the folder that the tools will work in. What you build there is installed as root, so no tool may be able to change it; the install refuses a tree that overlaps the clone or the built folder.
+Build as yourself. What you build is installed as root, so no tool may be able to change it or the clone it comes from:
+
+- With `--access edit` or `work`, the clone and the folder that the tools work in must be apart.
+- With `--access read`, where no tool writes and that folder is mounted read-only, the clone may be that folder. Before it turns the connector on, the install checks that the bridge sees that folder as read-only.
+- The built folder is always apart from it.
+
+The install refuses anything else. A build takes the clone as it is at that moment, uncommitted files included, so build when nothing else is changing it. If Claude has had `edit` or `work` access to a folder, read what changed there before you ever build from it.
+
+The commands below make a clone of its own; to build in a clone you already have, start at its `main` branch with the toolchain lines.
 
 ```sh
 git clone https://github.com/swcstudiospace/forge-bot ~/wanda-release && cd ~/wanda-release
@@ -128,7 +136,7 @@ sudo ~/wanda-connector-dist/deploy/install.sh --uninstall          # keeps secre
 sudo ~/wanda-connector-dist/deploy/install.sh --uninstall --purge
 ```
 
-To update, pull in that clone, build and install again: the secrets stay, and an install that has no task token yet gets one, printed once. The guest keeps the image of the connector's last install, so after `deploy/guests/install.sh` brings a new one, install the connector again. Take the connector out before the guests: `deploy/guests/install.sh --uninstall` refuses while the connector uses them. If you give `--access` more than it had, Claude must sign in again, since each sign-in holds only for what its page showed. To change the sign-in secrets and the task token, delete `/etc/wanda-connector/front.env` and install again.
+To update, pull in that clone, build and install again: the secrets stay, and an install that has no task token yet gets one, printed once. The guest keeps the image of the connector's last install, so after `deploy/guests/install.sh` brings a new one, install the connector again. Take the connector out before the guests: `deploy/guests/install.sh --uninstall` refuses while the connector uses them. If the clone is the folder that the tools work in, moving to `edit` or `work` needs a second clone elsewhere to build from. If you give `--access` more than it had, Claude must sign in again, since each sign-in holds only for what its page showed. To change the sign-in secrets and the task token, delete `/etc/wanda-connector/front.env` and install again.
 
 ## Tests
 

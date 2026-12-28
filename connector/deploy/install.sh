@@ -12,7 +12,8 @@ Usage:
   sudo DIST/deploy/install.sh --uninstall [--purge]
 
   --domain      the public name of the connector; its DNS must point here first
-  --tree        the one directory that the tools work in
+  --tree        the one directory that the tools work in. Only with --access read may it
+                overlap the checkout that the connector was built from
   --access      read: read and search. edit: also change files.
                 work: also run commands, without Wanda asking first; every tool then
                 runs in a guest without a network (deploy/guests/install.sh comes first)
@@ -95,8 +96,6 @@ dist="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 [[ $domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$ ]] || die "--domain is not a host name"
 [[ $access == read || $access == edit || $access == work ]] || die "--access must be read, edit or work"
 [[ $kernel == linux || $kernel == asterinas ]] || die "--kernel must be linux or asterinas"
-[[ $access != work || -f /etc/wanda/guest-image ]] ||
-  die "install Wanda's guests first: sudo deploy/guests/install.sh"
 [[ $tree == /* && -d $tree ]] || die "--tree must be a directory, given from /"
 tree="$(readlink -f "$tree")"
 [[ $tree =~ ^/[A-Za-z0-9_./-]+$ ]] || die "--tree may hold only letters, digits, _ . - and /"
@@ -145,16 +144,23 @@ for home_path in "${homes[@]}"; do
     die "the home folder $home_path cannot be named in a unit file"
 done
 # What is built is installed as root, so no tool may be able to change it or what it is built
-# from: neither may lie in the tree, and the tree may not lie in them.
+# from: neither may lie in the tree, and the tree may not lie in them. With --access read no tool
+# writes and the tree is mounted read-only, so there the checkout, though never the built folder,
+# may overlap the tree.
 [[ -f $dist/source ]] || die "$dist/source is missing: build again with deploy/build.sh"
+# For read access the checkout is left out here: deploy/read-only.awk then checks the mounts.
+guarded="$dist"
+[[ $access == read ]] || guarded+=$'\n'"$(cat "$dist/source")"
 while IFS= read -r built; do
   built="$(readlink -f "$built")"
   while IFS= read -r way; do
     if holds "$tree" "$way" || holds "$way" "$tree"; then
-      die "--tree overlaps $built, which the next install runs as root: build from a clone, into a folder, apart from the tree"
+      die "--tree overlaps $built, which the next install runs as root: keep the built folder apart from the tree, and the clone too unless --access is read"
     fi
   done < <(aliases "$built")
-done < <(printf '%s\n' "$dist" && cat "$dist/source")
+done <<<"$guarded"
+[[ $access != work || -f /etc/wanda/guest-image ]] ||
+  die "install Wanda's guests first: sudo deploy/guests/install.sh"
 [[ $tree != *"/."* ]] || die "--tree may not be a hidden folder or lie in one"
 [[ -r $allow_from ]] || die "--allow-from must be an nginx site with allow lines"
 ! holds "$tree" "$(readlink -f "$allow_from")" || die "--allow-from may not be a file that a tool can change"
@@ -249,7 +255,21 @@ install -m 0644 "$dist/deploy/wanda-bridge.socket" "$units/wanda-bridge.socket"
 unit="$(<"$dist/deploy/wanda-connector.service")"
 printf '%s\n' "${unit//@NODE@/$node}" >"$units/wanda-connector.service"
 systemctl daemon-reload
-systemctl enable --now wanda-bridge.socket wanda-bridge.service wanda-connector.service
+systemctl start wanda-bridge.socket wanda-bridge.service
+# --access read is all that lets the tree overlap the checkout, so before the connector is enabled
+# the bridge's own list of mounts must show the tree as read-only.
+if [[ $access == read ]]; then
+  # With no process, MainPID is 0 and there is no /proc/0/mountinfo, so this fails then too.
+  bridge_pid="$(systemctl show -P MainPID wanda-bridge.service)"
+  # The folders that the unit lays an empty file system over (TemporaryFileSystem=).
+  covered="/home /root /run ${homes[*]}"
+  if ! awk -v tree="$tree" -v covered="$covered" -f "$dist/deploy/read-only.awk" "/proc/$bridge_pid/mountinfo"; then
+    systemctl disable --now wanda-connector.service wanda-bridge.socket wanda-bridge.service
+    die "the bridge does not see $tree as read-only, so the connector is off: journalctl -u wanda-bridge"
+  fi
+fi
+systemctl enable wanda-bridge.socket wanda-bridge.service wanda-connector.service
+systemctl start wanda-connector.service
 
 template="$(<"$dist/deploy/nginx.conf")"
 full="${template//@DOMAIN@/$domain}"
