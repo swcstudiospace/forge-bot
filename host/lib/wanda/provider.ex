@@ -13,6 +13,8 @@ defmodule Wanda.Provider do
   Asks for a reply to the context. It runs in a process of its own and calls `emit` with each delta
   as it arrives. `nudge` says that the last reply was empty. `{:error, :context_overflow}` says
   that the context does not fit the model: a host with a `window` compacts it and asks once more.
+  A `summary` message is a model's or the host's account of removed rounds, and a `notice` is the
+  host's: neither is the operator speaking.
   """
   @callback reply(
               context :: [map()],

@@ -502,11 +502,6 @@ defmodule Wanda.Session do
         Logger.warning("session #{state.id}: no compaction plan: #{inspect(answer)}")
         {:unchanged, %{state | core: core}}
 
-      # More messages than a frame holds. Nothing was sent.
-      {:error, :frame_too_large} ->
-        Logger.warning("session #{state.id}: the context is too long to plan its compaction")
-        {:unchanged, state}
-
       {:error, reason} ->
         exit({:core, reason})
     end

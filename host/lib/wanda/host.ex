@@ -9,7 +9,7 @@ defmodule Wanda.Host do
   limits below with their defaults. `name`, `root`, `core`, `provider` and `executor` are required,
   and an option that is not named here is refused. `max_journal_bytes` bounds what one session
   keeps. `system` is the system prompt (default empty). `window` is the model's context window in
-  tokens, 1,000 to 100,000,000: with one, a context is compacted to fit it and `Wanda.History`'s
+  tokens, 1,000 to 1,000,000: with one, a context is compacted to fit it and `Wanda.History`'s
   `history_search` is added to the tools. Without one (the default) nothing is compacted. The name
   `history_search` is reserved: a declared tool of that name may differ from
   `Wanda.History.declaration/0` only in its `decision`. Without an approver every call that asks is
@@ -291,8 +291,9 @@ defmodule Wanda.Host do
   end
 
   defp check_window(nil), do: :ok
-  defp check_window(window) when is_integer(window) and window in 1_000..100_000_000, do: :ok
-  defp check_window(_other), do: refuse("window is 1,000 to 100,000,000 tokens, or nil")
+  # Past this the context could hold more messages than the core plans at once.
+  defp check_window(window) when is_integer(window) and window in 1_000..1_000_000, do: :ok
+  defp check_window(_other), do: refuse("window is 1,000 to 1,000,000 tokens, or nil")
 
   @spec refuse(String.t()) :: no_return()
   defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)

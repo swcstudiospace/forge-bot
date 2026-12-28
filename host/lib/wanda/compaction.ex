@@ -18,6 +18,7 @@ defmodule Wanda.Compaction do
   # most fields that do.
   @short 64
   @fields 16
+  @offsets ~w(job stdout_next stderr_next)
 
   # How much of a call's arguments, and of one input, a fallback summary shows at the most.
   @fallback_args 200
@@ -110,9 +111,8 @@ defmodule Wanda.Compaction do
 
     {head, rest} = Enum.split(messages, from)
     {range, tail} = Enum.split(rest, to - from)
-    row = %{"role" => "summary", "content" => summary, "jobs" => jobs(range)}
 
-    Enum.reverse(head ++ [row | kept(range, tail)] ++ tail)
+    Enum.reverse(head ++ [summary_row(range, summary) | kept(range, tail)] ++ tail)
   end
 
   def rewrite(newest_first, %{"drop" => drop, "trim" => trim}) do
@@ -137,6 +137,9 @@ defmodule Wanda.Compaction do
     MapSet.new(list)
   end
 
+  defp summary_row(range, summary),
+    do: %{"role" => "summary", "content" => summary, "jobs" => jobs(range)}
+
   @doc """
   Whether cutting the messages from `from` up to `to` frees more than `budget` tokens, counting
   what `rewrite/2` keeps of them.
@@ -145,7 +148,8 @@ defmodule Wanda.Compaction do
           boolean()
   def cut_shrinks?(messages, from, to, budget) do
     {range, tail} = messages |> Enum.drop(from) |> Enum.split(to - from)
-    weight(range) - weight(kept(range, tail)) > budget
+    # The summary's row weighs its offsets as well as its text, which the budget bounds.
+    weight(range) - weight(kept(range, tail)) > budget + tokens(summary_row(range, ""))
   end
 
   defp weight(messages), do: Enum.reduce(messages, 0, &(tokens(&1) + &2))
@@ -251,7 +255,8 @@ defmodule Wanda.Compaction do
     content
     |> Enum.map(fn {key, value} -> {to_string(key), written(value)} end)
     |> Enum.filter(fn {key, value} -> byte_size(key) <= @short and short?(value) end)
-    |> Enum.sort()
+    # Where a job had been read to is never among the fields left out.
+    |> Enum.sort_by(fn {key, _value} -> {key not in @offsets, key} end)
     |> Enum.take(@fields)
     |> Map.new()
   end
@@ -293,7 +298,8 @@ defmodule Wanda.Compaction do
           {[{:input, bound(said <> JSON.encode!(content), input_bytes)}], calls}
 
         %{"role" => "summary", "content" => content}, calls ->
-          {[{:summary, "earlier summary: " <> bound(content, div(max_bytes, 2))}], calls}
+          {[{:summary, "earlier summary: " <> bound(JSON.encode!(content), div(max_bytes, 2))}],
+           calls}
 
         %{"role" => "assistant", "calls" => made}, _calls ->
           {[], Map.new(made, &{&1["id"], &1})}
