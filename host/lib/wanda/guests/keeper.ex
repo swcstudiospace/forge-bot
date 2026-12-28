@@ -11,7 +11,9 @@ defmodule Wanda.Guests.Keeper do
 
   alias Wanda.{Guest, Nomad}
 
-  @work "/alloc/data"
+  # The guest's own tree, the only one that is ever emptied. What the job mounts elsewhere for the
+  # executor to work in is someone else's.
+  @scratch "/alloc/data"
   @every 100
   @command_seconds "60"
 
@@ -164,7 +166,8 @@ defmodule Wanda.Guests.Keeper do
   defp start(config, allocation) do
     Guest.start_link(
       executor: config.cli,
-      args: command(config, allocation, ["-i"], ["--token-frame", "--sole", "--root", @work]),
+      args:
+        command(config, allocation, ["-i"], ["--token-frame", "--sole", "--root", config.work]),
       env: Nomad.environment(config.nomad)
     )
   end
@@ -185,7 +188,7 @@ defmodule Wanda.Guests.Keeper do
   end
 
   defp empty_and_end(%{config: config, job: job, allocation: allocation}) do
-    wiped = inside(config, allocation, ["--sole", "--wipe", "--root", @work])
+    wiped = inside(config, allocation, ["--sole", "--wipe", "--root", @scratch])
     # Its first process goes and takes this command with it, so its own exit says nothing.
     _ = inside(config, allocation, ["--sole", "--end"])
 

@@ -10,11 +10,27 @@ defmodule Wanda.Bridge.Main do
     * `WANDA_BRIDGE_CORE` and `WANDA_BRIDGE_EXECUTOR` the two binaries
     * `WANDA_BRIDGE_ACCESS` `read` (the default), `edit` or `work`
     * `WANDA_BRIDGE_POLICY` a policy file outside the tree (optional)
+
+  With `work`, every tool runs in a guest that Nomad keeps (`Wanda.Guests`), with the work tree
+  mounted at `/work`. These say how to reach that Nomad, and are not read for `read` and `edit`:
+
+    * `WANDA_NOMAD_TOKEN` the token
+    * `WANDA_NOMAD_CACERT`, `WANDA_NOMAD_CLIENT_CERT` and `WANDA_NOMAD_CLIENT_KEY` the files of
+      TLS on both sides, outside the tree
+    * `WANDA_NOMAD_ADDR` an https address of this machine (`https://127.0.0.1:4646`)
+    * `WANDA_BRIDGE_KERNEL` the guest kernel, `linux` (the default) or `asterinas`
+    * `WANDA_BRIDGE_NOMAD` the `nomad` program, outside the tree (`/usr/local/bin/nomad`)
   """
 
   alias Wanda.{Bridge, Core}
 
   @access %{"read" => :read, "edit" => :edit, "work" => :work}
+  # The addresses of this machine, as `Wanda.Nomad` takes them.
+  @local ["127.0.0.1", "::1"]
+  @kernels ["linux", "asterinas"]
+  # The connector's namespace and job in Nomad, and where its tree is mounted in the guest.
+  @nomad_name "wanda-connector"
+  @guest_tree "/work"
 
   @doc "Runs until the host or the socket fails, which stops the system with status 1."
   @spec run() :: no_return()
@@ -71,7 +87,8 @@ defmodule Wanda.Bridge.Main do
          :ok <- apart(tree, listener[:path], "WANDA_BRIDGE_SOCKET"),
          :ok <- apart(tree, core, "WANDA_BRIDGE_CORE"),
          :ok <- apart(tree, executor, "WANDA_BRIDGE_EXECUTOR"),
-         :ok <- apart(tree, policy, "WANDA_BRIDGE_POLICY") do
+         :ok <- apart(tree, policy, "WANDA_BRIDGE_POLICY"),
+         {:ok, guests} <- guests(access, env, tree) do
       {:ok,
        [
          tree: tree,
@@ -80,7 +97,7 @@ defmodule Wanda.Bridge.Main do
          executor: executor,
          access: access,
          policy: policy
-       ] ++ listener}
+       ] ++ listener ++ guests}
     end
   end
 
@@ -113,6 +130,69 @@ defmodule Wanda.Bridge.Main do
       :error -> {:error, "WANDA_BRIDGE_ACCESS must be read, edit or work"}
     end
   end
+
+  # Only `work` runs its tools in a guest.
+  defp guests(:work, env, tree) do
+    with {:ok, token} <- token(env),
+         {:ok, cacert} <- outside(env, "WANDA_NOMAD_CACERT", tree),
+         {:ok, cert} <- outside(env, "WANDA_NOMAD_CLIENT_CERT", tree),
+         {:ok, key} <- outside(env, "WANDA_NOMAD_CLIENT_KEY", tree),
+         {:ok, address} <-
+           address(setting(env, "WANDA_NOMAD_ADDR", "https://127.0.0.1:4646")),
+         {:ok, kernel} <- kernel(setting(env, "WANDA_BRIDGE_KERNEL", "linux")),
+         cli = setting(env, "WANDA_BRIDGE_NOMAD", "/usr/local/bin/nomad"),
+         {:ok, cli} <- outside(%{"WANDA_BRIDGE_NOMAD" => cli}, "WANDA_BRIDGE_NOMAD", tree) do
+      nomad = [
+        address: address,
+        token: token,
+        cacert: cacert,
+        cert: cert,
+        key: key,
+        namespace: @nomad_name,
+        job: @nomad_name
+      ]
+
+      {:ok, guests: [nomad: nomad, kernel: kernel, cli: cli, work: @guest_tree]}
+    end
+  end
+
+  defp guests(_access, _env, _tree), do: {:ok, []}
+
+  # A setting that is empty is one that is not given.
+  defp setting(env, name, default) do
+    case Map.get(env, name, "") do
+      "" -> default
+      value -> value
+    end
+  end
+
+  defp token(env) do
+    case Map.get(env, "WANDA_NOMAD_TOKEN", "") do
+      "" -> {:error, "WANDA_NOMAD_TOKEN is not set"}
+      token -> {:ok, token}
+    end
+  end
+
+  # An absolute path apart from the tree.
+  defp outside(env, name, tree) do
+    with {:ok, path} <- path(env, name),
+         :ok <- apart(tree, path, name),
+         do: {:ok, path}
+  end
+
+  defp address(address) do
+    case URI.parse(address) do
+      %URI{scheme: "https", host: host, userinfo: nil, path: nil, query: nil, fragment: nil}
+      when host in @local ->
+        {:ok, address}
+
+      _other ->
+        {:error, "WANDA_NOMAD_ADDR must be an https address on 127.0.0.1 or ::1"}
+    end
+  end
+
+  defp kernel(kernel) when kernel in @kernels, do: {:ok, kernel}
+  defp kernel(_other), do: {:error, "WANDA_BRIDGE_KERNEL must be linux or asterinas"}
 
   # The tools can change what is in the tree, so nothing that governs them may be in it.
   defp apart(_tree, nil, _name), do: :ok

@@ -7,17 +7,19 @@ usage() {
   cat <<'HELP'
 Usage:
   sudo DIST/deploy/install.sh --domain NAME --tree DIR --access read|edit|work \
-       --allow-from NGINX_SITE [--user NAME] [--network] [--agree-tos --email ADDRESS]
+       --allow-from NGINX_SITE [--user NAME] [--kernel linux|asterinas] \
+       [--agree-tos --email ADDRESS]
   sudo DIST/deploy/install.sh --uninstall [--purge]
 
   --domain      the public name of the connector; its DNS must point here first
   --tree        the one directory that the tools work in. Only with --access read may it
                 overlap the checkout that the connector was built from
   --access      read: read and search. edit: also change files.
-                work: also run commands, without Wanda asking first
+                work: also run commands, without Wanda asking first; every tool then
+                runs in a guest without a network (deploy/guests/install.sh comes first)
   --allow-from  an nginx site of yours whose allow lines admit Claude's servers only
   --user        whose files the tools work on (default: the owner of --tree)
-  --network     let commands reach the network (default: they cannot)
+  --kernel      with --access work, the guest's kernel (default: linux)
   --agree-tos   with --email, only where certbot has no account yet: you accept
                 the terms of Let's Encrypt, and it may write to ADDRESS
   --purge       with --uninstall, also delete the sign-in secrets and the sessions
@@ -38,7 +40,7 @@ check_nginx() {
   systemctl reload nginx
 }
 
-domain="" tree="" access="" allow_from="" user="" network="no" uninstall="no" purge="no"
+domain="" tree="" access="" allow_from="" user="" kernel="linux" uninstall="no" purge="no"
 account=()
 while (($#)); do
   case "$1" in
@@ -47,7 +49,7 @@ while (($#)); do
   --access) access="${2:?}" && shift 2 ;;
   --allow-from) allow_from="${2:?}" && shift 2 ;;
   --user) user="${2:?}" && shift 2 ;;
-  --network) network="yes" && shift ;;
+  --kernel) kernel="${2:?}" && shift 2 ;;
   --agree-tos) account+=(--agree-tos) && shift ;;
   --email) account+=(--email "${2:?}") && shift 2 ;;
   --uninstall) uninstall="yes" && shift ;;
@@ -62,11 +64,19 @@ home=/opt/wanda-connector
 etc=/etc/wanda-connector
 units=/etc/systemd/system
 site=/etc/nginx/sites-available/wanda-connector
+guest="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/guest.sh"
+
+# Takes the connector's guest out, where an earlier install with --access work set one up.
+remove_guest() {
+  [[ ! -e /etc/nomad.d/wanda-connector.hcl && ! -e /etc/wanda-bridge/guests.env && ! -e /etc/wanda-bridge/tls ]] ||
+    "$guest" --remove
+}
 
 if [[ $uninstall == yes ]]; then
   systemctl disable --now wanda-connector.service wanda-bridge.socket wanda-bridge.service 2>/dev/null || true
   rm -f -- "$units/wanda-connector.service" "$units/wanda-bridge.service" "$units/wanda-bridge.socket" \
     /etc/nginx/sites-enabled/wanda-connector "$site"
+  remove_guest
   rm -rf -- "$home" /run/wanda-bridge
   systemctl daemon-reload
   nginx -t && systemctl reload nginx || echo "nginx was not reloaded: check it with nginx -t" >&2
@@ -85,6 +95,9 @@ dist="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 [[ -f $dist/wanda-bridge.tar.gz && -d $dist/app/node_modules ]] || die "run it from a folder that deploy/build.sh made"
 [[ $domain =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$ ]] || die "--domain is not a host name"
 [[ $access == read || $access == edit || $access == work ]] || die "--access must be read, edit or work"
+[[ $kernel == linux || $kernel == asterinas ]] || die "--kernel must be linux or asterinas"
+[[ $access != work || -f /etc/wanda/guest-image ]] ||
+  die "install Wanda's guests first: sudo deploy/guests/install.sh"
 [[ $tree == /* && -d $tree ]] || die "--tree must be a directory, given from /"
 tree="$(readlink -f "$tree")"
 [[ $tree =~ ^/[A-Za-z0-9_./-]+$ ]] || die "--tree may hold only letters, digits, _ . - and /"
@@ -159,9 +172,6 @@ for tool in node nginx certbot curl systemctl findmnt; do command -v "$tool" >/d
 version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 ((version >= 257)) || die "systemd $version is too old: 257 or later is needed"
 grep -qw avx2 /proc/cpuinfo || command -v qemu-x86_64 >/dev/null || die "qemu-x86_64 is needed on this processor"
-# A command runs as the bridge's user: unless the kernel stops it, it could take the bridge over.
-[[ $access != work ]] || grep -qx '[1-3]' /proc/sys/kernel/yama/ptrace_scope 2>/dev/null ||
-  die "--access work needs kernel.yama.ptrace_scope of 1 or more"
 node="$(command -v node)"
 [[ ! -f $etc/front.env ]] || grep -qx "PUBLIC_URL=https://$domain" "$etc/front.env" ||
   die "$etc/front.env is for another name; move it away first"
@@ -190,6 +200,7 @@ printf '%s\n' \
   "WANDA_BRIDGE_TREE=$tree" \
   "WANDA_BRIDGE_STATE=/var/lib/wanda-bridge/sessions" \
   "WANDA_BRIDGE_ACCESS=$access" >"$etc/bridge.env"
+[[ $access != work ]] || echo "WANDA_BRIDGE_KERNEL=$kernel" >>"$etc/bridge.env"
 # The owner's own rules for single tools, if there are any (connector/README.md). They are root's,
 # so that no tool can change what limits it.
 rules=/etc/wanda-bridge/policy.json
@@ -203,17 +214,29 @@ fresh="no"
 if [[ ! -f $etc/front.env ]]; then
   fresh="yes"
   (umask 077 && "$node" "$home/app/bin/setup.mjs" "https://$domain" "$etc/front.env")
+elif ! grep -q '^TASK_TOKEN=.' "$etc/front.env"; then
+  # An install from before the task inbox gains its token. printf is the shell's own, so the token
+  # is on no command line.
+  token="$(head -c 32 /dev/urandom | base64 | tr -d '=\n' | tr '+/' '-_')"
+  [[ -z $(tail -c 1 "$etc/front.env") ]] || echo >>"$etc/front.env"
+  printf 'TASK_TOKEN=%s\n' "$token" >>"$etc/front.env"
+  printf '\nSave this now. It is not shown again.\n\n  Task token:            %s\n\n' "$token"
 fi
 
-if [[ $access == read ]]; then
-  tree_access="BindReadOnlyPaths=$tree"
-else
+# In work access the guest writes the tree, not the bridge, which only has to reach Nomad.
+guests_line=""
+network_lines="PrivateNetwork=true"
+if [[ $access == edit ]]; then
   tree_access="BindPaths=$tree"
-fi
-if [[ $network == yes ]]; then
-  network_line="# Commands may reach the network (--network)."
 else
-  network_line="PrivateNetwork=true"
+  tree_access="BindReadOnlyPaths=$tree"
+fi
+if [[ $access == work ]]; then
+  "$guest" --tree "$tree" --user "$user" --kernel "$kernel"
+  guests_line="EnvironmentFile=/etc/wanda-bridge/guests.env"
+  network_lines=$'IPAddressDeny=any\nIPAddressAllow=localhost'
+else
+  remove_guest
 fi
 # The unit covers /home and /root itself; a home elsewhere is named.
 hidden=""
@@ -224,7 +247,8 @@ done
 unit="$(<"$dist/deploy/wanda-bridge.service")"
 unit="${unit//@USER@/$user}"
 unit="${unit//@TREE_ACCESS@/$tree_access}"
-unit="${unit//@NETWORK@/$network_line}"
+unit="${unit//@GUESTS@/$guests_line}"
+unit="${unit//@NETWORK@/$network_lines}"
 unit="${unit//@HOMES@/$hidden}"
 printf '%s\n' "$unit" >"$units/wanda-bridge.service"
 install -m 0644 "$dist/deploy/wanda-bridge.socket" "$units/wanda-bridge.socket"
@@ -283,3 +307,4 @@ if [[ $fresh == no ]]; then
 fi
 echo "Add it in Claude: Settings > Connectors > Add custom connector, with the URL and, under"
 echo "advanced settings, the OAuth client ID and secret."
+echo "Calls that your policy marks ask wait for you at https://$domain/approvals."

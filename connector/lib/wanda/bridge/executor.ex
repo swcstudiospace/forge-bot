@@ -8,50 +8,69 @@ defmodule Wanda.Bridge.Executor do
   shown that was cut off on the way. The output of a command is cut here, in its middle.
 
   Jobs belong to the bridge, not to one of its sessions, so that they can still be read and ended
-  after a session is left for a new one.
+  after a session is left for a new one. So does the guest: with `guests`, every call runs in the
+  one guest of the bridge, and a new session makes no other.
 
   Git runs commands that its own folder names, outside any fence, so `edit` and `write` change
   nothing in a `.git` folder and go through no link that could lead into one.
 
-  Its options are those of `Wanda.Executor.Guest`, and `tree`, the work tree.
+  A command or a wait gets no more time than its call has left, as a wait for the owner's approval
+  comes out of it.
+
+  Its options are those of `Wanda.Executor.Guest`, `tree`, the work tree, and `ends`, an `:atomics`
+  that holds when the running call's command must have ended, in monotonic milliseconds.
   """
 
   @behaviour Wanda.Executor
 
   alias Wanda.Executor.Guest, as: Tools
 
-  @jobs ~w(job_start job_poll job_wait job_kill)
   @owner "bridge"
   # The text that one result may hold, and what one stream of a command keeps.
   @max_text 65_536
   @max_stream 61_440
   @cut "\n[... cut ...]\n"
+  # The least time that a command or a wait is begun with.
+  @least_ms 1_000
 
   @impl true
   def context(call, messages, opts), do: Tools.context(call, messages, opts)
 
+  # Every call is made as the bridge's own, which is whose its jobs and its guest are.
   @impl true
-  def run(%{name: name} = call, emit, opts) when name in @jobs,
-    do: Tools.run(%{call | session: @owner}, emit, opts)
+  def run(call, emit, opts), do: owned(Map.put(call, :session, @owner), emit, opts)
 
-  def run(%{name: name, args: args} = call, emit, opts)
-      when name in ~w(read search list) and is_map(args),
-      do: fitted(call, emit, opts)
+  defp owned(%{name: name, args: args} = call, emit, opts)
+       when name in ~w(read search list) and is_map(args),
+       do: fitted(call, emit, opts)
 
-  def run(%{name: "shell"} = call, emit, opts) do
-    case Tools.run(call, emit, opts) do
-      {outcome, content} -> {outcome, cut(content)}
+  defp owned(%{name: name, args: args} = call, emit, opts)
+       when name in ~w(shell job_wait) and is_map(args) do
+    left = :atomics.get(Keyword.fetch!(opts, :ends), 1) - System.monotonic_time(:millisecond)
+
+    if left < @least_ms do
+      {:error, "not run: too little of the call's time was left for it"}
+    else
+      case Tools.run(%{call | args: within(args, left)}, emit, opts) do
+        {outcome, content} when name == "shell" -> {outcome, cut(content)}
+        result -> result
+      end
     end
   end
 
-  def run(%{name: name, args: %{"path" => path}} = call, emit, opts)
-      when name in ~w(edit write) and is_binary(path) do
+  defp owned(%{name: name, args: %{"path" => path}} = call, emit, opts)
+       when name in ~w(edit write) and is_binary(path) do
     if fenced?(Keyword.fetch!(opts, :tree), Path.split(path)),
       do: {:error, "a `.git` folder, and a path through a link, are not changed by this tool"},
       else: Tools.run(call, emit, opts)
   end
 
-  def run(call, emit, opts), do: Tools.run(call, emit, opts)
+  defp owned(call, emit, opts), do: Tools.run(call, emit, opts)
+
+  defp within(%{"timeout_ms" => timeout} = args, left) when is_integer(timeout),
+    do: %{args | "timeout_ms" => min(timeout, left)}
+
+  defp within(args, _left), do: args
 
   # A hard link needs no check: the guest writes a new file and renames it into place, which leaves
   # what the other name holds as it was.

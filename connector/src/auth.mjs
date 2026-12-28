@@ -37,8 +37,50 @@ const REACH = Object.freeze({
   work: 'read and change the files in its work tree and run commands there, without Wanda asking first',
 });
 
-const escapeHtml = (s) =>
+export const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// Compares two secrets without the time telling how much of them matched.
+export const sameSecret = (a, b) => crypto.timingSafeEqual(Buffer.from(sha256(a)), Buffer.from(sha256(b)));
+
+// Wrong tries by address: five within a quarter of an hour lock it for the rest of that time.
+export function addressLock(now, maxAddresses = MAX_TRACKED_ADDRESSES) {
+  const failures = new Map(); // address -> times of wrong tries
+  const recent = (times = []) => times.filter((at) => at > now() - 15 * 60_000);
+  return {
+    locked: (ip) => recent(failures.get(ip)).length >= 5,
+    fail(ip) {
+      failures.set(ip, [...recent(failures.get(ip)), now()]);
+      if (failures.size <= maxAddresses) return;
+      // Make room without ever forgetting an address that is locked out.
+      for (const [address, times] of failures) {
+        if (recent(times).length < 5 && address !== ip) failures.delete(address);
+      }
+    },
+    // Takes back the newest try of an address.
+    forgive: (ip) => failures.get(ip)?.pop(),
+  };
+}
+
+// A small HTML page of the owner's, with no scripts and nothing from elsewhere. `body` is HTML:
+// whatever in it came from outside must be escaped.
+export function page(res, status, body, { formAction = "'self'", title = 'Wanda sign-in' } = {}) {
+  res
+    .status(status)
+    .set({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
+    })
+    .send(
+      '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+        `<title>${title}</title><style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem}` +
+        'input{display:block;width:100%;padding:.6rem;margin:.3rem 0 1rem;font-size:1rem;box-sizing:border-box}' +
+        `button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}</style></head><body>${body}</body></html>`,
+    );
+}
 
 function loadState(file, passwordHash) {
   const empty = { owner: sha256(passwordHash), lastTotpStep: 0, access: {}, refresh: {}, used: {} };
@@ -67,12 +109,12 @@ function loadState(file, passwordHash) {
 }
 
 export function createAuth(config, options = {}) {
-  const { now = Date.now, log = console.log, maxAddresses = MAX_TRACKED_ADDRESSES, access = () => null } = options;
+  const { now = Date.now, log = console.log, maxAddresses, access = () => null } = options;
   fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   const file = path.join(config.stateDir, 'oauth-state.json');
   const state = loadState(file, config.passwordHash);
   const codes = new Map();
-  const failures = new Map(); // address -> times of wrong tries
+  const addresses = addressLock(now, maxAddresses);
   // Signs the sign-in form, so the server keeps nothing until the owner approves
   // and a flood of /authorize calls cannot push the owner's own request out.
   const formKey = crypto.randomBytes(32);
@@ -160,24 +202,6 @@ export function createAuth(config, options = {}) {
   }
 
   // ---------- sign-in page ----------
-  function page(res, status, body, formAction = "'self'") {
-    res
-      .status(status)
-      .set({
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer',
-        'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
-      })
-      .send(
-        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-          '<title>Wanda sign-in</title><style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem}' +
-          'input{display:block;width:100%;padding:.6rem;margin:.3rem 0 1rem;font-size:1rem;box-sizing:border-box}' +
-          `button{padding:.6rem 1.2rem;font-size:1rem;margin-right:.5rem}</style></head><body>${body}</body></html>`,
-      );
-  }
-
   function showForm(res, id, request, message = '') {
     const destination = new URL(request.redirectUri);
     // What is shown is what is granted: a bridge that allows more later needs a new sign-in.
@@ -192,27 +216,44 @@ export function createAuth(config, options = {}) {
         '<label>Owner password<input type="password" name="password" autocomplete="current-password" required autofocus></label>' +
         '<label>Authenticator code<input name="totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label>' +
         '<button name="action" value="approve">Approve</button><button name="action" value="deny" formnovalidate>Deny</button></form>',
-      `'self' ${destination.origin}`,
+      { formAction: `'self' ${destination.origin}` },
     );
   }
 
   // A shared limit on every failure would let a stranger lock the owner out, so
   // the shared one counts only tries with the right password. That caps guessing
   // the six-digit code from many addresses if the password ever leaks.
-  const recent = (times = []) => times.filter((at) => at > now() - 15 * 60_000);
-
   function lockedOut(ip) {
     codeFailures = codeFailures.filter((at) => at > now() - 60 * 60_000);
-    return codeFailures.length >= 10 || recent(failures.get(ip)).length >= 5;
+    return codeFailures.length >= 10 || addresses.locked(ip);
   }
 
-  function recordFailure(ip) {
-    failures.set(ip, [...recent(failures.get(ip)), now()]);
-    if (failures.size <= maxAddresses) return;
-    // Make room without ever forgetting an address that is locked out.
-    for (const [address, times] of failures) {
-      if (recent(times).length < 5 && address !== ip) failures.delete(address);
+  // The owner's password and authenticator code, for every page that asks for them. A code is
+  // good once, whichever page took it.
+  async function checkOwner(ip, password, totp) {
+    if (lockedOut(ip)) {
+      audit('locked out', ip);
+      return 'locked';
     }
+    // Counted before the slow password check, so parallel tries cannot all slip
+    // past the lock. A right answer takes its own count back.
+    addresses.fail(ip);
+    const passwordOk = await verifyPassword(String(password ?? ''), config.passwordHash);
+    // Checked again after the wait, so a parallel burst cannot pass the shared cap.
+    if (codeFailures.length >= 10) {
+      audit('locked out', ip);
+      return 'locked';
+    }
+    const step = verifyTotp(config.totpSecret, String(totp ?? ''), state.lastTotpStep, now());
+    if (!passwordOk || step === null) {
+      if (passwordOk) codeFailures.push(now());
+      audit('failed sign-in', ip);
+      return 'wrong';
+    }
+    addresses.forgive(ip);
+    state.lastTotpStep = step;
+    save();
+    return 'ok';
   }
 
   function redirectBack(res, redirectUri, params) {
@@ -232,28 +273,11 @@ export function createAuth(config, options = {}) {
     if (body.action === 'deny') {
       return redirectBack(res, request.redirectUri, { error: 'access_denied', state: request.state });
     }
-    if (lockedOut(req.ip)) {
-      audit('locked out', req.ip);
+    const result = await checkOwner(req.ip, body.password, body.totp);
+    if (result === 'locked') {
       return page(res, 429, '<h1>Too many attempts</h1><p>Wait, then start again from Claude.</p>');
     }
-    // Counted before the slow password check, so parallel tries cannot all slip
-    // past the lock. A right answer takes its own count back.
-    recordFailure(req.ip);
-    const passwordOk = await verifyPassword(String(body.password ?? ''), config.passwordHash);
-    // Checked again after the wait, so a parallel burst cannot pass the shared cap.
-    if (codeFailures.length >= 10) {
-      audit('locked out', req.ip);
-      return page(res, 429, '<h1>Too many attempts</h1><p>Wait, then start again from Claude.</p>');
-    }
-    const step = verifyTotp(config.totpSecret, String(body.totp ?? ''), state.lastTotpStep, now());
-    if (!passwordOk || step === null) {
-      if (passwordOk) codeFailures.push(now());
-      audit('failed sign-in', req.ip);
-      return showForm(res, id, request, 'That password or code was wrong.');
-    }
-    failures.get(req.ip)?.pop();
-    state.lastTotpStep = step;
-    save();
+    if (result === 'wrong') return showForm(res, id, request, 'That password or code was wrong.');
     const code = randomToken();
     codes.set(code, { ...request, expiresAt: now() + CODE_TTL });
     audit('approved sign-in', request.clientId);
@@ -350,5 +374,5 @@ export function createAuth(config, options = {}) {
     },
   };
 
-  return { provider, consentRouter };
+  return { provider, consentRouter, checkOwner };
 }

@@ -4,10 +4,18 @@
 // connection opens, and the line is opened again whenever it drops.
 import net from 'node:net';
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 export const MAX_FRAME = 8 * 1024 * 1024;
 const FIRST_DELAY_MS = 100;
 const LAST_DELAY_MS = 5000;
+
+// Whether every string in `value`, keys too, is well-formed Unicode. The bridge reads no other: a
+// frame with half a character would drop the line, and every call on it.
+function wellFormed(value) {
+  if (typeof value === 'string') return value.isWellFormed();
+  if (value === null || typeof value !== 'object') return true;
+  return Object.entries(value).every(([key, entry]) => key.isWellFormed() && wellFormed(entry));
+}
 
 export function encodeFrame(message) {
   const body = Buffer.from(JSON.stringify(message), 'utf8');
@@ -124,6 +132,9 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
 
   // Sends one request and waits for its answer. `signal` cancels a call that nobody waits for.
   async function request(message, signal, allowed) {
+    if (!wellFormed(message)) {
+      return { ok: false, status: 'invalid', content: 'the text holds half of a character (a lone surrogate)' };
+    }
     if (!(await ready()) || !socket) return unreachable();
     // No wait between this check and the write, so it holds for the bridge that gets the call.
     if (allowed && !allowed(hello.access)) {
@@ -161,7 +172,16 @@ export function createBridge({ socketPath, log = console.error, readyTimeoutMs =
     ready,
     access: () => hello?.access ?? null,
     tools: () => hello?.tools ?? [],
-    call: (name, args, signal, allowed) => request({ op: 'call', name, args }, signal, allowed),
+    // A call with a `callId` is answered once by it; with a `task`, it runs in that task's session.
+    call: (name, args, signal, allowed, { callId, task } = {}) =>
+      request({ op: 'call', name, args, call_id: callId, task }, signal, allowed),
     status: (signal) => request({ op: 'status' }, signal),
+    taskCreate: ({ title, instructions, source }) => request({ op: 'task_create', title, instructions, source }),
+    taskGet: (task) => request({ op: 'task_get', task }),
+    taskList: () => request({ op: 'task_list' }),
+    taskTake: (task) => request({ op: 'task_take', task }),
+    taskReport: (task, status, report) => request({ op: 'task_report', task, status, report }),
+    approvals: () => request({ op: 'approvals' }),
+    approve: (approval, allow) => request({ op: 'approve', approval, allow }),
   };
 }

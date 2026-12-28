@@ -2,9 +2,12 @@
 defmodule Wanda.BridgeReleaseTest do
   @moduledoc """
   The bridge as it is installed: unpacked from its release, started by its launcher and asked over
-  its socket.
+  its socket. Its `work` runs in a guest of a stand-in Nomad, whose attachment runs the release's
+  executor on the test's tree.
   """
   use ExUnit.Case, async: false
+
+  alias Wanda.FakeNomad
 
   @moduletag timeout: 280_000
 
@@ -24,17 +27,46 @@ defmodule Wanda.BridgeReleaseTest do
     {_, 0} = System.cmd(Path.join(otp, "Install"), ["-minimal", otp], cd: otp)
     File.write!(Path.join(tree, "a"), "one\n")
 
-    %{release: release, tree: tree, short: short, socket: Path.join(short, "bridge.sock")}
+    nomad = Path.join(base, "nomad")
+    File.mkdir_p!(nomad)
+    token = "secret-#{System.unique_integer([:positive])}"
+
+    {address, _state, tls} =
+      FakeNomad.start(nomad, token,
+        namespace: "wanda-connector",
+        job: "wanda-connector",
+        tls: true
+      )
+
+    executor = Path.join(release, "guest/wanda-executor")
+
+    guest = %{
+      "WANDA_NOMAD_ADDR" => address,
+      "WANDA_NOMAD_TOKEN" => token,
+      "WANDA_NOMAD_CACERT" => tls.cacert,
+      "WANDA_NOMAD_CLIENT_CERT" => tls.cert,
+      "WANDA_NOMAD_CLIENT_KEY" => tls.key,
+      "WANDA_BRIDGE_NOMAD" => FakeNomad.cli(nomad, executor, root: tree)
+    }
+
+    %{
+      release: release,
+      tree: tree,
+      short: short,
+      socket: Path.join(short, "bridge.sock"),
+      guest: guest
+    }
   end
 
-  defp launch(context, access) do
-    env = %{
-      "WANDA_BRIDGE_TREE" => context.tree,
-      "WANDA_BRIDGE_STATE" => Path.join(context.short, "state"),
-      "WANDA_BRIDGE_SOCKET" => context.socket,
-      "WANDA_BRIDGE_ACCESS" => access,
-      "HOME" => context.short
-    }
+  defp launch(context, access, guest) do
+    env =
+      Map.merge(guest, %{
+        "WANDA_BRIDGE_TREE" => context.tree,
+        "WANDA_BRIDGE_STATE" => Path.join(context.short, "state"),
+        "WANDA_BRIDGE_SOCKET" => context.socket,
+        "WANDA_BRIDGE_ACCESS" => access,
+        "HOME" => context.short
+      })
 
     port =
       Port.open({:spawn_executable, Path.join(context.release, "bin/wanda-bridge")}, [
@@ -71,10 +103,10 @@ defmodule Wanda.BridgeReleaseTest do
   end
 
   test "it says what it has, runs calls, and takes a cancel", context do
-    launch(context, "work")
+    launch(context, "work", context.guest)
     socket = connect(context.socket)
 
-    assert %{"type" => "ready", "v" => 1, "access" => "work", "tools" => tools} = answer(socket)
+    assert %{"type" => "ready", "v" => 2, "access" => "work", "tools" => tools} = answer(socket)
     assert %{"name" => "read", "class" => "read", "parameters" => %{}} = hd(tools)
     assert File.stat!(context.socket).mode |> Bitwise.band(0o777) == 0o660
 
@@ -104,7 +136,7 @@ defmodule Wanda.BridgeReleaseTest do
   end
 
   test "a connection that closes takes its calls with it", context do
-    launch(context, "work")
+    launch(context, "work", context.guest)
     first = connect(context.socket)
     assert %{"type" => "ready"} = answer(first)
 
@@ -120,13 +152,38 @@ defmodule Wanda.BridgeReleaseTest do
     assert %{"ok" => true, "content" => %{"stdout" => "back\n"}} = answer(second)
   end
 
+  test "a call with a call id outlives its connection, and runs once", context do
+    launch(context, "work", context.guest)
+    first = connect(context.socket)
+    assert %{"type" => "ready"} = answer(first)
+
+    command =
+      "echo run >> runs; echo $$ > pid; while [ ! -e go ]; do sleep 0.05; done; echo done"
+
+    call = %{id: 1, op: "call", name: "shell", args: %{command: command}, call_id: "dropped-1"}
+    ask(first, call)
+    wait_for(Path.join(context.tree, "pid"))
+    :ok = :gen_tcp.close(first)
+
+    second = connect(context.socket)
+    assert %{"type" => "ready"} = answer(second)
+    ask(second, call)
+    ask(second, %{id: 2, op: "status"})
+    assert %{"id" => 2, "content" => %{"running" => "shell"}} = answer(second)
+    File.write!(Path.join(context.tree, "go"), "")
+
+    assert %{"id" => 1, "ok" => true, "content" => %{"stdout" => "done\n"}} = answer(second)
+    assert File.read!(Path.join(context.tree, "runs")) == "run\n"
+  end
+
   test "a bridge that was killed starts again, and does not run its call again", context do
-    first = launch(context, "work")
+    first = launch(context, "work", context.guest)
     socket = connect(context.socket)
     assert %{"type" => "ready"} = answer(socket)
 
     command = "echo run >> runs; echo $$ > pid; sleep 60"
-    ask(socket, %{id: 1, op: "call", name: "shell", args: %{command: command}})
+    call = %{id: 1, op: "call", name: "shell", args: %{command: command}, call_id: "killed-1"}
+    ask(socket, call)
     shell = Path.join(context.tree, "pid") |> wait_for() |> String.trim()
     {_, 0} = System.cmd("kill", ["-KILL", "#{first.pid}"])
     %{port: port} = first
@@ -134,17 +191,30 @@ defmodule Wanda.BridgeReleaseTest do
     wait_until(fn -> not alive?(shell) end)
 
     # The socket that the killed bridge left behind is taken over.
-    launch(context, "work")
+    launch(context, "work", context.guest)
     socket = connect(context.socket)
     assert %{"type" => "ready"} = answer(socket)
-    ask(socket, %{id: 1, op: "call", name: "shell", args: %{command: "cat runs"}})
-    assert %{"ok" => true, "content" => %{"stdout" => "run\n"}} = answer(socket)
+    # Sent again, it says that it was interrupted.
+    ask(socket, call)
+    assert %{"id" => 1, "ok" => false, "status" => status} = answer(socket)
+    assert status in ["may_have_had_effects", "unknown"]
+
+    ask(socket, %{id: 2, op: "call", name: "shell", args: %{command: "cat runs"}})
+    assert %{"id" => 2, "ok" => true, "content" => %{"stdout" => "run\n"}} = answer(socket)
   end
 
   test "it does not start on settings that it cannot trust", context do
-    %{port: port} = launch(context, "everything")
+    %{port: port} = launch(context, "everything", context.guest)
     assert_receive {^port, {:data, message}}, 60_000
     assert message =~ "WANDA_BRIDGE_ACCESS"
+    assert_receive {^port, {:exit_status, 1}}, 60_000
+    refute File.exists?(context.socket)
+  end
+
+  test "work does not start without the settings of its guest", context do
+    %{port: port} = launch(context, "work", %{})
+    assert_receive {^port, {:data, message}}, 60_000
+    assert message =~ "WANDA_NOMAD_TOKEN is not set"
     assert_receive {^port, {:exit_status, 1}}, 60_000
     refute File.exists?(context.socket)
   end

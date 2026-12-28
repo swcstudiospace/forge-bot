@@ -7,125 +7,7 @@ defmodule Wanda.GuestsTest do
   use ExUnit.Case, async: true
 
   alias Wanda.Executor.Guest, as: Tools
-  alias Wanda.{Guests, Nomad}
-
-  defmodule FakeNomad do
-    @moduledoc false
-    def start(dir, token) do
-      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-      {:ok, port} = :inet.port(listen)
-      {:ok, state} = Agent.start_link(fn -> %{jobs: [], dispatched: []} end)
-      server = %{listen: listen, state: state, dir: dir, token: token}
-      spawn_link(fn -> accept(server) end)
-      {"http://127.0.0.1:#{port}", state}
-    end
-
-    defp accept(server) do
-      case :gen_tcp.accept(server.listen) do
-        {:ok, socket} ->
-          serve(socket, server)
-          accept(server)
-
-        {:error, :closed} ->
-          :ok
-      end
-    end
-
-    defp serve(socket, server) do
-      :ok = :inet.setopts(socket, packet: :http_bin)
-      {:ok, {:http_request, method, {:abs_path, path}, _}} = :gen_tcp.recv(socket, 0, 5_000)
-      headers = headers(socket, %{})
-      :ok = :inet.setopts(socket, packet: :raw)
-
-      body =
-        case String.to_integer(Map.get(headers, "content-length", "0")) do
-          0 -> ""
-          length -> elem(:gen_tcp.recv(socket, length, 5_000), 1)
-        end
-
-      %URI{path: path, query: query} = URI.parse(path)
-
-      {status, answer} =
-        if headers["x-nomad-token"] == server.token,
-          do:
-            route(
-              method,
-              String.split(path, "/", trim: true),
-              URI.decode_query(query),
-              body,
-              server
-            ),
-          else: {403, "Permission denied"}
-
-      text = if status == 200, do: JSON.encode!(answer), else: answer
-
-      :gen_tcp.send(socket, [
-        "HTTP/1.1 #{status} x\r\ncontent-length: #{byte_size(text)}\r\n",
-        "content-type: application/json\r\nconnection: close\r\n\r\n",
-        text
-      ])
-
-      :gen_tcp.close(socket)
-    end
-
-    defp headers(socket, seen) do
-      case :gen_tcp.recv(socket, 0, 5_000) do
-        {:ok, {:http_header, _, name, _, value}} ->
-          headers(socket, Map.put(seen, String.downcase(to_string(name)), value))
-
-        {:ok, :http_eoh} ->
-          seen
-      end
-    end
-
-    # A namespace whose every answer has a shape that no call expects.
-    defp route(_, _, %{"namespace" => "odd"}, _, _), do: {200, %{}}
-
-    defp route(:GET, ["v1", "jobs"], %{"namespace" => "wanda", "prefix" => prefix}, _, server) do
-      jobs = Agent.get(server.state, & &1.jobs)
-
-      {200,
-       for {job, at} <- Enum.with_index(jobs), String.starts_with?(job.id, prefix) do
-         %{"ID" => job.id, "Status" => "running", "SubmitTime" => at}
-       end}
-    end
-
-    defp route(:GET, ["v1", "job", id, "allocations"], _, _, server) do
-      job =
-        Agent.get(server.state, fn s -> Enum.find(s.jobs, &(&1.id == URI.decode_www_form(id))) end)
-
-      ended = File.exists?(Path.join(server.dir, job.allocation <> ".ended"))
-      client = if ended, do: "complete", else: "running"
-
-      {200,
-       [
-         %{
-           "ID" => job.allocation,
-           "ClientStatus" => client,
-           "DesiredStatus" => "run",
-           "TaskStates" => %{"guest" => %{"State" => if(ended, do: "dead", else: "running")}}
-         }
-       ]}
-    end
-
-    defp route(:POST, ["v1", "job", "wanda-guest", "dispatch"], query, body, server) do
-      %{"Meta" => meta, "IdPrefixTemplate" => key} = JSON.decode!(body)
-      allocation = "alloc-#{System.unique_integer([:positive])}"
-      id = "wanda-guest/dispatch-#{key}-#{allocation}"
-      File.mkdir_p!(Path.join(server.dir, allocation))
-      sent = %{meta: meta, once: query["idempotency_token"]}
-
-      # A fake guest: guests_live_test.exs runs the real executor, process list and wipe.
-      Agent.update(server.state, &record(&1, %{id: id, allocation: allocation}, sent))
-
-      {200, %{"DispatchedJobID" => id}}
-    end
-
-    defp route(_, _, _, _, _), do: {404, "no such path"}
-
-    defp record(state, job, sent),
-      do: %{state | jobs: state.jobs ++ [job], dispatched: state.dispatched ++ [sent]}
-  end
+  alias Wanda.{FakeNomad, Guests, Nomad}
 
   setup context do
     base =
@@ -138,31 +20,16 @@ defmodule Wanda.GuestsTest do
     on_exit(fn -> File.rm_rf!(base) end)
     token = "secret-#{System.unique_integer([:positive])}"
     {address, nomad} = FakeNomad.start(base, token)
-    cli = Path.join(base, "nomad")
-
-    File.write!(cli, """
-    #!/bin/sh
-    export PATH=/usr/bin:/bin
-    echo "$NOMAD_ADDR $NOMAD_TOKEN $*" >> '#{base}/calls'
-    while [ "$1" != wanda-executor ]; do allocation=$1; shift; done
-    [ ! -e '#{base}'/"$allocation".ended ] || exit 1
-    case " $* " in
-    *" --end "*) : > '#{base}'/"$allocation".ended; exit 137 ;;
-    *" --wipe "*) exec find '#{base}'/"$allocation" -mindepth 1 -delete ;;
-    esac
-    [ ! -e '#{base}/mute' ] || exit 1
-    exec '#{Path.expand("guest/wanda-executor")}' --token-frame --root '#{base}'/"$allocation"
-    """)
-
-    File.chmod!(cli, 0o700)
+    cli = FakeNomad.cli(base, Path.expand("guest/wanda-executor"))
     name = Module.concat(__MODULE__, "Pool#{System.unique_integer([:positive])}")
 
-    options = [
-      name: name,
-      kernel: context[:kernel] || "asterinas",
-      cli: cli,
-      nomad: [address: address, token: token, plaintext: true]
-    ]
+    options =
+      [
+        name: name,
+        kernel: context[:kernel] || "asterinas",
+        cli: cli,
+        nomad: [address: address, token: token, plaintext: true]
+      ] ++ Enum.to_list(Map.take(context, [:work]))
 
     start_supervised!({Guests, options}, id: :pool)
     %{base: base, token: token, nomad: nomad, pool: name, options: options, address: address}
@@ -213,6 +80,17 @@ defmodule Wanda.GuestsTest do
   test "the guest kernel is what the pool is configured with", context do
     shell(context, "a", "true")
     assert [%{meta: %{"kernel" => "linux"}}] = dispatched(context)
+  end
+
+  @tag work: "/work"
+  test "a work tree elsewhere is what is attached to, and a discard leaves it alone", context do
+    shell(context, "a", "echo gone > gone.txt")
+    assert calls(context) =~ "wanda-executor --token-frame --sole --root /work\n"
+    [tree] = Path.wildcard(Path.join(context.base, "alloc-*/"))
+    assert Guests.discard(context.pool, "a") == :ok
+    assert File.ls!(tree) == []
+    assert calls(context) =~ "wanda-executor --sole --wipe --root /alloc/data\n"
+    refute calls(context) =~ "--wipe --root /work"
   end
 
   test "a guest outlives the pool that attached to it", context do

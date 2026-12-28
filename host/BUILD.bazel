@@ -8,6 +8,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# A Nomad that stands in, for the tests of what runs guests.
+filegroup(
+    name = "fake_nomad",
+    srcs = ["test/support/fake_nomad.ex"],
+    visibility = ["//connector:__pkg__"],
+)
+
 credo_test(
     name = "credo_test",
     size = "small",
@@ -39,7 +46,10 @@ elixir_test(
 elixir_test(
     name = "guests_test",
     size = "small",
-    srcs = [":lib"],
+    srcs = [
+        ":fake_nomad",
+        ":lib",
+    ],
     data = ["//guest:wanda-executor"],
     tests = ["test/guests_test.exs"],
 )
@@ -104,6 +114,7 @@ elixir_test(
     size = "small",
     data = glob([
         "lib/**/*.ex",
+        "test/**/*.ex",
         "test/**/*.exs",
     ]),
     tests = ["//toolchain:format_check.exs"],
