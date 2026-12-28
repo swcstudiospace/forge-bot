@@ -1,0 +1,33 @@
+# SPEC 9: the plan for a context that outgrows its window, from kinds and sizes alone. It is not an
+# event of the turn: it is answered in any state and changes nothing in one.
+{"in":{"type":"open","body":{"tools":[],"max_model_calls":1}}}
+# Under four fifths of the window, and at it, nothing is done.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":1000,"overflow":false,"messages":[["u",100],["a",40],["t",900]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[],"trim":[],"cut":[],"budget":0}}}
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":1000,"overflow":false,"messages":[["u",7000]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[],"trim":[],"cut":[],"budget":0}}}
+# An old result is dropped, and that reaches half the window: the newer one stays.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":500,"overflow":false,"messages":[["u",100],["a",40],["t",4000],["a",40],["t",3000],["a",40],["t",1000]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[2],"trim":[],"cut":[],"budget":0}}}
+# A useless result goes before an older one.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":0,"overflow":false,"messages":[["u",100],["a",40],["t",2000],["a",40],["x",4000],["a",40],["t",2000],["a",40],["t",200]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[4],"trim":[],"cut":[],"budget":0}}}
+# Trimming the replies is not enough: the middle rounds are cut, never the first or the newest.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":500,"overflow":false,"messages":[["u",100],["a",600],["t",60],["a",2000],["t",100],["u",3000],["a",400],["u",2000],["a",100]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[],"trim":[1],"cut":[3,7],"budget":1000}}}
+# The model refused the context: old results go and the newest round is trimmed, whatever the size.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":500,"overflow":true,"messages":[["u",100],["a",700],["t",5000]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[],"trim":[1,2],"cut":[],"budget":0}}}
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":500,"overflow":true,"messages":[["u",100],["a",40],["t",300],["a",40],["t",2000]]}}}
+{"out":{"type":"compact.planned","body":{"drop":[2],"trim":[4],"cut":[],"budget":0}}}
+# A body that does not fit is refused.
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":0,"messages":[]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"compact.plan","body":{"window":0,"prefix":0,"overflow":false,"messages":[]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":0,"overflow":false,"messages":[["q",1]]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"compact.plan","body":{"window":10000,"prefix":0,"overflow":false,"messages":[["u",1,2]]}}}
+{"out":{"type":"error","body":{"reason":"invalid_event"}}}
+{"in":{"type":"cancel","body":{}}}
+{"out":{"type":"turn.end","body":{"reason":"interrupted","completed":false,"unadmitted":[]}}}

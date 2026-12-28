@@ -11,12 +11,22 @@ defmodule Wanda.Provider do
 
   @doc """
   Asks for a reply to the context. It runs in a process of its own and calls `emit` with each delta
-  as it arrives. `nudge` says that the last reply was empty.
+  as it arrives. `nudge` says that the last reply was empty. `{:error, :context_overflow}` says
+  that the context does not fit the model: a host with a `window` compacts it and asks once more.
   """
   @callback reply(
               context :: [map()],
               nudge :: boolean(),
               emit :: (term() -> :ok),
               opts :: term()
-            ) :: {:ok, reply()} | {:error, String.t()}
+            ) :: {:ok, reply()} | {:error, :context_overflow | String.t()}
+
+  @doc """
+  Sums up the messages that compaction takes out of the context, in at most `max_bytes` bytes.
+  Without it, or when it fails, the host writes a note of its own.
+  """
+  @callback summarise(messages :: [map()], max_bytes :: pos_integer(), opts :: term()) ::
+              {:ok, String.t()} | {:error, String.t()}
+
+  @optional_callbacks summarise: 3
 end

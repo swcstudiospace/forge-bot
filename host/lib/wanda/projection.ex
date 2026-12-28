@@ -7,19 +7,22 @@ defmodule Wanda.Projection do
   them at boot and a test see the same state.
   """
 
+  alias Wanda.Compaction
   alias Wanda.Journal
 
   require Logger
 
   # The kinds of entry that this version reads.
   @kinds ~w(accepted turn_started input assistant started outcome result note turn_ended busy rest
-            stable gave_up revived mode suspended resumed)
+            stable gave_up revived mode suspended resumed prefix notice compacted)
 
   defstruct queue: [],
             turn: nil,
             turns: 0,
             admitted: MapSet.new(),
             messages: [],
+            prefix: nil,
+            announced: nil,
             held: false,
             mode: "work",
             suspended: false,
@@ -42,12 +45,17 @@ defmodule Wanda.Projection do
           outcomes: %{optional(String.t()) => {boolean(), term()}}
         }
 
+  @typedoc "The system prompt and the tool definitions, as the journal holds them."
+  @type definitions :: %{required(String.t()) => term()}
+
   @type t :: %__MODULE__{
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
           admitted: MapSet.t(String.t()),
           messages: [map()],
+          prefix: definitions() | nil,
+          announced: definitions() | nil,
           held: boolean(),
           mode: String.t(),
           suspended: boolean(),
@@ -86,9 +94,14 @@ defmodule Wanda.Projection do
   def on_result?(%__MODULE__{turn: %{last: :result}}), do: true
   def on_result?(%__MODULE__{}), do: false
 
-  @doc "The model's context, oldest first."
+  @doc "The model's context, oldest first, led by the system row once there is a frozen prefix."
   @spec context(t()) :: [map()]
-  def context(%__MODULE__{messages: messages}), do: Enum.reverse(messages)
+  def context(%__MODULE__{prefix: nil, messages: messages}), do: Enum.reverse(messages)
+
+  def context(%__MODULE__{prefix: %{"system" => system, "tools" => tools}, messages: messages}) do
+    row = %{"role" => "system", "content" => system, "tools" => tools}
+    [row | Enum.reverse(messages)]
+  end
 
   @doc "Whether the journal holds work that a session would take up now."
   @spec pending?(t()) :: boolean()
@@ -249,6 +262,19 @@ defmodule Wanda.Projection do
 
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
+
+  defp entry(state, %{"kind" => "prefix", "system" => system, "tools" => tools}),
+    do: %{state | prefix: %{"system" => system, "tools" => tools}}
+
+  defp entry(state, %{"kind" => "notice", "content" => content} = row) do
+    %{"system" => system, "tools" => tools} = row
+    message = %{"role" => "notice", "content" => content}
+    announced = %{"system" => system, "tools" => tools}
+    %{state | messages: [message | state.messages], announced: announced}
+  end
+
+  defp entry(state, %{"kind" => "compacted"} = row),
+    do: %{state | messages: Compaction.rewrite(state.messages, row)}
 
   # A kind that this version does not know, such as one a newer host wrote before it was rolled
   # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.

@@ -137,7 +137,7 @@ defmodule Wanda.ProjectionTest do
 
   test "a kind that this version does not know changes nothing" do
     entries = turn([admitted("u1")])
-    newer = entries ++ [%{"kind" => "compacted", "upto" => 3}]
+    newer = entries ++ [%{"kind" => "from_a_newer_host", "upto" => 3}]
     commits = [%{seq: 0, at: 1, entries: newer}]
 
     assert Projection.load(commits) == {:ok, state(entries)}
@@ -175,6 +175,53 @@ defmodule Wanda.ProjectionTest do
     ]
 
     assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
+  end
+
+  test "a frozen prefix leads the context as its system row" do
+    tools = [%{"name" => "write"}]
+    prefix = %{"kind" => "prefix", "system" => "be brief", "tools" => tools}
+    state = state(turn([prefix, admitted("u1")]))
+
+    assert state.prefix == %{"system" => "be brief", "tools" => tools}
+
+    assert [
+             %{"role" => "system", "content" => "be brief", "tools" => ^tools},
+             %{"role" => "user"}
+           ] = Projection.context(state)
+  end
+
+  test "a notice joins the context and leaves the prefix as it was" do
+    prefix = %{"kind" => "prefix", "system" => "old", "tools" => []}
+    notice = %{"kind" => "notice", "content" => "changed", "system" => "new", "tools" => []}
+    state = state(turn([prefix, notice, admitted("u1")]))
+
+    assert state.prefix["system"] == "old"
+    assert state.announced == %{"system" => "new", "tools" => []}
+
+    assert [%{"content" => "old"}, %{"role" => "notice", "content" => "changed"}, _user] =
+             Projection.context(state)
+  end
+
+  test "a compaction is applied again when the journal is read again" do
+    before = turn([admitted("u1"), assistant([call("a")]), result("a", "ok")])
+    cut = %{"kind" => "compacted", "cut" => [1, 3], "summary" => "wrote", "by" => "model"}
+
+    commits = [%{seq: 0, at: 1, entries: before}, %{seq: 1, at: 1, entries: [cut]}]
+    assert {:ok, loaded} = Projection.load(commits)
+
+    assert [%{"role" => "user"}, %{"role" => "summary", "content" => "wrote"}] =
+             Projection.context(loaded)
+  end
+
+  @tag :capture_log
+  test "a compaction outside the context is corrupt" do
+    for compacted <- [
+          %{"kind" => "compacted", "drop" => [1], "trim" => []},
+          %{"kind" => "compacted", "cut" => [0, 2], "summary" => "s", "by" => "fallback"}
+        ] do
+      entries = turn([admitted("u1"), compacted])
+      assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
+    end
   end
 
   test "the mode and a resume hold as they were journalled" do

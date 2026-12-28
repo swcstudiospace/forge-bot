@@ -9,6 +9,10 @@ defmodule Wanda.Host.Config do
   defstruct @enforce_keys ++
               [
                 work_tree: nil,
+                system: "",
+                window: nil,
+                # The system prompt and the tool definitions as the journal holds them.
+                definitions: nil,
                 tools: [],
                 ends_turn: MapSet.new(),
                 max_model_calls: 50,
@@ -52,6 +56,9 @@ defmodule Wanda.Host.Config do
           events: atom(),
           sessions: atom() | pid(),
           work_tree: Path.t() | nil,
+          system: String.t(),
+          window: pos_integer() | nil,
+          definitions: %{required(String.t()) => term()} | nil,
           tools: [map()],
           ends_turn: MapSet.t(String.t()),
           max_model_calls: pos_integer(),

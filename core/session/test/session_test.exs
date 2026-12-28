@@ -295,15 +295,20 @@ defmodule Wanda.SessionTest do
     assert [%{"content" => "written"}] = of_kind(context, "outcome")
     {:ok, state} = Host.status(host, @session)
 
-    assert [%{"content" => "do u1"}, _reply, %{"content" => "written"}, _answer] =
-             Wanda.Projection.context(state)
+    assert [
+             %{"role" => "system"},
+             %{"content" => "do u1"},
+             _reply,
+             %{"content" => "written"},
+             _answer
+           ] = Wanda.Projection.context(state)
 
     # The session comes to rest just after its turn has ended.
     eventually(fn -> of_kind(context, "rest") != [] end)
 
     assert Enum.map(entries(context), & &1["kind"]) ==
-             ~w(accepted busy turn_started input assistant started outcome result assistant
-                turn_ended rest)
+             ~w(accepted busy turn_started prefix input assistant started outcome result
+                assistant turn_ended rest)
 
     assert_sound(context)
   end
@@ -394,7 +399,8 @@ defmodule Wanda.SessionTest do
     {host, _pid} = host(context, provider: {Provider, report: self()})
 
     assert_receive {:asked, _task, first}, 30_000
-    assert Enum.map(first, & &1["id"]) == ["u1", "s1"]
+    assert [%{"role" => "system"} | messages] = first
+    assert Enum.map(messages, & &1["id"]) == ["u1", "s1"]
     settled(host)
 
     assert Enum.map(of_kind(context, "input"), & &1["id"]) == ["u1", "s1", "f1"]

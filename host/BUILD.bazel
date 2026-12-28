@@ -29,6 +29,13 @@ elixir_test(
 )
 
 elixir_test(
+    name = "compaction_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/compaction_test.exs"],
+)
+
+elixir_test(
     name = "core_port_test",
     size = "small",
     srcs = [":lib"],
@@ -65,6 +72,13 @@ elixir_test(
         "no-sandbox",
     ],
     tests = ["test/guests_live_test.exs"],
+)
+
+elixir_test(
+    name = "history_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/history_test.exs"],
 )
 
 elixir_test(

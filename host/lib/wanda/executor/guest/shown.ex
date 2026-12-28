@@ -5,7 +5,10 @@ defmodule Wanda.Executor.Guest.Shown do
   is the same after a restart, and what leaves the context is no longer counted as shown.
 
   Only the results of the file tools say what was shown, and only results that came before the
-  reply that makes a call: a model cannot have read what it asked for in the same breath.
+  reply that makes a call: a model cannot have read what it asked for in the same breath. A summary
+  that replaced earlier rounds shows no file, and keeps where the output of each job was read to.
+  A result without a listing of lines shows them only in its call's arguments, so once those are
+  trimmed it shows nothing.
   """
 
   @typedoc "One version of a file: its full hash and the runs of its lines that were shown."
@@ -42,7 +45,14 @@ defmodule Wanda.Executor.Guest.Shown do
 
     context
     |> before_last_reply()
-    |> Enum.flat_map(&files/1)
+    |> Enum.flat_map_reduce(MapSet.new(), fn
+      %{"role" => "assistant", "calls" => calls}, _trimmed ->
+        {[], MapSet.new(for %{"id" => id, "args" => %{"trimmed" => _}} <- calls, do: id)}
+
+      message, trimmed ->
+        {files(message, trimmed), trimmed}
+    end)
+    |> elem(0)
     |> Enum.filter(&match?(%{"path" => ^wanted}, &1))
     |> Enum.reduce(%{}, &add/2)
   end
@@ -74,6 +84,16 @@ defmodule Wanda.Executor.Guest.Shown do
        when name in ["job_poll", "job_wait"] and is_integer(stdout) and is_integer(stderr),
        do: %{stdout: stdout, stderr: stderr}
 
+  defp given(%{"role" => "summary", "jobs" => jobs}, job) do
+    case jobs do
+      %{^job => %{"stdout_next" => stdout, "stderr_next" => stderr}} ->
+        %{stdout: stdout, stderr: stderr}
+
+      _none ->
+        nil
+    end
+  end
+
   defp given(_message, _job), do: nil
 
   defp repeat?(newest, job, id) do
@@ -93,26 +113,36 @@ defmodule Wanda.Executor.Guest.Shown do
 
   defp reads?(_call, _job), do: false
 
-  # Newest first: what is read from it does not depend on the order.
+  # Oldest first, so that a result follows the reply that made its call.
   defp before_last_reply(context) do
     context
     |> Enum.reverse()
     |> Enum.drop_while(&(&1["role"] != "assistant"))
     |> Enum.drop(1)
+    |> Enum.reverse()
   end
 
-  defp files(%{"role" => "tool", "status" => "ok", "name" => name, "content" => content})
-       when name in ["read", "edit", "write"] and is_map(content),
-       do: [content]
+  defp files(
+         %{"role" => "tool", "status" => "ok", "name" => name, "content" => content} = message,
+         trimmed
+       )
+       when name in ["read", "edit", "write"] and is_map(content) do
+    if not is_map_key(content, "content") and MapSet.member?(trimmed, message["id"]),
+      do: [],
+      else: [content]
+  end
 
-  defp files(%{"role" => "tool", "status" => "ok", "name" => "search", "content" => content}) do
+  defp files(
+         %{"role" => "tool", "status" => "ok", "name" => "search", "content" => content},
+         _trimmed
+       ) do
     case content do
       %{"files" => files} when is_list(files) -> files
       _none -> []
     end
   end
 
-  defp files(_message), do: []
+  defp files(_message, _trimmed), do: []
 
   defp add(%{"tag" => tag, "hash" => hash, "shown" => shown}, versions)
        when is_binary(tag) and is_binary(hash) and is_list(shown) do

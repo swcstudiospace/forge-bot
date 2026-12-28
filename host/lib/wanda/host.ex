@@ -8,8 +8,13 @@ defmodule Wanda.Host do
   `questioner`, `policy` and `hooks` (each `{module, opts}`), `hook_points`, `work_tree`, and the
   limits below with their defaults. `name`, `root`, `core`, `provider` and `executor` are required,
   and an option that is not named here is refused. `max_journal_bytes` bounds what one session
-  keeps. Without an approver every call that asks is refused, without a questioner no question is
-  answered, and without a policy each tool keeps the decision that it declares.
+  keeps. `system` is the system prompt (default empty). `window` is the model's context window in
+  tokens, 1,000 to 100,000,000: with one, a context is compacted to fit it and `Wanda.History`'s
+  `history_search` is added to the tools. Without one (the default) nothing is compacted. The name
+  `history_search` is reserved: a declared tool of that name may differ from
+  `Wanda.History.declaration/0` only in its `decision`. Without an approver every call that asks is
+  refused, without a questioner no question is answered, and without a policy each tool keeps the
+  decision that it declares.
 
   `timeouts` bounds, in milliseconds or `:infinity`, each task of a turn: `model` (10 minutes),
   `tool` (30 minutes), `hook` (1 minute), `approval` and `question` (24 hours).
@@ -24,13 +29,13 @@ defmodule Wanda.Host do
 
   import Bitwise, only: [band: 2]
 
+  alias Wanda.{History, Journal, Projection, Recovery, Warden}
   alias Wanda.Host.Config
-  alias Wanda.{Journal, Projection, Recovery, Warden}
 
   @required [:name, :root, :core, :provider, :executor]
   # Every field of the config but those that the host works out itself.
   @options Map.keys(Config.__struct__()) --
-             [:__struct__, :registry, :events, :sessions, :ends_turn]
+             [:__struct__, :registry, :events, :sessions, :ends_turn, :definitions]
   @classes ~w(read write execute external)
   @decisions ~w(allow ask deny)
 
@@ -245,7 +250,9 @@ defmodule Wanda.Host do
       sessions: Module.concat(name, Sessions)
     }
 
-    config = struct!(Config, Map.merge(given, own))
+    config = with_history(struct!(Config, Map.merge(given, own)))
+    check_system(config.system)
+    check_window(config.window)
     check_core(config.core)
     check_tools(config.tools)
     check_work_tree(given)
@@ -255,8 +262,37 @@ defmodule Wanda.Host do
     ends_turn =
       for %{"ends_turn" => true, "name" => tool} <- config.tools, into: MapSet.new(), do: tool
 
-    %{config | ends_turn: ends_turn, timeouts: timeouts(config.timeouts)}
+    %{
+      config
+      | ends_turn: ends_turn,
+        timeouts: timeouts(config.timeouts),
+        definitions: definitions(config)
+    }
   end
+
+  # What compaction removes, the model can look up.
+  defp with_history(%Config{window: window, tools: tools} = config)
+       when window != nil and is_list(tools) do
+    if Enum.any?(tools, &match?(%{"name" => "history_search"}, &1)),
+      do: config,
+      else: %{config | tools: tools ++ [History.declaration()]}
+  end
+
+  defp with_history(config), do: config
+
+  # As the journal gives it back, so that what is configured compares equal to what was told.
+  defp definitions(%Config{system: system, tools: tools}) do
+    tools = Enum.map(tools, &Map.take(&1, ["name", "description", "parameters"]))
+    %{"system" => system, "tools" => tools} |> JSON.encode!() |> JSON.decode!()
+  end
+
+  defp check_system(system) do
+    unless is_binary(system) and String.valid?(system), do: refuse("system is a string")
+  end
+
+  defp check_window(nil), do: :ok
+  defp check_window(window) when is_integer(window) and window in 1_000..100_000_000, do: :ok
+  defp check_window(_other), do: refuse("window is 1,000 to 100,000,000 tokens, or nil")
 
   @spec refuse(String.t()) :: no_return()
   defp refuse(message), do: raise(ArgumentError, "Wanda.Host: " <> message)
@@ -303,6 +339,21 @@ defmodule Wanda.Host do
 
     with [_ | _] = twice <- names -- Enum.uniq(names),
          do: refuse("tools named twice: #{inspect(twice)}")
+
+    check_reserved(tools)
+  end
+
+  # The session answers `history_search` itself, so a tool of the user's of that name never runs.
+  defp check_reserved(tools) do
+    name = History.name()
+    own = Map.delete(History.declaration(), "decision")
+
+    if Enum.any?(tools, &(&1["name"] == name and Map.delete(&1, "decision") != own)),
+      do:
+        refuse(
+          "#{name} is the host's own tool: declare Wanda.History.declaration/0, " <>
+            "changing at most its decision, or use another name"
+        )
   end
 
   defp tool?(%{"name" => name, "class" => class} = tool) when class in @classes do

@@ -80,6 +80,7 @@ impl Session {
                     None => Answer::Echo,
                 },
                 b"edit.check" => one(self.edit_check(payload, &nodes, envelope)),
+                b"compact.plan" => one(self.compact_plan(payload, &nodes, envelope)),
                 _ => self.event(payload, &nodes, envelope),
             },
             Err(Reject::Version) => Answer::Fatal(self.error(b"", Reason::UnsupportedVersion)),
@@ -115,6 +116,41 @@ impl Session {
                 self.frame(b"edit.refused", run_id, &body)
             }
         }
+    }
+
+    /// What to take out of a context. Like `edit_check` it neither needs a turn nor touches one.
+    fn compact_plan(
+        &mut self,
+        payload: &[u8],
+        nodes: &[json::Node],
+        envelope: Envelope<'_>,
+    ) -> Vec<u8> {
+        let run_id = envelope.run_id;
+        let asked = match body::read_compact(payload, nodes, envelope.body) {
+            Some(asked) => asked,
+            None => return self.error(run_id, Reason::InvalidEvent),
+        };
+        let plan = wanda_compact::plan(asked.window, asked.prefix, asked.overflow, &asked.messages);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"{\"drop\":");
+        push_indices(&mut body, &plan.drop);
+        body.extend_from_slice(b",\"trim\":");
+        push_indices(&mut body, &plan.trim);
+        body.extend_from_slice(b",\"cut\":");
+        match plan.cut {
+            Some(cut) => {
+                body.push(b'[');
+                push_decimal(&mut body, cut.from as u64);
+                body.push(b',');
+                push_decimal(&mut body, cut.to as u64);
+                body.push(b']');
+            }
+            None => body.extend_from_slice(b"[]"),
+        }
+        body.extend_from_slice(b",\"budget\":");
+        push_decimal(&mut body, plan.budget);
+        body.push(b'}');
+        self.frame(b"compact.planned", run_id, &body)
     }
 
     fn event(&mut self, payload: &[u8], nodes: &[json::Node], envelope: Envelope<'_>) -> Answer {
@@ -191,6 +227,20 @@ impl Session {
         self.seq = self.seq.saturating_add(1);
         frame
     }
+}
+
+/// Appends the indices as a JSON array.
+fn push_indices(out: &mut Vec<u8>, indices: &[usize]) {
+    out.push(b'[');
+    let mut first = true;
+    for &index in indices {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        push_decimal(out, index as u64);
+    }
+    out.push(b']');
 }
 
 /// Appends `number` in decimal. It calls itself at most 20 deep, once for each digit of a `u64`.

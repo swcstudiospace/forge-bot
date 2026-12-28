@@ -1,0 +1,238 @@
+// Origin: wanda
+
+//! What to take out of a context that outgrows its window (docs/SPEC.md section 9). It sees the
+//! kind and the size of each message and never its content: the host carries the plan out. A round
+//! is kept or cut whole, so a call is never split from its result. Nothing here does IO.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[cfg(test)]
+mod tests;
+
+/// The most messages in one question.
+pub const MAX_MESSAGES: usize = 65_536;
+/// What a dropped result counts, in tokens. Only a result over this is dropped.
+pub const STUB: u64 = 128;
+/// What a trimmed message counts, in tokens. Only a message over this is trimmed.
+pub const TRIM: u64 = 512;
+/// The most tokens that a summary may take.
+pub const MAX_BUDGET: u64 = 8192;
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// An input or a notice.
+    User,
+    Assistant,
+    /// A tool result.
+    Tool,
+    /// A tool result that a later one replaces.
+    Useless,
+    Summary,
+}
+
+#[derive(Clone, Copy)]
+pub struct Message {
+    pub kind: Kind,
+    pub tokens: u64,
+}
+
+/// The messages from `from` up to but not including `to`.
+#[derive(Clone, Copy)]
+pub struct Cut {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// What to do to the messages, which are counted from 0, the oldest first.
+#[derive(Drop)]
+pub struct Plan {
+    /// The results to drop the bodies of, ascending.
+    pub drop: Vec<usize>,
+    /// The messages to trim, ascending. None of them is in `drop`.
+    pub trim: Vec<usize>,
+    /// The whole rounds to replace with a summary. Neither list holds one of them.
+    pub cut: Option<Cut>,
+    /// The most tokens that the summary may take, 0 without a cut.
+    pub budget: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Keep,
+    Drop,
+    Trim,
+}
+
+/// A message as the plan so far leaves it.
+#[derive(Clone, Copy)]
+struct Slot {
+    kind: Kind,
+    tokens: u64,
+    change: Change,
+}
+
+/// Where the rounds that the ladder treats apart begin.
+#[derive(Clone, Copy)]
+struct Rounds {
+    /// The second round, or the end with one round. The first round is never cut.
+    head_end: usize,
+    /// The last round, of which nothing is dropped.
+    newest: usize,
+    /// The rounds from here on are the recent ones, which are left as they are.
+    tail_start: usize,
+}
+
+/// Plans for a context of `messages` behind a prefix of `prefix` tokens in a window of `window`
+/// tokens. `overflow` says that the model refused the context as too long, whatever its size says.
+///
+/// At four fifths of the window it shrinks to half of it: it drops useless results, then old ones,
+/// then trims old replies, then cuts the middle rounds, each step only while more is needed, except
+/// that useless results all go. If what is left is over the window, it trims the newest round.
+pub fn plan(window: u64, prefix: u64, overflow: bool, messages: &[Message]) -> Plan {
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut total = prefix;
+    for &message in messages {
+        total = total.saturating_add(message.tokens);
+        slots.push(Slot { kind: message.kind, tokens: message.tokens, change: Change::Keep });
+    }
+    if !overflow && total <= window.saturating_sub(window / 5) {
+        return Plan { drop: Vec::new(), trim: Vec::new(), cut: None, budget: 0 };
+    }
+    let target = window / 2;
+    let share = window / 10;
+    let budget = if share < MAX_BUDGET { share } else { MAX_BUDGET };
+    let bounds = rounds(messages, window / 4, overflow);
+
+    // Useless results go first, wherever they are before the newest round.
+    for at in 0..bounds.newest {
+        if let Some(slot) = slots.get_mut(at) {
+            if matches!(slot.kind, Kind::Useless) && slot.tokens > STUB {
+                total = total.saturating_sub(slot.tokens.saturating_sub(STUB));
+                slot.tokens = STUB;
+                slot.change = Change::Drop;
+            }
+        }
+    }
+    // Then old results, the oldest first.
+    for at in 0..bounds.tail_start {
+        if let Some(slot) = slots.get_mut(at) {
+            let must = overflow || total > target;
+            if must && matches!(slot.kind, Kind::Tool | Kind::Useless) && slot.tokens > STUB {
+                total = total.saturating_sub(slot.tokens.saturating_sub(STUB));
+                slot.tokens = STUB;
+                slot.change = Change::Drop;
+            }
+        }
+    }
+    // Then old replies.
+    for at in 0..bounds.tail_start {
+        if let Some(slot) = slots.get_mut(at) {
+            let must = overflow || total > target;
+            if must && matches!(slot.kind, Kind::Assistant) && slot.tokens > TRIM {
+                total = total.saturating_sub(slot.tokens.saturating_sub(TRIM));
+                slot.tokens = TRIM;
+                slot.change = Change::Trim;
+            }
+        }
+    }
+    // Then the middle rounds, if a summary of them is smaller than they are.
+    let mut cut: Option<Cut> = None;
+    if (overflow || total > target) && bounds.head_end < bounds.tail_start {
+        let mut middle: u64 = 0;
+        if let Some(range) = slots.get(bounds.head_end..bounds.tail_start) {
+            for slot in range {
+                middle = middle.saturating_add(slot.tokens);
+            }
+        }
+        if middle > budget {
+            total = total.saturating_sub(middle).saturating_add(budget);
+            cut = Some(Cut { from: bounds.head_end, to: bounds.tail_start });
+        }
+    }
+    // Last, what is left may still not fit: then the newest round is trimmed.
+    for at in bounds.newest..slots.len() {
+        if let Some(slot) = slots.get_mut(at) {
+            let must = overflow || total > window;
+            let long = matches!(slot.kind, Kind::Tool | Kind::Useless | Kind::Assistant);
+            if must && long && slot.tokens > TRIM {
+                total = total.saturating_sub(slot.tokens.saturating_sub(TRIM));
+                slot.tokens = TRIM;
+                slot.change = Change::Trim;
+            }
+        }
+    }
+
+    let mut drop = Vec::new();
+    let mut trim = Vec::new();
+    let mut at: usize = 0;
+    for slot in &slots {
+        let gone = match cut {
+            Some(cut) => cut.from <= at && at < cut.to,
+            None => false,
+        };
+        if !gone {
+            match slot.change {
+                Change::Keep => {}
+                Change::Drop => drop.push(at),
+                Change::Trim => trim.push(at),
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    let budget = match cut {
+        Some(_) => budget,
+        None => 0,
+    };
+    Plan { drop, trim, cut, budget }
+}
+
+/// A round starts at the first message, at an input or a summary that follows neither, and at a
+/// reply that follows a result or a reply. The recent rounds are those from the earliest start
+/// after which at most `tail` tokens remain, and never fewer than the newest round, which under
+/// `overflow` is all of them.
+fn rounds(messages: &[Message], tail: u64, overflow: bool) -> Rounds {
+    let mut sum: u64 = 0;
+    for message in messages {
+        sum = sum.saturating_add(message.tokens);
+    }
+    let mut before: u64 = 0;
+    let mut at: usize = 0;
+    let mut previous: Option<Kind> = None;
+    let mut second: Option<usize> = None;
+    let mut newest: usize = 0;
+    let mut recent: Option<usize> = None;
+    for message in messages {
+        let starts = match previous {
+            None => true,
+            Some(previous) => match message.kind {
+                Kind::User | Kind::Summary => !matches!(previous, Kind::User | Kind::Summary),
+                Kind::Assistant => {
+                    matches!(previous, Kind::Tool | Kind::Useless | Kind::Assistant)
+                }
+                Kind::Tool | Kind::Useless => false,
+            },
+        };
+        if starts {
+            if at > 0 && matches!(second, None) {
+                second = Some(at);
+            }
+            newest = at;
+            if matches!(recent, None) && sum.saturating_sub(before) <= tail {
+                recent = Some(at);
+            }
+        }
+        before = before.saturating_add(message.tokens);
+        previous = Some(message.kind);
+        at = at.saturating_add(1);
+    }
+    let head_end = match second {
+        Some(start) => start,
+        None => at,
+    };
+    let tail_start = match recent {
+        Some(start) if !overflow => start,
+        _ => newest,
+    };
+    Rounds { head_end, newest, tail_start }
+}
