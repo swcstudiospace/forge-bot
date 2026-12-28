@@ -87,12 +87,13 @@ Ladder: drop old or useless result bodies -> prune -> summarise the middle -> de
 Acceptance:
   1. A session past the window continues and recovers an early detail by search.
   2. No compaction splits a call from its result.
+State: merged as pull request 48. No real provider yet, so only scripted sessions have a window.
 ```
 
-- [ ] 12.1 Freeze the prefix for the session and test it byte for byte.
-- [ ] 12.2 Compaction planning in the core, with a proof or property test for pairing.
-- [ ] 12.3 `history_search` over the journal.
-- [ ] 12.4 One recovery retry on a context overflow.
+- [x] 12.1 Freeze the prefix for the session and test it byte for byte.
+- [x] 12.2 Compaction planning in the core, with a proof or property test for pairing.
+- [x] 12.3 `history_search` over the journal.
+- [x] 12.4 One recovery retry on a context overflow.
 
 ### Phase 18: Plugin harness
 
