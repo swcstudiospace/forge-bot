@@ -54,8 +54,8 @@
 
 ### Context, memory and skills
 
-- [ ] **CTX-01**: A session longer than the model's window continues through compaction without splitting a call from its result
-- [ ] **CTX-02**: The prompt prefix stays byte-identical between turns
+- [x] **CTX-01**: A session longer than the model's window continues through compaction without splitting a call from its result
+- [x] **CTX-02**: The prompt prefix stays byte-identical between turns
 - [ ] **SKL-01**: Curated memory stays within its limits and past sessions are searchable
 - [ ] **SKL-02**: Skills load on demand, and agent-written changes are locked, scanned and can be rolled back
 - [ ] **SKL-03**: A restricted review after a reply can improve a skill and is cancelled by the next operator message
@@ -115,7 +115,7 @@
 | EXEC-03, EXEC-04 | 10 | Complete |
 | SP-01 | 11 | Pending |
 | SP-02 | 11 | Complete |
-| CTX-01, CTX-02 | 12 | Pending |
+| CTX-01, CTX-02 | 12 | Complete |
 | SKL-01, SKL-02 | 13 | Pending |
 | SKL-03 | 14 | Pending |
 | AGT-01 | 15 | Pending |

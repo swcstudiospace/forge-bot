@@ -32,6 +32,18 @@ Each task has a time limit, set by `timeouts`. One that runs out is killed and c
 
 A tool's own limits, such as those of a command in the guest, are shorter than the `tool` limit and are the ones meant to apply.
 
+## Context and compaction
+
+The system prompt (`system`) and the tool definitions (names, descriptions and parameters) are journalled once, as the `prefix`, and the system row of every request is built from that entry, so it stays byte for byte the same across turns, restarts and compaction and a provider can cache it. When the configured definitions later differ, the next turn tells the model in a `notice` message; the system row does not change. The core judges calls by the current tools and policy, whatever the prefix says.
+
+`window` is the model's context window in tokens, 1,000 to 1,000,000; a token is estimated as four bytes. With one, the host asks the core before each request what to change (`compact.plan`, [PROTOCOL.md](PROTOCOL.md)). From 80% of the window the core plans down towards 50%: it drops the bodies of results that a later successful call of the same tool and arguments replaced (never a job's, whose reads hold only new output) and of old results, trims old replies, and replaces the middle rounds with a summary; if the context is still over the window it trims the newest results. A cut that would not shrink the context is left out, and one keeps the operator's latest input. A round is never split, so no call is parted from its result, and the first round is never cut. The summary is the provider's (`summarise/3`), or a note that the host writes when there is none. Each change is journalled as `compacted` before the model is asked. A cancel or a crash while the summary is made leaves no half of it.
+
+A provider that answers `{:error, :context_overflow}` gets the request once more, compacted as far as the core can; a second overflow, or nothing left to change, ends the turn `provider_failed`.
+
+`history_search` (`Wanda.History`) is the host's own tool, and its name is reserved: a declared tool of that name that differs from `Wanda.History.declaration/0` in anything but `decision` is refused, with or without a window. With a window the host adds it to its tools. It reads the journal, so it finds what compaction has taken out of the context. A session answers its calls one at a time.
+
+Without a window, the default, nothing is compacted. A bridged session ([SPEC.md](SPEC.md) section 13.3) has none.
+
 ## Policy, plan mode and questions
 
 What a call may do is decided by the core ([PROTOCOL.md](PROTOCOL.md#the-policy)). The host gives it three things as each turn opens.
@@ -52,6 +64,9 @@ One file for each session, `<root>/<session>/journal.log`: a run of frames, each
 |---|---|
 | `accepted` | An input arrives, before the caller is told |
 | `turn_started`, `turn_ended` | A turn begins and ends |
+| `prefix` | With the first turn that finds none: the system prompt and the tool definitions |
+| `notice` | With a `turn_started`, when those have changed since the model was last told |
+| `compacted` | Before a model request whose context does not fit the window |
 | `input`, `assistant`, `result`, `note` | The core journals a row; the host adds the content it holds |
 | `started` | Before a call runs |
 | `outcome` | A call answers, before the core is told |
@@ -93,4 +108,4 @@ At boot, only a journal that shows unfinished work from the last 24 hours starts
 - A turn that is taken up at its limit of model calls may make one more request.
 - Model deltas go from the provider to the subscribers and do not pass through the core.
 - A call that is cancelled has its task killed. Whatever that task started outside the BEAM is the executor's to stop, which the guest executor does ([EXECUTOR.md](EXECUTOR.md)).
-- The journal is read whole when a session starts, and nothing is ever removed from it until compaction is built. `max_journal_bytes` (256 MiB) bounds it: a full session refuses new inputs, and content that does not fit is not kept.
+- The journal is read whole when a session starts, and nothing is ever removed from it: compaction changes only what the model is given. `max_journal_bytes` (256 MiB) bounds it: a full session refuses new inputs, and content that does not fit is not kept.

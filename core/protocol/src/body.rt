@@ -5,6 +5,7 @@
 
 use crate::envelope;
 use crate::json::{Kind, Node};
+use wanda_compact::{MAX_MESSAGES, Message};
 use wanda_edit::{MAX_EDITS, MAX_SHOWN, Span};
 use wanda_turn::machine::{MAX_ARGS, copy};
 use wanda_turn::types::{
@@ -29,6 +30,19 @@ pub struct EditCheck {
     pub lines: u64,
     pub shown: Vec<Span>,
     pub edits: Vec<Span>,
+}
+
+/// The largest window that a `compact.plan` may give, in tokens.
+pub const MAX_WINDOW: u64 = 100_000_000;
+
+/// A `compact.plan` body: the window, the tokens of the prefix, whether the model refused the
+/// context and the kinds and sizes of its messages.
+#[derive(Drop)]
+pub struct CompactPlan {
+    pub window: u64,
+    pub prefix: u64,
+    pub overflow: bool,
+    pub messages: Vec<Message>,
 }
 
 #[derive(Drop)]
@@ -253,6 +267,36 @@ impl<'a> Reader<'a> {
         let shown = self.spans(find(&members, b"shown")?, MAX_SHOWN)?;
         let edits = self.spans(find(&members, b"edits")?, MAX_EDITS)?;
         Some(EditCheck { lines, shown, edits })
+    }
+
+    /// A `[kind, tokens]` pair.
+    fn message(self, at: usize) -> Option<Message> {
+        let pair = self.items(at, 2)?;
+        let kind = match self.text(*pair.get(0)?)? {
+            b"u" => wanda_compact::Kind::User,
+            b"a" => wanda_compact::Kind::Assistant,
+            b"t" => wanda_compact::Kind::Tool,
+            b"x" => wanda_compact::Kind::Useless,
+            b"s" => wanda_compact::Kind::Summary,
+            _ => return None,
+        };
+        let tokens = self.number(*pair.get(1)?)?;
+        Some(Message { kind, tokens })
+    }
+
+    fn compact_plan(self, at: usize) -> Option<CompactPlan> {
+        let members = self.object(at, &[b"window", b"prefix", b"overflow", b"messages"])?;
+        let window = self.number(find(&members, b"window")?)?;
+        if window == 0 || window > MAX_WINDOW {
+            return None;
+        }
+        let prefix = self.number(find(&members, b"prefix")?)?;
+        let overflow = self.flag(find(&members, b"overflow")?)?;
+        let mut messages = Vec::new();
+        for item in self.items(find(&members, b"messages")?, MAX_MESSAGES)? {
+            messages.push(self.message(item)?);
+        }
+        Some(CompactPlan { window, prefix, overflow, messages })
     }
 
     fn call(self, at: usize) -> Option<Call> {
@@ -548,6 +592,11 @@ impl<'a> Reader<'a> {
 /// Reads the body of an `edit.check`, which is not an event of the turn: it changes nothing.
 pub fn read_edit(payload: &[u8], nodes: &[Node], at: usize) -> Option<EditCheck> {
     Reader { payload, nodes }.edit_check(at)
+}
+
+/// Reads the body of a `compact.plan`, which is not an event of the turn either.
+pub fn read_compact(payload: &[u8], nodes: &[Node], at: usize) -> Option<CompactPlan> {
+    Reader { payload, nodes }.compact_plan(at)
 }
 
 /// Reads the body, which is the node `at`, of a frame of the type `kind`.

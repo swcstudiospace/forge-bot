@@ -72,6 +72,21 @@ Its body is `lines` (how many the file has), `shown` (at most 4,096 runs of line
 
 The core answers `edit.accepted` (`{}`) only if every part is inside the file, the parts are in the order of the file and do not overlap (two insertions at one place do), every replaced line is in `shown`, and each insertion has the line before it, or for the start the first line, shown. The host gives the runs in order and joined. Otherwise it answers `edit.refused` with `reason` (`no_edits`, `too_many`, `out_of_range`, `unseen_lines`, `overlap`), `edit` (which part, from 0) and `line` (from 0). More runs or parts than the limits is refused with `too_many`; a body that does not fit is answered as any other, with `invalid_event`. With joined runs a part lies in one run or in none, so the host sends only the runs that hold a part's first line, or the line before an insertion.
 
+## The compaction plan
+
+`compact.plan` asks what to take out of a context that outgrows its window (SPEC section 9). Like `edit.check` it is not an event of the turn: it is answered in any state and changes nothing. The core sees the kind and the size of each message and never its content; the host carries the plan out.
+
+Its body is `window` (1 to 100,000,000 tokens), `prefix` (the tokens of the system prompt and tool definitions, 0 without them), `overflow` (whether the model refused the context as too long) and `messages`: at most 65,536 `[kind, tokens]` pairs, the oldest first. A kind is `u` (an input or a notice), `a` (a reply), `t` (a tool result), `x` (a tool result that a later one replaces) or `s` (a summary). Every field is required. A body that does not fit is answered with `invalid_event`.
+
+The core answers `compact.planned` with `drop` and `trim`, lists of message indices from 0, ascending; `cut`, which is `[from, to]` for the messages from `from` up to but not `to`, or `[]`; and `budget`, the most tokens that the summary of the cut may take (0 without one). No index is in both lists, and neither holds one inside the cut.
+
+A round starts at the first message, at a `u` or `s` that follows neither, and at an `a` that follows a `t`, `x` or `a`. Only whole rounds are cut, so a call keeps its result. The total is `prefix` and every message. Without `overflow`, a total of at most four fifths of the window gets an empty plan. Otherwise the steps below run in order. It *must compact* while `overflow` holds or the total is over half of the window. The recent rounds are those from the earliest round start after which the messages hold at most a quarter of the window, and at least the newest round; under `overflow` only the newest round.
+
+1. Every `x` before the newest round of more than 128 tokens is dropped. Then, while it must compact, each older `t` or `x` of more than 128 tokens before the recent rounds is dropped, the oldest first. A dropped result counts 128 tokens.
+2. While it must compact, each `a` of more than 512 tokens before the recent rounds is trimmed, the oldest first. A trimmed message counts 512 tokens.
+3. If it must compact, the rounds after the first and before the recent ones are cut, if they hold more tokens than the budget: a tenth of the window, at most 8,192. The cut then counts the budget.
+4. While `overflow` holds or the total is over the window, each `t`, `x` or `a` of the newest round of more than 512 tokens is trimmed, the oldest first.
+
 ## Effects
 
 | `type` | Body | The host |
@@ -139,7 +154,7 @@ The parser reads RFC 8259 JSON. It refuses more than that standard in two ways: 
 
 ## What is proved
 
-The crates in `core/protocol` (parser, envelope, event bodies and effects), `core/turn` (the turn loop) and `core/edit` (the edit check) are `#![total]`. Building them proves that no function in them panics and that each one ends, for every input. The proof does not cover:
+The crates in `core/protocol` (parser, envelope, event bodies and effects), `core/turn` (the turn loop), `core/edit` (the edit check) and `core/compact` (the compaction plan) are `#![total]`. Building them proves that no function in them panics and that each one ends, for every input. The proof does not cover:
 
 - running out of memory. A payload is at most 1 MiB, and the parser does not recurse;
 - the frame loop in `core/main`, which does IO and is not total;

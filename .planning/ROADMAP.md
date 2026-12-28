@@ -26,7 +26,7 @@ Wanda starts as a walking skeleton with its biggest unknown tested first: does a
 - [x] **Phase 9: Policy and approvals** - Effect classes, plan mode, questions
 - [x] **Phase 10: Wanda's own machine** - Kata guest per session under Nomad
 - [ ] **Phase 11: MCP tool server** - First real task from KanbanOS or the Space, driven by Claude Duet
-- [ ] **Phase 12: Context and compaction** - Sessions longer than the window
+- [x] **Phase 12: Context and compaction** - Sessions longer than the window
 - [ ] **Phase 13: Memory and skills** - Curated memory, session search, safe skills
 - [ ] **Phase 14: Learning review and curator** - Wanda improves its skills
 - [ ] **Phase 15: Subagents and messaging** - Supervised children
@@ -165,7 +165,7 @@ Wanda starts as a walking skeleton with its biggest unknown tested first: does a
 **Success Criteria** (what must be TRUE):
   1. A session past the window continues and can recover an early detail by search
   2. No compaction splits a call from its result
-**Plans**: TBD
+**Plans**: 1 plan (12-01)
 
 #### Phase 13: Memory and skills
 **Goal**: Curated memory, session search, skill loading and safe writes
@@ -313,7 +313,7 @@ Wanda starts as a walking skeleton with its biggest unknown tested first: does a
 | 9. Policy and approvals | v2.0 | 1/1 | Complete | 2026-12-24 |
 | 10. Wanda's own machine | v2.0 | 3/3 | Complete | 2026-12-27 |
 | 11. MCP tool server | v2.0 | 1/1 | In progress | - |
-| 12. Context and compaction | v3.0 | 0/TBD | Not started | - |
+| 12. Context and compaction | v3.0 | 1/1 | Complete | 2026-12-28 |
 | 13. Memory and skills | v3.0 | 0/TBD | Not started | - |
 | 14. Learning review and curator | v3.0 | 0/TBD | Not started | - |
 | 15. Subagents and messaging | v3.0 | 0/TBD | Not started | - |

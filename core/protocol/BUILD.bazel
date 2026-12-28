@@ -7,6 +7,7 @@ rattle_library(
     name = "wanda_protocol",
     visibility = ["//visibility:public"],
     deps = [
+        "//core/compact:wanda_compact",
         "//core/edit:wanda_edit",
         "//core/turn:wanda_turn",
         "@rattle//library/std",

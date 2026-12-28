@@ -78,9 +78,11 @@ The core is a deterministic function: **events in, effects out**. Given the same
 | `model.delta`, `model.done`, `model.error` | `journal.append` (must be acknowledged before the next effect that depends on it) |
 | `tool.update`, `tool.result` | `event.emit` |
 | `approval.answer`, `hook.result` | `approval.request`, `hook.invoke` |
-| `timer.fired`, `cancel`, `pause`, `resume` | `child.spawn`, `timer.set`, `compact.request` |
+| `timer.fired`, `cancel`, `pause`, `resume` | `child.spawn`, `timer.set` |
 | | `tool.interrupt` (end an interruptible wait) |
 | | `turn.end` (one reason from a closed set) |
+
+Some questions to the core are answered in any state and are no part of the turn: `edit.check`, and `compact.plan`, which the host asks before a model request and which sees only the kinds and sizes of the messages (section 9).
 
 **Turn end reasons** are a closed enum: `text_response` (the only one that counts as completed), `interrupted`, `stopped_by_hook`, `budget_exhausted`, `iteration_limit`, `output_limit`, `incomplete_response`, `policy_refused`, `approval_refused`, `provider_failed`, `goal_completed`, `goal_paused`, `goal_budget_exhausted`, `goal_stale`.
 
@@ -202,7 +204,7 @@ One server gives restart recovery, not high availability. High availability need
 ## 9. Context, memory, skills and learning
 
 - **Stable prefix:** the system row, tool definitions and memory snapshot are frozen at session start and byte-stable, so providers can cache them. Changes are announced in later messages.
-- **Compaction ladder** at a threshold of the window: drop bodies of old or `useless` results → prune → summarise the middle → deterministic fallback. It stops when a step makes no progress, cuts only between rounds, never touches the system row, and allows one recovery retry on a context overflow.
+- **Compaction ladder** at a threshold of the window: drop bodies of old or `useless` results → prune → summarise the middle → deterministic fallback. A step that would not shrink is left out. It cuts only between rounds, never touches the system row, and allows one recovery retry on a context overflow. The core plans it (`compact.plan`) and the host carries it out. The journal keeps everything, and `history_search` reads it. Only a session with a window is compacted: a bridged one (section 13.3) has none.
 - **Memory:** two small curated stores (operator profile, environment facts) with hard size limits, plus full-text search over past sessions.
 - **Skills:** `SKILL.md` folders; a name and short description in the prompt, full text on demand, never paginated.
 - **Learning review:** after a delivered reply, a restricted fork (memory, skill and read-only tools only) may patch or create a skill or memory entry. The operator's next message cancels it.
