@@ -31,7 +31,8 @@ defmodule Wanda.Warden do
   def init({config, id}) do
     Process.flag(:trap_exit, true)
 
-    # `unrecorded` is the timer of the next try to journal that the session was given up.
+    # `unrecorded` is the timer of the next try to journal that the session was given up, and how
+    # many commits the journal had then.
     state = %{config: config, id: id, session: nil, down: nil, attempts: 0, unrecorded: nil}
     {:ok, state, {:continue, :start}}
   end
@@ -53,7 +54,7 @@ defmodule Wanda.Warden do
   def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
 
   def handle_call(:revive, _from, %{down: :gave_up} = state) do
-    case record(state, "revived") do
+    case record(state, &revived/1) do
       :ok -> {:reply, :ok, start(%{state | down: nil, attempts: 0})}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -73,8 +74,8 @@ defmodule Wanda.Warden do
   def handle_info(:start, %{session: nil, down: nil} = state), do: {:noreply, start(state)}
 
   # A revival since then has cleared `unrecorded`, and with it what this timer is for.
-  def handle_info({:timeout, timer, :give_up}, %{unrecorded: timer} = state),
-    do: {:noreply, give_up(%{state | unrecorded: nil})}
+  def handle_info({:timeout, timer, :give_up}, %{unrecorded: {timer, seen}} = state),
+    do: {:noreply, give_up(%{state | unrecorded: nil}, seen)}
 
   def handle_info({:stable, session}, %{session: session} = state),
     do: {:noreply, %{state | attempts: 0}}
@@ -100,25 +101,40 @@ defmodule Wanda.Warden do
     :exit, _already_gone -> :ok
   end
 
-  # The warden lives on, so the lease is given up however this ends.
-  defp record(state, kind) do
-    dir = Path.join(state.config.root, state.id)
+  defp dir(state), do: Path.join(state.config.root, state.id)
+
+  # Journals what `entries` makes of the commits that are there, if anything. The warden lives on,
+  # so the lease is given up however this ends.
+  defp record(state, entries) do
+    dir = dir(state)
 
     with {:ok, lease} <- Lease.acquire(dir) do
       try do
-        with {:ok, journal, _commits} <- Journal.open(dir, lease) do
-          result = Journal.commit(journal, [%{"kind" => kind}])
+        with {:ok, journal, commits} <- Journal.open(dir, lease) do
+          result = write(journal, entries.(commits))
           Journal.close(journal)
-
-          case result do
-            {:ok, _journal, _commit} -> :ok
-            {:error, reason} -> {:error, reason}
-          end
+          result
         end
       after
         Lease.release(lease)
       end
     end
+  end
+
+  defp write(_journal, []), do: :ok
+
+  defp write(journal, entries) do
+    with {:ok, _journal, _commit} <- Journal.commit(journal, entries), do: :ok
+  end
+
+  defp revived(_commits), do: [%{"kind" => "revived"}]
+
+  # With more commits than were seen, the last try was written after all though it failed, or
+  # another process has had the session since. What it did with it then stands.
+  defp gave_up(commits, seen) do
+    if seen == :unknown or length(commits) == seen,
+      do: [%{"kind" => "gave_up"}],
+      else: []
   end
 
   defp start(state) do
@@ -134,23 +150,33 @@ defmodule Wanda.Warden do
     end
   end
 
-  # The session is down whatever comes of this. Until it is journalled, a restart of the host would
-  # forget it, so what may pass is tried again.
   defp give_up(state) do
-    case record(state, "gave_up") do
+    seen =
+      case Journal.read(dir(state)) do
+        {:ok, commits} -> length(commits)
+        {:error, _reason} -> :unknown
+      end
+
+    give_up(state, seen)
+  end
+
+  # The session is down whatever comes of this. Until it is journalled, a restart of the host would
+  # forget it, so it is tried until it succeeds. Only a damaged journal is left: no session starts
+  # from that one either.
+  defp give_up(state, seen) do
+    case record(state, &gave_up(&1, seen)) do
       :ok ->
         %{state | down: :gave_up}
 
-      # As when a session starts: the journal is damaged, or another process has the session.
-      {:error, reason} when reason in [:corrupt, :locked, :no_proc] ->
-        Logger.error("session #{state.id}: giving up was not journalled: #{inspect(reason)}")
-        %{state | down: reason}
+      {:error, :corrupt} ->
+        Logger.error("session #{state.id}: giving up was not journalled: the journal is damaged")
+        %{state | down: :corrupt}
 
       {:error, reason} ->
         Logger.error("session #{state.id}: giving up is not journalled yet: #{inspect(reason)}")
         {_first, last} = state.config.backoff
         timer = :erlang.start_timer(max(last, @least_retry_ms), self(), :give_up)
-        %{state | down: :crashed, unrecorded: timer}
+        %{state | down: :crashed, unrecorded: {timer, seen}}
     end
   end
 

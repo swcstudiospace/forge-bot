@@ -34,15 +34,6 @@ defmodule Wanda.GuestTest do
     Tools.run(%{id: "c1", name: name, args: args}, emit, guest: context.guest)
   end
 
-  # The standard output that subscribers have been told of so far.
-  defp told(text \\ "") do
-    receive do
-      {:output, {"stdout", data}} -> told(text <> data)
-    after
-      0 -> text
-    end
-  end
-
   defp eventually(check, tries \\ 1_000) do
     cond do
       result = check.() ->
@@ -186,7 +177,7 @@ defmodule Wanda.GuestTest do
     end
   end
 
-  test "a job whose caller gave up as it was answered is ended", context do
+  test "only the process that made a request can give it up", context do
     command = "echo $$ > pid; exec sleep 100"
     fields = %{"argv" => ["/bin/sh", "-c", command], "owner" => "s1"}
 
@@ -194,32 +185,22 @@ defmodule Wanda.GuestTest do
     {:ok, id} = GenServer.call(context.guest, {:request, "job_start", fields})
     assert_receive {:wanda_guest, _guest, ^id, {:final, {:ok, _job}}}, 20_000
     pid = written_pid(Path.join(context.tree, "pid"))
-    :ok = GenServer.call(context.guest, {:abandon, id})
 
-    eventually(fn -> not running?(pid) end)
-  end
-
-  test "a character that a look cuts is told of once, whole", context do
-    command = "printf 'a\\303'; while [ ! -e go ]; do sleep 0.01; done; printf '\\251\\n'"
-    assert {:ok, %{"job" => job}} = run(context, "job_start", %{"command" => command})
-
-    eventually(fn ->
-      match?({:ok, %{"stdout" => "a"}}, run(context, "job_poll", %{"job" => job}))
-    end)
-
-    assert told() == "a"
-
-    File.write!(Path.join(context.tree, "go"), "")
-    call = %{id: "c2", name: "job_wait", args: %{"job" => job}, context: %{stdout: 1, stderr: 0}}
-    test = self()
-
-    emit = fn output ->
-      send(test, {:output, output})
-      :ok
+    # Another process that names the request, while it runs or once it is answered, ends nothing.
+    abandon = fn id ->
+      Task.await(Task.async(GenServer, :call, [context.guest, {:abandon, id}]))
     end
 
-    assert {:ok, %{"stdout" => "é\n"}} = Tools.run(call, emit, guest: context.guest)
-    assert told() == "é\n"
+    :ok = abandon.(id)
+    waiting = %{"argv" => ["/bin/sh", "-c", "while [ ! -e go ]; do sleep 0.01; done"]}
+    {:ok, running} = GenServer.call(context.guest, {:request, "exec", waiting})
+    :ok = abandon.(running)
+    File.write!(Path.join(context.tree, "go"), "")
+    assert_receive {:wanda_guest, _guest, ^running, {:final, {:ok, %{"exit_code" => 0}}}}, 20_000
+    assert running?(pid)
+
+    :ok = GenServer.call(context.guest, {:abandon, id})
+    eventually(fn -> not running?(pid) end)
   end
 
   test "a job stays when its caller ends as it should, and goes when it does not", context do

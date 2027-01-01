@@ -511,6 +511,64 @@ defmodule Wanda.SessionTest do
     assert input(host, "u2") == {:error, :gave_up}
   end
 
+  test "giving up waits for a lease that another process holds", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 500})
+    warden |> running() |> kill()
+    session = running(warden)
+    mend = break_journal(context)
+    kill(session)
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+
+    {:ok, lease} = Lease.acquire(Path.join(context.root, @session))
+    mend.()
+    # Past the time of the next tries.
+    Process.sleep(1_500)
+    assert of_kind(context, "gave_up") == []
+    assert input(host, "u2") == {:error, :crashed}
+
+    Lease.release(lease)
+    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
+    assert length(of_kind(context, "gave_up")) == 1
+  end
+
+  test "what another process did with the session since stands", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 3_000})
+    warden |> running() |> kill()
+    session = running(warden)
+    dir = Path.join(context.root, @session)
+    # No lease can be taken in it, while the journal can still be read.
+    File.chmod!(dir, 0o500)
+    kill(session)
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+
+    File.chmod!(dir, 0o700)
+    {:ok, lease} = Lease.acquire(dir)
+    {:ok, journal, _commits} = Journal.open(dir, lease)
+    {:ok, journal, _commit} = Journal.commit(journal, [%{"kind" => "stable"}])
+    Journal.close(journal)
+    Lease.release(lease)
+
+    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
+    assert of_kind(context, "gave_up") == []
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u2") == :ok
+  end
+
+  test "giving up is journalled behind a write that was cut short", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
+    warden |> running() |> kill()
+    session = running(warden)
+    journal = Journal.path(Path.join(context.root, @session))
+    whole = File.read!(journal)
+    # What a commit leaves that a crash or a full disk cut.
+    File.write!(journal, binary_part(whole, 0, 20), [:append])
+    kill(session)
+
+    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
+    assert String.starts_with?(File.read!(journal), whole)
+    assert length(of_kind(context, "gave_up")) == 1
+  end
+
   test "a session revived before its giving up was journalled is not given up later", context do
     {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 3_000})
     warden |> running() |> kill()
