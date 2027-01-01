@@ -181,13 +181,14 @@ defmodule Wanda.JournalTest do
     <<_length::32, rest::binary>> = bytes = File.read!(file)
 
     # A length that reaches past the end of the file, and one that reaches exactly to it.
-    for length <- [byte_size(bytes), byte_size(bytes) - 8] do
+    for length <- [byte_size(bytes), byte_size(bytes) - 12] do
       damaged = <<length::32>> <> rest
       File.write!(file, damaged)
 
       assert Journal.open(context.dir, context.lease) == {:error, :corrupt}
       assert Journal.read(context.dir) == {:error, :corrupt}
       assert File.read!(file) == damaged
+      refute File.exists?(torn(context.dir))
     end
   end
 

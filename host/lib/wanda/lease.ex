@@ -105,20 +105,16 @@ defmodule Wanda.Lease do
 
     claim = JSON.encode!(self)
 
-    with :ok <- File.write(draft, claim, [:sync]) do
-      result = File.ln(draft, file(dir, epoch))
-      _ = File.rm(draft)
+    linked =
+      with :ok <- File.write(draft, claim, [:sync]), do: File.ln(draft, file(dir, epoch))
 
-      case result do
-        :ok ->
-          taken(dir, %__MODULE__{dir: dir, epoch: epoch, claim: claim})
+    # A draft that a full disk cut short goes too, or each try would leave one.
+    _ = File.rm(draft)
 
-        {:error, :eexist} ->
-          {:error, :locked}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
+    case linked do
+      :ok -> taken(dir, %__MODULE__{dir: dir, epoch: epoch, claim: claim})
+      {:error, :eexist} -> {:error, :locked}
+      {:error, reason} -> {:error, reason}
     end
   end
 
