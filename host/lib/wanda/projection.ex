@@ -350,10 +350,8 @@ defmodule Wanda.Projection do
   defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
 
   # The counts of the core's guards, kept as it keeps them.
-  defp guarded(turn, [], "length"), do: turn
-  defp guarded(turn, [], _stop), do: forget_batches(%{turn | cuts: 0})
-
   defp guarded(turn, _calls, "length"), do: forget_batches(%{turn | cuts: turn.cuts + 1})
+  defp guarded(turn, [], _stop), do: forget_batches(%{turn | cuts: 0})
 
   defp guarded(turn, calls, _stop) do
     batch = Enum.map(calls, &Map.take(&1, ["name", "args"]))

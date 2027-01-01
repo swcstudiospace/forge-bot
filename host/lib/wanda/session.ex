@@ -36,6 +36,8 @@ defmodule Wanda.Session do
   @core_queue 256
   @max_calls 128
   @max_args 524_288
+  # The most that the arguments in an `open` may take, which leaves room in its frame for the rest.
+  @max_open_args 786_432
   # The most that one reply's text or one call's content may take in the journal.
   @max_kept 4_194_304
   @max_name 128
@@ -278,12 +280,14 @@ defmodule Wanda.Session do
   defp send_open(state, core, turn, queued, resume, unfinished) do
     counted = Projection.counted(turn)
 
-    # A frame holds the arguments of a held batch once, and the last batch again only if both fit.
+    # The calls that wait for an approval take their arguments along, and the last batch goes with
+    # them only if both fit.
+    held = Enum.filter(unfinished, &is_map_key(&1, "args"))
+
     {counted, previous} =
-      if Enum.any?(unfinished, &is_map_key(&1, "args")) and
-           args_bytes(turn.previous) > div(@max_args, 2),
-         do: {%{counted | "repeats" => 0}, []},
-         else: {counted, turn.previous}
+      if args_bytes(held ++ turn.previous) > @max_open_args,
+        do: {%{counted | "repeats" => 0}, []},
+        else: {counted, turn.previous}
 
     open = %{
       # What the core takes of a tool, as the operator's rules have it. The rest is for the model.

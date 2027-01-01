@@ -348,27 +348,28 @@ impl Machine {
             return if resume { self.resume() } else { self.from_idle() };
         }
         let mut held = false;
+        let mut ended = false;
         for call in &unfinished {
             if matches!(call.gate, Gate::Asked(_)) {
                 held = true;
             }
-        }
-        if held {
-            return self.ask_again(unfinished);
-        }
-        // What an earlier process left without a result is reported, and never run by itself.
-        let mut rows = Vec::new();
-        let mut ended = false;
-        for call in unfinished {
-            let Unfinished { id, name, started, ok, gate } = call;
-            let status = left(started, ok, matches!(gate, Gate::Refused));
-            if matches!(status, Status::Ok) {
-                if let Some(tool) = self.tool(&name) {
+            if matches!(call.ok, Some(true)) {
+                if let Some(tool) = self.tool(&call.name) {
                     if tool.ends_turn {
                         ended = true;
                     }
                 }
             }
+        }
+        // Once a tool has ended the turn, what waited for an approval is skipped with the rest.
+        if held && !ended {
+            return self.ask_again(unfinished);
+        }
+        // What an earlier process left without a result is reported, and never run by itself.
+        let mut rows = Vec::new();
+        for call in unfinished {
+            let Unfinished { id, name, started, ok, gate } = call;
+            let status = left(started, ok, matches!(gate, Gate::Refused));
             rows.push(Row::Result { id, name, status });
         }
         self.on_result = true;

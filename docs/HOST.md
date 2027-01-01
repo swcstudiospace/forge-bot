@@ -97,7 +97,7 @@ Hooks are not journalled before they run. After a crash they are run again, so a
 
 A call that started is never run again. It is reported `unknown`, or `ok` or `failed` if its outcome was journalled. A call that had not started is reported `skipped`, or `denied` if its approval had been refused, unless it waits for an approval. If a tool that ends the turn had succeeded, the turn ends.
 
-The guards go on from where they were: the limit of model calls counts every request that was journalled, and the counts of repeated batches, cut replies and empty replies are folded from the journal. A turn that is at its limit ends `iteration_limit`, and the queue waits. Where a held batch and the batch before it are too large to hand over together, the repeat count starts again.
+The guards go on from where they were: the limit of model calls counts every request that was journalled, and the counts of repeated batches, cut replies and empty replies are folded from the journal. A turn that is at its limit ends `iteration_limit`, and the queue waits. Where the calls that wait for an approval and the last batch are too large to hand over together (768 KiB of arguments), the repeat count starts again.
 
 ## Restarts
 

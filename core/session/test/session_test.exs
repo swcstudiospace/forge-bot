@@ -568,6 +568,28 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
+  test "a held call is taken up whatever the size of its arguments", context do
+    ask = tools(%{"decision" => "ask"})
+
+    # The last batch fits beside the held call, or is left out.
+    for size <- [300_000, 500_000] do
+      context = %{context | root: Path.join(context.root, "#{size}")}
+      args = %{"path" => String.duplicate("a", size)}
+      opts = [tools: ask, provider: {Provider, args: args}]
+      {host, pid} = host(context, opts ++ [approver: {Approve, {:wait, self()}}])
+
+      :ok = input(host, "u1")
+      assert_receive :approval, 30_000
+      stop(pid)
+
+      {host, pid} = host(context, opts ++ [approver: {Approve, true}])
+      assert settled(host).last_end == "text_response"
+      assert [%{"status" => "ok"}] = of_kind(context, "result")
+      assert length(of_kind(context, "busy")) == 2
+      stop(pid)
+    end
+  end
+
   test "a turn that is taken up at its limit of model calls makes no more", context do
     opts = [max_model_calls: 1, provider: {Provider, report: self(), block: true}]
     {host, pid} = host(context, opts)
