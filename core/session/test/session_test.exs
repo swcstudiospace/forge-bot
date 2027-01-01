@@ -51,6 +51,13 @@ defmodule Wanda.SessionTest.Executor do
       :big ->
         {:ok, String.duplicate("x", 20_000)}
 
+      :answer ->
+        send(opts[:report], {:running, self(), call})
+        receive do: (:answer -> {:ok, "written"})
+
+      :atoms ->
+        {:ok, %{written: 1}}
+
       :crash ->
         raise "the executor broke"
 
@@ -307,8 +314,8 @@ defmodule Wanda.SessionTest do
     eventually(fn -> of_kind(context, "rest") != [] end)
 
     assert Enum.map(entries(context), & &1["kind"]) ==
-             ~w(accepted busy turn_started prefix input assistant started outcome result
-                assistant turn_ended rest)
+             ~w(accepted busy turn_started prefix input model_request assistant started outcome
+                result model_request assistant turn_ended rest)
 
     assert_sound(context)
   end
@@ -351,8 +358,8 @@ defmodule Wanda.SessionTest do
   for target <- [:core, :session], stage <- [:before_commit, :after_commit] do
     test "killing the #{target} #{stage} of any commit loses no input and runs no call twice",
          context do
-      # A whole turn makes eleven commits.
-      for number <- 1..11 do
+      # A whole turn makes thirteen commits.
+      for number <- 1..13 do
         root = Path.join(context.root, "#{number}")
         {:ok, runs} = Agent.start_link(fn -> [] end)
         context = %{context | root: root, runs: runs}
@@ -542,6 +549,143 @@ defmodule Wanda.SessionTest do
       assert length(runs(context)) == count
       stop(pid)
     end
+  end
+
+  test "an approval that was open when the session stopped is asked for again", context do
+    ask = tools(%{"decision" => "ask"})
+    {host, pid} = host(context, tools: ask, approver: {Approve, {:wait, self()}})
+
+    :ok = input(host, "u1")
+    assert_receive :approval, 30_000
+    stop(pid)
+    assert runs(context) == []
+
+    {host, _pid} = host(context, tools: ask, approver: {Approve, true})
+    settled(host)
+
+    assert [%{"status" => "ok"}] = of_kind(context, "result")
+    assert length(of_kind(context, "approval_requested")) == 2
+    assert_sound(context)
+  end
+
+  test "a held call is taken up whatever the size of its arguments", context do
+    ask = tools(%{"decision" => "ask"})
+
+    # The last batch fits beside the held call, or is left out.
+    for size <- [300_000, 500_000] do
+      context = %{context | root: Path.join(context.root, "#{size}")}
+      args = %{"path" => String.duplicate("a", size)}
+      opts = [tools: ask, provider: {Provider, args: args}]
+      {host, pid} = host(context, opts ++ [approver: {Approve, {:wait, self()}}])
+
+      :ok = input(host, "u1")
+      assert_receive :approval, 30_000
+      stop(pid)
+
+      {host, pid} = host(context, opts ++ [approver: {Approve, true}])
+      assert settled(host).last_end == "text_response"
+      assert [%{"status" => "ok"}] = of_kind(context, "result")
+      assert length(of_kind(context, "busy")) == 2
+      stop(pid)
+    end
+  end
+
+  test "a turn that is taken up at its limit of model calls makes no more", context do
+    opts = [max_model_calls: 1, provider: {Provider, report: self(), block: true}]
+    {host, pid} = host(context, opts)
+
+    :ok = input(host, "u1")
+    assert_receive {:asked, _task, _context}, 30_000
+    stop(pid)
+
+    {host, _pid} = host(context, opts)
+    state = settled(host)
+
+    assert state.last_end == "iteration_limit"
+    assert state.held
+    refute_received {:asked, _task, _context}
+  end
+
+  test "a tool that ended the turn still ends it when the session dies before the row", context do
+    tap = fn
+      :after_commit, [%{"kind" => "outcome"}], _state -> Process.exit(self(), :kill)
+      _stage, _entries, _state -> :ok
+    end
+
+    {host, _pid} =
+      host(context,
+        tools: tools(%{"ends_turn" => true}),
+        provider: {Provider, report: self()},
+        tap: tap
+      )
+
+    assert input(host, "u1") == :ok
+    assert settled(host).last_end == "text_response"
+    assert [%{"status" => "ok"}] = of_kind(context, "result")
+    assert_received {:asked, _task, _context}
+    refute_received {:asked, _task, _context}
+    assert_sound(context)
+  end
+
+  test "a cancel keeps what a call had already answered", context do
+    {host, _pid} =
+      host(context, executor: {Executor, runs: context.runs, mode: :answer, report: self()})
+
+    :ok = input(host, "u1")
+    assert_receive {:running, task, _call}, 30_000
+    {:links, [session | _]} = Process.info(task, :links)
+
+    # The cancel is in the mailbox ahead of the answer.
+    :ok = :sys.suspend(session)
+    cancel = Task.async(fn -> Host.cancel(host, @session) end)
+    eventually(fn -> Process.info(session, :message_queue_len) != {:message_queue_len, 0} end)
+    monitor = Process.monitor(task)
+    send(task, :answer)
+    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, 30_000
+    :ok = :sys.resume(session)
+    assert Task.await(cancel) == :ok
+
+    assert [%{"ok" => true, "content" => "written"}] = of_kind(context, "outcome")
+    assert [%{"status" => "may_have_had_effects"}] = of_kind(context, "result")
+  end
+
+  test "a turn is taken up with arguments nested as deep as a reply may have them", context do
+    deep = Enum.reduce(1..59, %{"path" => "a"}, fn _level, inner -> %{"in" => inner} end)
+    killed = :counters.new(1, [:atomics])
+
+    tap = fn
+      :after_commit, [%{"kind" => "result"}], _state ->
+        :counters.add(killed, 1, 1)
+        if :counters.get(killed, 1) == 1, do: Process.exit(self(), :kill)
+
+      _stage, _entries, _state ->
+        :ok
+    end
+
+    {host, _pid} = host(context, provider: {Provider, args: deep}, tap: tap)
+    assert input(host, "u1") == :ok
+
+    assert settled(host).last_end == "text_response"
+    assert [%{args: ^deep}] = runs(context)
+    assert length(of_kind(context, "busy")) == 2
+    assert_sound(context)
+  end
+
+  test "a live session reads content as a restarted one would", context do
+    {host, _pid} =
+      host(context,
+        provider: {Provider, report: self()},
+        executor: {Executor, runs: context.runs, mode: :atoms}
+      )
+
+    content = %{do: :it}
+    given = %{id: "u1", lane: :steering, source: :operator, content: content}
+    assert Host.input(host, @session, given) == :ok
+    assert_receive {:asked, _task, first}, 30_000
+    assert %{"content" => %{"do" => "it"}} = List.last(first)
+    assert_receive {:asked, _task, second}, 30_000
+    assert %{"content" => %{"written" => 1}} = List.last(second)
+    settled(host)
   end
 
   test "a session keeps no more than its journal may hold", context do

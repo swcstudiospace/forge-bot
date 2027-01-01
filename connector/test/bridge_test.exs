@@ -363,6 +363,22 @@ defmodule Wanda.BridgeTest do
     assert read_file(context, "runs") == "run\n"
   end
 
+  test "a call that waited for an approval at a restart is not asked about again", context do
+    first = asking(context)
+    spawn(fn -> with_id(first, "w-1", "touch late") end)
+    %{"approval" => approval} = pending(first)
+    stop_supervised!(first)
+
+    # The session asks again when it is taken up, but nobody waits for the call any more, so the
+    # turn is ended before the bridge takes another.
+    second = asking(context)
+    assert %{"ok" => true} = call(second, "list", %{})
+    assert Bridge.approvals(second) == []
+    assert {:error, "not_found", _why} = Bridge.approve(second, approval, true)
+    assert %{"ok" => false} = with_id(second, "w-1", "touch late")
+    refute exists?(context, "late")
+  end
+
   test "a call id is for one call, and has a form", context do
     bridge = bridge(context, :work)
     assert %{"ok" => true} = with_id(bridge, "d-1", "true")

@@ -6,9 +6,10 @@ defmodule Wanda.Session do
   Every state change that matters is durable before anything acts on it. An input is journalled
   before it is acknowledged, the rows of a reply before the core is told that it has them, and the
   start of a call before the call runs. So a session that dies at any point is taken up again from
-  its journal by the next process, which loses no input and runs no tool call twice. Hooks and
-  approvals are not journalled before they run: after a crash they run again, so a hook's side
-  effect can happen twice and an operator can be asked twice.
+  its journal by the next process, which loses no input and runs no tool call twice. It goes on with
+  the counts of the turn's guards, and asks again for an approval that was open. Hooks are not
+  journalled before they run: after a crash they run again, so a hook's side effect can happen
+  twice.
 
   Every task that the core asks for has a time limit (`timeouts`, see `Wanda.Host`). One that runs
   out is killed and counts as failed.
@@ -35,6 +36,8 @@ defmodule Wanda.Session do
   @core_queue 256
   @max_calls 128
   @max_args 524_288
+  # The most that the arguments in an `open` may take, which leaves room in its frame for the rest.
+  @max_open_args 786_432
   # The most that one reply's text or one call's content may take in the journal.
   @max_kept 4_194_304
   @max_name 128
@@ -99,7 +102,7 @@ defmodule Wanda.Session do
   def handle_continue(:work, state), do: {:noreply, work(state)}
 
   @impl true
-  def handle_call({:input, input, size}, from, state) do
+  def handle_call({:input, %{"content" => content} = input, size}, from, state) do
     cond do
       # A retry of an input that a turn already took: the model must not see it twice.
       MapSet.member?(state.projection.admitted, input["id"]) ->
@@ -109,7 +112,7 @@ defmodule Wanda.Session do
         {:reply, {:error, :journal_full}, state}
 
       true ->
-        accept(input, from, state)
+        accept(%{input | "content" => plain(content)}, from, state)
     end
   end
 
@@ -275,6 +278,17 @@ defmodule Wanda.Session do
   end
 
   defp send_open(state, core, turn, queued, resume, unfinished) do
+    counted = Projection.counted(turn)
+
+    # The calls that wait for an approval take their arguments along, and the last batch goes with
+    # them only if both fit.
+    held = Enum.filter(unfinished, &is_map_key(&1, "args"))
+
+    {counted, previous} =
+      if args_bytes(held ++ turn.previous) > @max_open_args,
+        do: {%{counted | "repeats" => 0}, []},
+        else: {counted, turn.previous}
+
     open = %{
       # What the core takes of a tool, as the operator's rules have it. The rest is for the model.
       "tools" =>
@@ -282,8 +296,10 @@ defmodule Wanda.Session do
         |> Policy.apply_to(state.config.policy)
         |> Enum.map(&Map.take(&1, @tool_fields)),
       "mode" => state.projection.mode,
-      # A turn that is taken up again keeps its limit, but may always answer once.
-      "max_model_calls" => max(state.config.max_model_calls - turn.replies, 1),
+      "max_model_calls" => state.config.max_model_calls,
+      # A turn that is taken up again goes on from the counts that the journal holds.
+      "counted" => counted,
+      "previous" => previous,
       "hooks" => state.config.hook_points,
       "unfinished" => unfinished,
       "queued" => Enum.map(queued, &Map.take(&1, ["id", "lane", "source"])),
@@ -416,8 +432,11 @@ defmodule Wanda.Session do
     {state, [{"journal.ack", %{"n" => n}} | more]}
   end
 
-  defp effect("model.request", %{"nudge" => nudge}, state),
-    do: {ask(%{state | asking: %{nudge: nudge, retried: false}}), []}
+  defp effect("model.request", %{"nudge" => nudge}, state) do
+    # Durable before it is made, so that a request counts even if this process dies with it.
+    state = commit(state, [%{"kind" => "model_request"}])
+    {ask(%{state | asking: %{nudge: nudge, retried: false}}), []}
+  end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
     # Durable before anything runs: after a crash these calls are never run again.
@@ -437,6 +456,8 @@ defmodule Wanda.Session do
   defp effect("approval.request", call, state) do
     %{approver: {approver, opts}} = state.config
     request = request(call)
+    # Durable before it is asked, so that a session that dies asks again.
+    state = commit(state, [%{"kind" => "approval_requested", "id" => call["id"]}])
 
     {start_task(state, :approval, call["id"], fn -> approver.approve?(request, opts) end), []}
   end
@@ -761,6 +782,12 @@ defmodule Wanda.Session do
     case model_done(reply, state) do
       {:ok, body} ->
         state = %{state | reply: %{"text" => text_of(reply), "stop" => body["stop"]}}
+
+        state =
+          if match?(%{"calls" => [], "text" => ""}, body) and body["stop"] != "length",
+            do: commit(state, [%{"kind" => "empty_reply"}]),
+            else: state
+
         drive(state, [{"model.done", body}])
 
       {:error, message} ->
@@ -779,8 +806,14 @@ defmodule Wanda.Session do
   end
 
   # A question that cannot be answered is a refusal.
-  defp finished(:approval, id, answer, state),
-    do: drive(state, [{"approval.answer", %{"id" => id, "approved" => answer == true}}])
+  defp finished(:approval, id, answer, state) do
+    approved = answer == true
+
+    state =
+      commit(state, [%{"kind" => "approval_answered", "id" => id, "approved" => approved}])
+
+    drive(state, [{"approval.answer", %{"id" => id, "approved" => approved}}])
+  end
 
   defp finished(:hook, {point, id}, answer, state) do
     body =
@@ -804,6 +837,11 @@ defmodule Wanda.Session do
 
   # Records what a call came to, and gives the event that tells the core.
   defp answered(state, id, result) do
+    {state, ok} = record(state, id, result)
+    {state, [{"tool.result", %{"id" => id, "ok" => ok, "content" => ""}}]}
+  end
+
+  defp record(state, id, result) do
     {ok, content} =
       case result do
         {:ok, content} -> {true, content}
@@ -812,12 +850,12 @@ defmodule Wanda.Session do
       end
 
     {ok, content} =
-      if kept?(state, content),
-        do: {ok, content},
-        else: {false, "the content of the call could not be kept"}
+      case kept(state, content) do
+        {:ok, content} -> {ok, content}
+        :error -> {false, "the content of the call could not be kept"}
+      end
 
-    state = commit(state, [%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}])
-    {state, [{"tool.result", %{"id" => id, "ok" => ok, "content" => ""}}]}
+    {commit(state, [%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}]), ok}
   end
 
   # What the model is told of a call whose task died. Only a tool that may write can have had
@@ -835,27 +873,32 @@ defmodule Wanda.Session do
     drive(state, [{"model.error", %{}}])
   end
 
-  # Whether the journal takes it: it has a JSON form, of a bounded size, and the session has room.
-  defp kept?(state, content) do
-    case json_size(content) do
-      nil -> false
-      size -> size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes
-    end
-  end
+  # As the journal gives it back, so that a live session reads what a restarted one would.
+  defp plain(content) when is_binary(content), do: content
+  defp plain(content), do: content |> JSON.encode!() |> JSON.decode!()
 
-  defp json_size(content) do
-    byte_size(JSON.encode!(content))
+  # What the journal keeps of a content, if it takes it: it has a JSON form, of a bounded size,
+  # and the session has room.
+  defp kept(state, content) do
+    json = JSON.encode!(content)
+    size = byte_size(json)
+
+    if size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes,
+      do: {:ok, if(is_binary(content), do: content, else: JSON.decode!(json))},
+      else: :error
   rescue
-    _error -> nil
+    _no_json_form -> :error
   end
 
-  # A call that is cut here may have had effects, which the core's row says.
+  # A call that is cut here may have had effects, which the core's row says. One that had already
+  # answered keeps what it answered, such as the name of the job that it started.
   defp stop_tasks(state) do
-    Enum.each(state.tasks, fn {_ref, {_kind, _meta, task}} ->
-      Task.shutdown(task, :brutal_kill)
+    Enum.reduce(state.tasks, %{state | tasks: %{}}, fn {_ref, {kind, meta, task}}, state ->
+      case Task.shutdown(task, :brutal_kill) do
+        {:ok, result} when kind in [:tool, :question] -> elem(record(state, meta, result), 0)
+        _unanswered -> state
+      end
     end)
-
-    %{state | tasks: %{}}
   end
 
   # What the core takes of a reply. It gives each call an id of its own, so that no model can name
@@ -867,10 +910,10 @@ defmodule Wanda.Session do
          true <- is_binary(text_of(reply)),
          calls = identified(asked, state.projection.turn),
          true <- length(calls) <= @max_calls and args_bytes(calls) <= @max_args,
-         true <- kept?(state, text_of(reply)) do
+         {:ok, _text} <- kept(state, text_of(reply)) do
       {:ok, done_body(stop, text_of(reply), calls)}
     else
-      false -> {:error, "a reply that the turn cannot take"}
+      _refused -> {:error, "a reply that the turn cannot take"}
     end
   end
 

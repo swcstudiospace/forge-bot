@@ -115,6 +115,58 @@ defmodule Wanda.ProjectionTest do
     refute Projection.pending?(state([accepted("a"), %{"kind" => "gave_up"}]))
   end
 
+  test "the guards of a turn are counted from its journal" do
+    request = %{"kind" => "model_request"}
+    same = [assistant([call("a")]), result("a", "ok")]
+
+    entries =
+      turn([admitted("u1"), request] ++ same ++ [request] ++ same ++ [request, request])
+
+    turn = state(entries).turn
+    assert %{"model_calls" => 4, "repeats" => 1} = Projection.counted(turn)
+    assert turn.previous == [%{"name" => "write", "args" => %{}}]
+
+    empty = %{"kind" => "empty_reply"}
+    assert Projection.counted(state(entries ++ [empty, empty]).turn)["nudges"] == 2
+
+    cut = assistant([call("b")], "length")
+    twice = state(entries ++ [cut, request, cut]).turn
+    assert %{"cuts" => 2, "model_calls" => 5} = Projection.counted(twice)
+    assert twice.previous == []
+
+    spoken = state(entries ++ [accepted("u2"), admitted("u2")]).turn
+    assert %{"repeats" => 0, "model_calls" => 4} = Projection.counted(spoken)
+    assert spoken.previous == []
+  end
+
+  test "a turn that an earlier version began is counted by its replies" do
+    request = %{"kind" => "model_request"}
+    step = [assistant([call("a")]), result("a", "ok")]
+    begun = turn([admitted("u1")] ++ step ++ step)
+    assert Projection.counted(state(begun).turn)["model_calls"] == 2
+
+    # What this version asked for after it adds up with those, and is not hidden by them.
+    assert Projection.counted(state(begun ++ [request]).turn)["model_calls"] == 3
+    gone_on = begun ++ [request] ++ step ++ [request, request]
+    assert Projection.counted(state(gone_on).turn)["model_calls"] == 5
+  end
+
+  test "a call that waits for an approval is held, with its arguments, until it starts" do
+    asked = fn id -> %{"kind" => "approval_requested", "id" => id} end
+    answered = &%{"kind" => "approval_answered", "id" => &1, "approved" => &2}
+    base = [admitted("u1"), assistant([call("a"), call("b")]), asked.("a"), asked.("b")]
+
+    held = state(turn(base ++ [answered.("a", true), answered.("b", false)]))
+    assert {:open, true, [a, b]} = Projection.next(held, @ends)
+    assert a == %{"id" => "a", "name" => "write", "started" => false, "args" => %{}}
+    assert b == %{"id" => "b", "name" => "write", "started" => false, "refused" => true}
+
+    started = state(turn(base ++ [%{"kind" => "started", "id" => "a"}]))
+    assert {:open, true, [a, b]} = Projection.next(started, @ends)
+    assert a == %{"id" => "a", "name" => "write", "started" => true}
+    assert b == %{"id" => "b", "name" => "write", "started" => false, "args" => %{}}
+  end
+
   test "attempts that never came to rest are failures, until a stable one" do
     busy = %{"kind" => "busy"}
     assert state([busy, busy, busy]).failures == 3
