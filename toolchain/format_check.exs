@@ -2,7 +2,7 @@
 defmodule Wanda.FormatTest do
   use ExUnit.Case, async: true
 
-  @files Path.wildcard("**/*.{ex,exs}") |> Enum.reject(&String.starts_with?(&1, "external/"))
+  @files Path.wildcard("**/*.{ex,exs}")
 
   test "there is something to check" do
     refute Enum.empty?(@files)

@@ -40,15 +40,26 @@ defmodule Wanda.Policy do
     case read(source) do
       {:ok, rules} ->
         # A rule that names no tool is most likely a slip, and the tool it meant keeps its own.
-        for name <- Map.keys(rules) -- Enum.map(tools, & &1["name"]),
-            do: Logger.warning("the policy names #{inspect(name)}, which is no tool here")
+        unknown =
+          for name <- Map.keys(rules) -- Enum.map(tools, & &1["name"]),
+              do: {:warning, "the policy names #{inspect(name)}, which is no tool here"}
+
+        report(source, unknown)
 
         Enum.map(tools, &ruled(&1, Map.fetch(rules, &1["name"])))
 
       {:error, reason} ->
-        Logger.error("the policy cannot be read, so every tool is denied: #{inspect(reason)}")
+        message = "the policy cannot be read, so every tool is denied: #{inspect(reason)}"
+        report(source, [{:error, message}])
         Enum.map(tools, &Map.put(&1, "decision", "deny"))
     end
+  end
+
+  # The rules are read at every turn, so a problem that stays is said once by the process that
+  # reads them, and again only if it goes and comes back.
+  defp report(source, problems) do
+    before = Process.put({__MODULE__, source}, problems) || []
+    Enum.each(problems -- before, fn {level, message} -> Logger.log(level, message) end)
   end
 
   defp ruled(tool, {:ok, decision}), do: Map.put(tool, "decision", decision)
@@ -56,18 +67,17 @@ defmodule Wanda.Policy do
 
   defp guarded(module, opts) do
     case module.rules(opts) do
-      {:ok, rules} when is_map(rules) ->
-        if Enum.all?(rules, fn {name, decision} -> is_binary(name) and decision in @decisions end),
-           do: {:ok, rules},
-           else: {:error, :malformed}
-
-      {:error, reason} ->
-        {:error, reason}
-
-      _other ->
-        {:error, :malformed}
+      {:ok, rules} when is_map(rules) -> well_formed(rules)
+      {:error, reason} -> {:error, reason}
+      _other -> {:error, :malformed}
     end
   catch
     kind, reason -> {:error, {kind, reason}}
   end
+
+  defp well_formed(rules) do
+    if Enum.all?(rules, &rule?/1), do: {:ok, rules}, else: {:error, :malformed}
+  end
+
+  defp rule?({name, decision}), do: is_binary(name) and decision in @decisions
 end

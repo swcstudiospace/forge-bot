@@ -79,6 +79,15 @@ defmodule Wanda.ProjectionTest do
     assert Projection.next(state(failed), @ends) == {:open, true, []}
   end
 
+  test "a tail of results is told apart, for the note that closes the turn" do
+    tail = turn([admitted("u1"), assistant([call("a")]), result("a", "ok")])
+    assert Projection.on_result?(state(tail))
+
+    refute Projection.on_result?(state(turn([admitted("u1")])))
+    refute Projection.on_result?(state(tail ++ [%{"kind" => "note", "reason" => "interrupted"}]))
+    refute Projection.on_result?(state([accepted("a")]))
+  end
+
   test "a turn that was answered or noted only has to be closed" do
     answered = turn([admitted("u1"), assistant([], "end")])
     assert Projection.next(state(answered), @ends) == {:close, "text_response"}
@@ -113,19 +122,33 @@ defmodule Wanda.ProjectionTest do
     entries =
       turn([admitted("u1"), request] ++ same ++ [request] ++ same ++ [request, request])
 
-    counted = Projection.counted(state(entries).turn)
-    assert %{"model_calls" => 4, "repeats" => 1, "on_result" => true} = counted
-    assert counted["previous"] == [%{"name" => "write", "args" => %{}}]
+    turn = state(entries).turn
+    assert %{"model_calls" => 4, "repeats" => 1} = Projection.counted(turn)
+    assert turn.previous == [%{"name" => "write", "args" => %{}}]
 
     empty = %{"kind" => "empty_reply"}
     assert Projection.counted(state(entries ++ [empty, empty]).turn)["nudges"] == 2
 
     cut = assistant([call("b")], "length")
-    twice = Projection.counted(state(entries ++ [cut, cut]).turn)
-    assert %{"cuts" => 2, "previous" => []} = twice
+    twice = state(entries ++ [cut, request, cut]).turn
+    assert %{"cuts" => 2, "model_calls" => 5} = Projection.counted(twice)
+    assert twice.previous == []
 
-    spoken = Projection.counted(state(entries ++ [accepted("u2"), admitted("u2")]).turn)
-    assert %{"previous" => [], "repeats" => 0, "model_calls" => 4} = spoken
+    spoken = state(entries ++ [accepted("u2"), admitted("u2")]).turn
+    assert %{"repeats" => 0, "model_calls" => 4} = Projection.counted(spoken)
+    assert spoken.previous == []
+  end
+
+  test "a turn that an earlier version began is counted by its replies" do
+    request = %{"kind" => "model_request"}
+    step = [assistant([call("a")]), result("a", "ok")]
+    begun = turn([admitted("u1")] ++ step ++ step)
+    assert Projection.counted(state(begun).turn)["model_calls"] == 2
+
+    # What this version asked for after it adds up with those, and is not hidden by them.
+    assert Projection.counted(state(begun ++ [request]).turn)["model_calls"] == 3
+    gone_on = begun ++ [request] ++ step ++ [request, request]
+    assert Projection.counted(state(gone_on).turn)["model_calls"] == 5
   end
 
   test "a call that waits for an approval is held, with its arguments, until it starts" do
@@ -134,20 +157,14 @@ defmodule Wanda.ProjectionTest do
     base = [admitted("u1"), assistant([call("a"), call("b")]), asked.("a"), asked.("b")]
 
     held = state(turn(base ++ [answered.("a", true), answered.("b", false)]))
-    assert [%{"id" => "a"}] = Projection.gated(held)
-
     assert {:open, true, [a, b]} = Projection.next(held, @ends)
     assert a == %{"id" => "a", "name" => "write", "started" => false, "args" => %{}}
     assert b == %{"id" => "b", "name" => "write", "started" => false, "refused" => true}
 
     started = state(turn(base ++ [%{"kind" => "started", "id" => "a"}]))
-    assert [%{"id" => "b"}] = Projection.gated(started)
-  end
-
-  test "a turn in which something ran out of time holds the queue" do
-    ended = %{"kind" => "turn_ended", "reason" => "text_response"}
-    refute state(turn([admitted("u1"), ended])).held
-    assert state(turn([admitted("u1"), %{"kind" => "expired", "of" => "tool"}, ended])).held
+    assert {:open, true, [a, b]} = Projection.next(started, @ends)
+    assert a == %{"id" => "a", "name" => "write", "started" => true}
+    assert b == %{"id" => "b", "name" => "write", "started" => false, "args" => %{}}
   end
 
   test "attempts that never came to rest are failures, until a stable one" do
@@ -155,5 +172,116 @@ defmodule Wanda.ProjectionTest do
     assert state([busy, busy, busy]).failures == 3
     assert state([busy, busy, %{"kind" => "rest"}]).failures == 1
     assert state([busy, busy, %{"kind" => "stable"}]).failures == 0
+  end
+
+  test "an admitted input is remembered by its id" do
+    state = state(turn([admitted("u1")]))
+    assert MapSet.member?(state.admitted, "u1")
+    refute MapSet.member?(state([accepted("a")]).admitted, "a")
+  end
+
+  test "an admitted input keeps lane/source from its row when accepted lacks them" do
+    legacy_accepted = %{"kind" => "accepted", "id" => "u1", "content" => "u1"}
+    entries = [legacy_accepted, %{"kind" => "turn_started", "run_id" => "s.1"}, admitted("u1")]
+    [message] = Projection.context(state(entries))
+    assert message["lane"] == "steering" and message["source"] == "operator"
+  end
+
+  test "a kind that this version does not know changes nothing" do
+    entries = turn([admitted("u1")])
+    newer = entries ++ [%{"kind" => "from_a_newer_host", "upto" => 3}]
+    commits = [%{seq: 0, at: 1, entries: newer}]
+
+    assert Projection.load(commits) == {:ok, state(entries)}
+  end
+
+  test "a journal that is not commits at all is corrupt, not a crash" do
+    assert Projection.load(:not_commits) == {:error, :corrupt}
+    assert Projection.load([%{seq: 0, at: 1, entries: 123}]) == {:error, :corrupt}
+  end
+
+  @tag :capture_log
+  test "a known kind that fits no state is corrupt, and logged" do
+    commits = [%{seq: 0, at: 1, entries: [%{"kind" => "started", "id" => "x"}]}]
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Projection.load(commits) == {:error, :corrupt}
+      end)
+
+    assert log =~ "does not add up to a session"
+  end
+
+  test "an input stays remembered after later turns have started" do
+    ended = %{"kind" => "turn_ended", "reason" => "interrupted"}
+    next = %{"kind" => "turn_started", "run_id" => "s.2"}
+    state = state(turn([admitted("u1")]) ++ [ended, next])
+    assert MapSet.member?(state.admitted, "u1")
+  end
+
+  @tag :capture_log
+  test "a journal entry that fits no case is corrupt, not a crash" do
+    entries = [
+      %{"kind" => "turn_ended", "reason" => "x"},
+      %{"kind" => "result", "id" => "a", "status" => "ok"}
+    ]
+
+    assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
+  end
+
+  test "a frozen prefix leads the context as its system row" do
+    tools = [%{"name" => "write"}]
+    prefix = %{"kind" => "prefix", "system" => "be brief", "tools" => tools}
+    state = state(turn([prefix, admitted("u1")]))
+
+    assert state.prefix == %{"system" => "be brief", "tools" => tools}
+
+    assert [
+             %{"role" => "system", "content" => "be brief", "tools" => ^tools},
+             %{"role" => "user"}
+           ] = Projection.context(state)
+  end
+
+  test "a notice joins the context and leaves the prefix as it was" do
+    prefix = %{"kind" => "prefix", "system" => "old", "tools" => []}
+    notice = %{"kind" => "notice", "content" => "changed", "system" => "new", "tools" => []}
+    state = state(turn([prefix, notice, admitted("u1")]))
+
+    assert state.prefix["system"] == "old"
+    assert state.announced == %{"system" => "new", "tools" => []}
+
+    assert [%{"content" => "old"}, %{"role" => "notice", "content" => "changed"}, _user] =
+             Projection.context(state)
+  end
+
+  test "a compaction is applied again when the journal is read again" do
+    before = turn([admitted("u1"), assistant([call("a")]), result("a", "ok")])
+    cut = %{"kind" => "compacted", "cut" => [1, 3], "summary" => "wrote", "by" => "model"}
+
+    commits = [%{seq: 0, at: 1, entries: before}, %{seq: 1, at: 1, entries: [cut]}]
+    assert {:ok, loaded} = Projection.load(commits)
+
+    assert [%{"role" => "user"}, %{"role" => "summary", "content" => "wrote"}] =
+             Projection.context(loaded)
+  end
+
+  @tag :capture_log
+  test "a compaction outside the context is corrupt" do
+    for compacted <- [
+          %{"kind" => "compacted", "drop" => [1], "trim" => []},
+          %{"kind" => "compacted", "cut" => [0, 2], "summary" => "s", "by" => "fallback"}
+        ] do
+      entries = turn([admitted("u1"), compacted])
+      assert Projection.load([%{seq: 0, at: 1, entries: entries}]) == {:error, :corrupt}
+    end
+  end
+
+  test "the mode and a resume hold as they were journalled" do
+    mode = &%{"kind" => "mode", "mode" => &1}
+    assert state([mode.("plan")]).mode == "plan"
+    assert state([mode.("plan"), mode.("work")]).mode == "work"
+
+    suspended = [accepted("a"), %{"kind" => "suspended"}, %{"kind" => "resumed"}]
+    assert Projection.pending?(state(suspended))
   end
 end

@@ -40,9 +40,9 @@ pub enum Verdict {
 }
 
 /// Decides one edit of a file of `total` lines. `shown` is the runs of lines that the model was
-/// shown, and `edits` is the parts of the edit in the order of the file. A part is accepted only
-/// if one run holds every line that it replaces, so the host gives runs that neither overlap nor
-/// touch, in order. An insertion needs the line before it, or the first line, to have been shown.
+/// shown, best in order and joined (any order gives the same verdict), and `edits` is the parts of
+/// the edit in the order of the file. A part is accepted only if the runs hold every line that it
+/// replaces. An insertion needs the line before it, or the first line, to have been shown.
 pub fn check(total: u64, shown: &[Span], edits: &[Span]) -> Verdict {
     if edits.is_empty() {
         return Verdict::Refused { why: Why::NoEdits, edit: 0, line: 0 };
@@ -50,6 +50,16 @@ pub fn check(total: u64, shown: &[Span], edits: &[Span]) -> Verdict {
     if edits.len() > MAX_EDITS || shown.len() > MAX_SHOWN {
         return Verdict::Refused { why: Why::TooMany, edit: 0, line: 0 };
     }
+    // `unseen` walks the runs once, which needs them in order of their starts: put them so here,
+    // once for all the parts, if they are not.
+    let mut ordered: Vec<Span> = Vec::new();
+    let runs = if in_order(shown) {
+        shown
+    } else {
+        ordered.extend_from_slice(shown);
+        ordered.sort_by_key(|span| span.start);
+        &ordered[..]
+    };
     let mut number: usize = 0;
     let mut last: Option<Span> = None;
     for &edit in edits {
@@ -67,7 +77,7 @@ pub fn check(total: u64, shown: &[Span], edits: &[Span]) -> Verdict {
             }
             None => {}
         }
-        match unseen(total, shown, edit) {
+        match unseen(total, runs, edit) {
             Some(line) => return Verdict::Refused { why: Why::Unseen, edit: number, line },
             None => {}
         }
@@ -77,35 +87,37 @@ pub fn check(total: u64, shown: &[Span], edits: &[Span]) -> Verdict {
     Verdict::Accepted
 }
 
-/// A line that the edit depends on and that was not shown, if there is one.
-fn unseen(total: u64, shown: &[Span], edit: Span) -> Option<u64> {
+/// Whether no run starts before the one ahead of it.
+fn in_order(shown: &[Span]) -> bool {
+    let mut from: u64 = 0;
+    for &span in shown {
+        if span.start < from {
+            return false;
+        }
+        from = span.start;
+    }
+    true
+}
+
+/// A line that the edit depends on and that was not shown, if there is one. `runs` is in order of
+/// the starts.
+fn unseen(total: u64, runs: &[Span], edit: Span) -> Option<u64> {
     let (start, end) = if edit.start < edit.end {
         (edit.start, edit.end)
     } else if total == 0 {
         // There is no line to have seen.
         return None;
     } else {
-        let anchor = edit.start.saturating_sub(1);
+        let anchor = edit.start.saturating_sub(1); // At the top of the file, the first line.
         (anchor, anchor.saturating_add(1))
     };
-    if held(shown, start, end) {
-        return None;
-    }
+    // In order, one pass gets through all the runs that touch or overlap: a run that starts past
+    // `at` has only later starts behind it, so `at` is then the first line that no run holds.
     let mut at = start;
-    for &span in shown {
-        if span.start <= at && at < span.end && span.end < end {
+    for &span in runs {
+        if span.start <= at && at < span.end {
             at = span.end;
         }
     }
-    Some(at)
-}
-
-/// Whether one run of shown lines holds every line from `start` up to `end`.
-fn held(shown: &[Span], start: u64, end: u64) -> bool {
-    for &span in shown {
-        if span.start <= start && end <= span.end {
-            return true;
-        }
-    }
-    false
+    if at < end { Some(at) } else { None }
 }

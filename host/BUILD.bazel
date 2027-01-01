@@ -1,4 +1,5 @@
 # Origin: wanda
+load("//toolchain:analysis.bzl", "credo_test")
 load("//toolchain:elixir_test.bzl", "elixir_test")
 
 filegroup(
@@ -7,11 +8,31 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# A Nomad that stands in, for the tests of what runs guests.
+filegroup(
+    name = "fake_nomad",
+    srcs = ["test/support/fake_nomad.ex"],
+    visibility = ["//connector:__pkg__"],
+)
+
+credo_test(
+    name = "credo_test",
+    size = "small",
+    srcs = [":lib"],
+)
+
 elixir_test(
     name = "coding_text_test",
     size = "small",
     srcs = [":lib"],
     tests = ["test/coding_text_test.exs"],
+)
+
+elixir_test(
+    name = "compaction_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/compaction_test.exs"],
 )
 
 elixir_test(
@@ -27,6 +48,37 @@ elixir_test(
     srcs = [":lib"],
     data = ["//guest:wanda-executor"],
     tests = ["test/guest_test.exs"],
+)
+
+elixir_test(
+    name = "guests_test",
+    size = "small",
+    srcs = [
+        ":fake_nomad",
+        ":lib",
+    ],
+    data = ["//guest:wanda-executor"],
+    tests = ["test/guests_test.exs"],
+)
+
+# Against a Nomad that runs on this machine, so only when asked for by name.
+elixir_test(
+    name = "guests_live_test",
+    size = "large",
+    srcs = [":lib"],
+    tags = [
+        "external",
+        "manual",
+        "no-sandbox",
+    ],
+    tests = ["test/guests_live_test.exs"],
+)
+
+elixir_test(
+    name = "history_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/history_test.exs"],
 )
 
 elixir_test(
@@ -58,10 +110,25 @@ elixir_test(
 )
 
 elixir_test(
+    name = "recovery_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/recovery_test.exs"],
+)
+
+elixir_test(
+    name = "tool_layer_test",
+    size = "small",
+    srcs = [":lib"],
+    tests = ["test/tool_layer_test.exs"],
+)
+
+elixir_test(
     name = "format_test",
     size = "small",
     data = glob([
         "lib/**/*.ex",
+        "test/**/*.ex",
         "test/**/*.exs",
     ]),
     tests = ["//toolchain:format_check.exs"],

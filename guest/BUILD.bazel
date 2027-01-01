@@ -1,17 +1,16 @@
 # Origin: wanda
-load("@rules_go//go:def.bzl", "go_binary", "nogo")
-
-# The analyzers that MODULE.bazel registers for the build.
-nogo(
-    name = "vet",
-    vet = True,
-    visibility = ["//visibility:public"],
-)
+load("@rules_go//go:def.bzl", "go_binary")
 
 # For the format check.
 exports_files(
     ["main.go"],
     visibility = ["//guest/executor:__pkg__"],
+)
+
+# For the vulnerability check.
+exports_files(
+    ["go.mod"],
+    visibility = ["//tools/nogo:__pkg__"],
 )
 
 # Linked statically, so that it runs in a guest that holds nothing else.

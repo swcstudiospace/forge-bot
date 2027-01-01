@@ -6,19 +6,32 @@ defmodule Wanda.Session do
   Every state change that matters is durable before anything acts on it. An input is journalled
   before it is acknowledged, the rows of a reply before the core is told that it has them, and the
   start of a call before the call runs. So a session that dies at any point is taken up again from
-  its journal by the next process, which loses no input and runs no call twice.
+  its journal by the next process, which loses no input and runs no tool call twice. It goes on with
+  the counts of the turn's guards, and asks again for an approval that was open. Hooks are not
+  journalled before they run: after a crash they run again, so a hook's side effect can happen
+  twice.
+
+  Every task that the core asks for has a time limit (`timeouts`, see `Wanda.Host`). One that runs
+  out is killed and counts as failed.
+
+  What the session tells the model of itself, the system prompt and the tool definitions, is
+  journalled once and every request is built from that entry; a later change is told in a notice.
+  With a `window`, the core plans before each request what of the context to drop, trim or
+  summarise so that it fits (`Wanda.Compaction`), and the journal keeps all of it.
 
   A session that dies is restarted by its `Wanda.Warden`.
   """
 
   use GenServer, restart: :temporary
 
-  alias Wanda.{Clarify, Core, Journal, Lease, Policy, Projection}
+  alias Wanda.{Clarify, Compaction, Core, History, Journal, Lease, Policy, Projection}
+  alias Wanda.Host.Config
 
   require Logger
 
   @tool_fields ~w(name class decision interruptible ends_turn required)
   @clarify "clarify"
+  @history_search "history_search"
   # The core holds at most this many inputs. The rest wait here.
   @core_queue 256
   @max_calls 128
@@ -37,13 +50,15 @@ defmodule Wanda.Session do
     :projection,
     :core,
     :reply,
+    # The model request in hand: its nudge, and whether it was made again after an overflow.
+    :asking,
     working: false,
     tasks: %{},
     sent: MapSet.new()
   ]
 
   @doc false
-  def start_link({config, id, warden}),
+  def start_link({%Config{} = config, id, warden}),
     do: GenServer.start_link(__MODULE__, {config, id, warden})
 
   @impl true
@@ -68,7 +83,7 @@ defmodule Wanda.Session do
           {:stop, :gave_up}
 
         state.projection.failures > config.max_failures ->
-          commit(state, [%{"kind" => "gave_up"}])
+          _ = commit(state, [%{"kind" => "gave_up"}])
           {:stop, :gave_up}
 
         true ->
@@ -85,13 +100,34 @@ defmodule Wanda.Session do
   def handle_continue(:work, state), do: {:noreply, work(state)}
 
   @impl true
-  def handle_call({:input, %{"content" => content} = input}, from, state) do
-    # The host has checked that the content has a JSON form.
-    json = JSON.encode!(content)
+  def handle_call({:input, %{"content" => content} = input, size}, from, state) do
+    cond do
+      # A retry of an input that a turn already took: the model must not see it twice.
+      MapSet.member?(state.projection.admitted, input["id"]) ->
+        {:reply, :ok, state}
 
-    if state.journal.size + byte_size(json) <= state.config.max_journal_bytes,
-      do: accept(%{input | "content" => plain(content, json)}, from, state),
-      else: {:reply, {:error, :journal_full}, state}
+      state.journal.size + size > state.config.max_journal_bytes ->
+        {:reply, {:error, :journal_full}, state}
+
+      true ->
+        accept(%{input | "content" => plain(content)}, from, state)
+    end
+  end
+
+  # Deltas and output are calls, so that a chatty task waits for the session instead of filling its
+  # mailbox. Only what runs now is passed on.
+  def handle_call({:delta, delta}, {pid, _tag}, state) do
+    if Enum.any?(state.tasks, &match?({_ref, {:model, _meta, %{pid: ^pid}}}, &1)),
+      do: broadcast(state, {:delta, delta})
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:output, output}, {pid, _tag}, state) do
+    for {_ref, {:tool, id, %{pid: ^pid}}} <- state.tasks,
+        do: broadcast(state, {:output, id, output})
+
+    {:reply, :ok, state}
   end
 
   def handle_call(:cancel, _from, %{core: nil} = state), do: {:reply, :ok, state}
@@ -113,8 +149,14 @@ defmodule Wanda.Session do
     {:reply, :ok, settle(state)}
   end
 
+  def handle_call(:suspend, _from, %{projection: %{suspended: true}} = state),
+    do: {:reply, :ok, state}
+
   def handle_call(:suspend, _from, state),
     do: {:reply, :ok, commit(state, [%{"kind" => "suspended"}])}
+
+  def handle_call(:resume, _from, %{projection: %{suspended: false}} = state),
+    do: {:reply, :ok, state}
 
   def handle_call(:resume, _from, state) do
     state = commit(state, [%{"kind" => "resumed"}])
@@ -131,34 +173,25 @@ defmodule Wanda.Session do
       when is_map_key(state.tasks, ref),
       do: {:noreply, state |> finished(ref, :crashed) |> settle()}
 
-  def handle_info({:wanda_delta, pid, delta}, state) do
-    # Only the request that is running now is passed on.
-    if Enum.any?(state.tasks, &match?({_ref, {:model, _meta, %{pid: ^pid}}}, &1)),
-      do: broadcast(state, {:delta, delta})
+  def handle_info({:task_timeout, ref}, state) when is_map_key(state.tasks, ref) do
+    {kind, meta, task} = Map.fetch!(state.tasks, ref)
 
-    {:noreply, state}
-  end
-
-  def handle_info({:wanda_output, pid, output}, state) do
-    # Only a call that is running now is passed on.
-    for {_ref, {:tool, id, %{pid: ^pid}}} <- state.tasks,
-        do: broadcast(state, {:output, id, output})
-
-    {:noreply, state}
-  end
-
-  # What has not answered by its deadline is ended, and the core is told that it failed.
-  def handle_info({:expired, ref}, state) when is_map_key(state.tasks, ref) do
-    {{kind, meta, task}, tasks} = Map.pop!(state.tasks, ref)
-    state = %{state | tasks: tasks}
-
-    state =
+    # An answer that came in as the time ran out is kept.
+    result =
       case Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> finished(kind, meta, result, state)
-        _unanswered -> expire(state, kind, meta)
+        {:ok, answer} ->
+          answer
+
+        # It had crashed by then, which is said as a crash, not as running out of time.
+        {:exit, _reason} ->
+          :crashed
+
+        nil ->
+          Logger.warning("session #{state.id}: a #{kind} task ran out of time")
+          {:error, late(state, kind, meta)}
       end
 
-    {:noreply, settle(state)}
+    {:noreply, state |> finished(ref, result) |> settle()}
   end
 
   def handle_info(:stable, state) do
@@ -224,17 +257,33 @@ defmodule Wanda.Session do
   defp open_turn(state, resume, unfinished) do
     state = ensure_turn(state)
     turn = state.projection.turn
+    queued = Enum.take(state.projection.queue, @core_queue)
+
+    case Core.open(state.config.core, turn.run_id) do
+      {:ok, core} ->
+        send_open(state, core, turn, queued, resume, unfinished)
+
+      # No core can be started here, which is no fault of the session: it is not given up for it.
+      # The queue waits for the next input.
+      {:error, reason} when unfinished == [] ->
+        Logger.error("session #{state.id}: the core cannot be started: #{inspect(reason)}")
+        end_turn(state, "incomplete_response")
+
+      # Calls without a result have to be settled by a core, so this is tried again.
+      {:error, reason} ->
+        exit({:core, reason})
+    end
+  end
+
+  defp send_open(state, core, turn, queued, resume, unfinished) do
     counted = Projection.counted(turn)
 
     # A frame holds the arguments of a held batch once, and the last batch again only if both fit.
-    counted =
+    {counted, previous} =
       if Enum.any?(unfinished, &is_map_key(&1, "args")) and
-           args_bytes(counted["previous"]) > div(@max_args, 2),
-         do: %{counted | "previous" => [], "repeats" => 0},
-         else: counted
-
-    queued = Enum.take(state.projection.queue, @core_queue)
-    {:ok, core} = Core.open(state.config.core, turn.run_id)
+           args_bytes(turn.previous) > div(@max_args, 2),
+         do: {%{counted | "repeats" => 0}, []},
+         else: {counted, turn.previous}
 
     open = %{
       # What the core takes of a tool, as the operator's rules have it. The rest is for the model.
@@ -246,10 +295,12 @@ defmodule Wanda.Session do
       "max_model_calls" => state.config.max_model_calls,
       # A turn that is taken up again goes on from the counts that the journal holds.
       "counted" => counted,
+      "previous" => previous,
       "hooks" => state.config.hook_points,
       "unfinished" => unfinished,
       "queued" => Enum.map(queued, &Map.take(&1, ["id", "lane", "source"])),
-      "resume" => resume
+      "resume" => resume,
+      "on_result" => Projection.on_result?(state.projection)
     }
 
     drive(
@@ -258,13 +309,64 @@ defmodule Wanda.Session do
     )
   end
 
-  defp ensure_turn(%{projection: %{turn: nil, turns: turns}} = state),
-    do: commit(state, [%{"kind" => "turn_started", "run_id" => "#{state.id}.#{turns + 1}"}])
+  defp ensure_turn(%{projection: %{turn: nil, turns: turns}} = state) do
+    started = %{"kind" => "turn_started", "run_id" => "#{state.id}.#{turns + 1}"}
+    commit(state, [started | announcement(state)])
+  end
 
   defp ensure_turn(state), do: state
 
+  # The prefix where the journal has none, or a notice of what has changed since the model was
+  # last told.
+  defp announcement(%{projection: projection, config: %{definitions: definitions}}) do
+    case projection.announced || projection.prefix do
+      nil ->
+        [Map.put(definitions, "kind", "prefix")]
+
+      ^definitions ->
+        []
+
+      told ->
+        case notice(told, definitions) do
+          nil -> []
+          text -> [Map.merge(definitions, %{"kind" => "notice", "content" => text})]
+        end
+    end
+  end
+
+  # Nil where only the order of the tools differs.
+  defp notice(told, now) do
+    before = Map.new(told["tools"], &{&1["name"], &1})
+    changed = Enum.reject(now["tools"], &(before[&1["name"]] == &1))
+    removed = Map.keys(before) -- Enum.map(now["tools"], & &1["name"])
+
+    instructions =
+      cond do
+        told["system"] == now["system"] -> nil
+        now["system"] == "" -> "The earlier instructions no longer apply."
+        true -> "New instructions, in place of the earlier ones:\n" <> now["system"]
+      end
+
+    tools =
+      if changed != [],
+        do: "Tools added or changed:\n" <> Enum.map_join(changed, "\n", &JSON.encode!/1)
+
+    gone = if removed != [], do: "Tools removed: " <> Enum.join(Enum.sort(removed), ", ")
+
+    case Enum.reject([instructions, tools, gone], &is_nil/1) do
+      [] -> nil
+      parts -> Enum.join(parts, "\n\n")
+    end
+  end
+
   defp end_turn(state, reason) do
-    state = commit(state, [%{"kind" => "turn_ended", "reason" => reason}])
+    # The core writes the closing note itself. A turn that is closed without a core needs it too.
+    note =
+      if Projection.on_result?(state.projection),
+        do: [%{"kind" => "note", "reason" => reason}],
+        else: []
+
+    state = commit(state, note ++ [%{"kind" => "turn_ended", "reason" => reason}])
     broadcast(state, {:turn_ended, reason})
     state
   end
@@ -289,7 +391,7 @@ defmodule Wanda.Session do
       {:ok, [%{type: "error", body: %{"reason" => reason}}], core}
       when type in ["model.done", "hook.result"] and
              reason in ["invalid_event", "invalid_json"] ->
-        refused(%{state | core: core}, type, reason, events)
+        refused(%{state | core: core}, type, body, reason, events)
 
       {:ok, effects, core} ->
         {state, more} =
@@ -307,13 +409,16 @@ defmodule Wanda.Session do
 
   # What a model or a hook wrote can be past the core's limits, such as arguments nested too deep.
   # The core changes nothing when it refuses, so the step is answered as failed.
-  defp refused(state, "model.done", reason, events) do
+  defp refused(state, "model.done", _reply, reason, events) do
     Logger.warning("session #{state.id}: the core refused the model's reply: #{reason}")
     drive(%{state | reply: nil}, [{"model.error", %{}} | events])
   end
 
-  defp refused(state, "hook.result", _reason, events),
-    do: drive(state, [{"hook.result", %{"stop" => true}} | events])
+  defp refused(state, "hook.result", body, reason, events) do
+    Logger.warning("session #{state.id}: the core refused a hook's answer: #{reason}")
+    stop = body |> Map.take(["id"]) |> Map.put("stop", true)
+    drive(state, [{"hook.result", stop} | events])
+  end
 
   defp effect("journal.append", %{"n" => n, "rows" => rows}, state) do
     state = commit(state, Enum.map(rows, &journalled(&1, state)))
@@ -324,18 +429,9 @@ defmodule Wanda.Session do
   end
 
   defp effect("model.request", %{"nudge" => nudge}, state) do
-    %{provider: {provider, opts}} = state.config
     # Durable before it is made, so that a request counts even if this process dies with it.
     state = commit(state, [%{"kind" => "model_request"}])
-    context = Projection.context(state.projection)
-    session = self()
-
-    emit = fn delta ->
-      send(session, {:wanda_delta, self(), delta})
-      :ok
-    end
-
-    {start_task(state, :model, nil, fn -> provider.reply(context, nudge, emit, opts) end), []}
+    {ask(%{state | asking: %{nudge: nudge, retried: false}}), []}
   end
 
   defp effect("tool.execute", %{"calls" => calls}, state) do
@@ -366,7 +462,8 @@ defmodule Wanda.Session do
     %{hooks: {hooks, opts}} = state.config
     call = if point == "before_tool", do: request(body)
     point = Map.fetch!(@points, point)
-    {start_task(state, :hook, point, fn -> hooks.invoke(point, call, opts) end), []}
+    meta = {point, body["id"]}
+    {start_task(state, :hook, meta, fn -> hooks.invoke(point, call, opts) end), []}
   end
 
   defp effect("turn.end", %{"reason" => reason}, state) do
@@ -381,24 +478,159 @@ defmodule Wanda.Session do
   defp effect("error", %{"reason" => reason}, _state), do: exit({:core_refused, reason})
   defp effect("event.emit", _body, state), do: {state, []}
 
-  # `clarify` is the host's own tool: the operator answers it, and the executor never sees it.
-  defp execute(%{"name" => @clarify} = call, state) do
-    request = request(call)
-    session = state.id
-    questioner = state.config.questioner
-    start_task(state, :question, call["id"], fn -> Clarify.run(request, session, questioner) end)
+  # Within a window the context is compacted first. A plan that changes something asks the model
+  # itself, once what it changes is journalled.
+  defp ask(%{config: %{window: nil}} = state), do: request_reply(state)
+
+  defp ask(state) do
+    case compact(state, false) do
+      {:changed, state} -> state
+      {:unchanged, state} -> request_reply(state)
+    end
   end
 
-  defp execute(call, %{config: %{executor: {executor, opts}}} = state) do
-    request = call |> request() |> Map.put(:session, state.id) |> with_context(state)
+  defp request_reply(%{asking: %{nudge: nudge}} = state) do
+    %{provider: {provider, opts}} = state.config
+    context = Projection.context(state.projection)
     session = self()
 
-    emit = fn output ->
-      send(session, {:wanda_output, self(), output})
-      :ok
-    end
+    emit = fn delta -> GenServer.call(session, {:delta, delta}, :infinity) end
 
-    start_task(state, :tool, call["id"], fn -> executor.run(request, emit, opts) end)
+    start_task(state, :model, nil, fn -> provider.reply(context, nudge, emit, opts) end)
+  end
+
+  # Asks the core what to change so that the context fits the window, and does it. The core sees
+  # only the kinds and sizes of the messages.
+  defp compact(state, overflow) do
+    {system, messages} = split_system(Projection.context(state.projection))
+
+    body = %{
+      "window" => state.config.window,
+      "prefix" => if(system, do: Compaction.tokens(system), else: 0),
+      "overflow" => overflow,
+      "messages" => Compaction.shape(messages)
+    }
+
+    case Core.step(state.core, "compact.plan", body) do
+      {:ok, [%{type: "compact.planned", body: plan}], core} ->
+        planned(%{state | core: core}, messages, plan)
+
+      {:ok, answer, core} ->
+        Logger.warning("session #{state.id}: no compaction plan: #{inspect(answer)}")
+        {:unchanged, %{state | core: core}}
+
+      {:error, reason} ->
+        exit({:core, reason})
+    end
+  end
+
+  defp planned(state, messages, %{"drop" => drop, "trim" => trim, "cut" => cut} = plan) do
+    {drop, trim} = Compaction.shrinking(messages, drop, trim)
+    {shrunk, state} = drop_and_trim(state, drop, trim)
+    # What was dropped and trimmed is outside the cut, whose indices still hold.
+    {_system, messages} = split_system(Projection.context(state.projection))
+    budget = plan["budget"]
+
+    case cut do
+      [from, to] ->
+        if Compaction.cut_shrinks?(messages, from, to, budget) do
+          {:changed, summarise(state, messages, from, to, budget * 4)}
+        else
+          # A cut that keeps as much as it takes out would only grow the context. The core left
+          # the range's own drops and trims to it, so those are made instead.
+          {drop, trim} = Compaction.uncut(messages, from, to)
+          {also, state} = drop_and_trim(state, drop, trim)
+          asked(state, shrunk or also)
+        end
+
+      [] ->
+        asked(state, shrunk)
+    end
+  end
+
+  defp drop_and_trim(state, [], []), do: {false, state}
+
+  defp drop_and_trim(state, drop, trim),
+    do: {true, commit(state, [%{"kind" => "compacted", "drop" => drop, "trim" => trim}])}
+
+  defp asked(state, true), do: {:changed, request_reply(state)}
+  defp asked(state, false), do: {:unchanged, state}
+
+  # Replaces the messages from `from` up to `to` with a summary, of the provider where it can make
+  # one. Nothing of it is journalled before the summary is there.
+  defp summarise(state, messages, from, to, max_bytes) do
+    range = Enum.slice(messages, from, to - from)
+    cut = %{cut: [from, to], range: range, max_bytes: max_bytes}
+    %{provider: {provider, opts}} = state.config
+
+    if Code.ensure_loaded?(provider) and function_exported?(provider, :summarise, 3),
+      do: start_task(state, :model, cut, fn -> provider.summarise(range, max_bytes, opts) end),
+      else: summarised(state, cut, :none)
+  end
+
+  # Journals the summary of a cut, or the note that stands for one, and asks the model.
+  defp summarised(state, %{cut: cut, range: range, max_bytes: max_bytes}, result) do
+    {summary, by} =
+      case summary_of(state, result) do
+        nil -> {Compaction.fallback(range, max_bytes), "fallback"}
+        text -> {Compaction.bound(text, max_bytes), "model"}
+      end
+
+    entry = %{"kind" => "compacted", "cut" => cut, "summary" => summary, "by" => by}
+    state |> commit([entry]) |> request_reply()
+  end
+
+  # The provider's summary, or nil where it gave none that can be kept.
+  defp summary_of(_state, :none), do: nil
+
+  defp summary_of(state, result) do
+    case result do
+      {:ok, text} when is_binary(text) and text != "" ->
+        if String.valid?(text), do: text
+
+      {:error, message} ->
+        Logger.warning("session #{state.id}: no summary from the model: #{inspect(message)}")
+        nil
+
+      _crash_or_other ->
+        Logger.warning("session #{state.id}: the provider gave no summary")
+        nil
+    end
+  end
+
+  # The system row, or nil, and the messages behind it.
+  defp split_system([%{"role" => "system"} = system | messages]), do: {system, messages}
+  defp split_system(messages), do: {nil, messages}
+
+  # `clarify` is the host's own tool: the operator answers it, and the executor never sees it.
+  defp execute(%{"name" => @clarify} = call, %{id: session, config: config} = state),
+    do:
+      start_task(state, :question, call["id"], fn ->
+        Clarify.run(request(call), session, config.questioner)
+      end)
+
+  # `history_search` is the host's own too: it reads the session's journal.
+  defp execute(%{"name" => @history_search, "args" => args} = call, state) do
+    dir = Path.join(state.config.root, state.id)
+    start_task(state, :tool, call["id"], fn -> History.run(args, dir) end)
+  end
+
+  defp execute(call, %{id: id, config: %{executor: {executor, opts}}} = state) do
+    request = call |> request() |> Map.put(:session, id)
+    session = self()
+    emit = fn output -> GenServer.call(session, {:output, output}, :infinity) end
+
+    # What an executor makes of the context runs in the task, where it can be slow or fail.
+    messages =
+      if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3),
+        do: Projection.context(state.projection)
+
+    start_task(state, :tool, call["id"], fn ->
+      case with_context(executor, request, messages, opts) do
+        {:ok, request} -> executor.run(request, emit, opts)
+        :error -> {:error, "the context of the call could not be built, so it did not run"}
+      end
+    end)
   end
 
   # A question is a pure wait, which steering ends. An answer that came first is kept.
@@ -414,17 +646,16 @@ defmodule Wanda.Session do
 
   # Plan mode refuses what only an approval would have let run.
   defp refuse_approvals(state) do
-    reading = for %{"name" => name, "class" => "read"} <- state.config.tools, do: name
-
     state.tasks
     |> Enum.filter(fn
-      {_ref, {:approval, id, _task}} -> called(state, id) not in reading
+      {_ref, {:approval, id, _task}} -> not reading?(state, id)
       _other -> false
     end)
     |> Enum.reduce(state, fn {ref, {:approval, id, task}}, state ->
       # An earlier refusal may have ended the turn, and the rest with it.
       if is_map_key(state.tasks, ref) do
-        Task.shutdown(task, :brutal_kill)
+        # An answer that may have come is dropped: plan mode refuses the call whatever it said.
+        _ = Task.shutdown(task, :brutal_kill)
         finished(:approval, id, false, %{state | tasks: Map.delete(state.tasks, ref)})
       else
         state
@@ -437,18 +668,31 @@ defmodule Wanda.Session do
 
   defp called(_state, _id), do: nil
 
-  # The calls of a model reply, or of a hook, as the callbacks see them.
-  defp with_context(request, %{config: %{executor: {executor, opts}}} = state) do
-    if Code.ensure_loaded?(executor) and function_exported?(executor, :context, 3) do
-      context = executor.context(request, state.projection.messages, opts)
-      Map.put(request, :context, context)
-    else
-      request
-    end
+  defp reading?(state, id) do
+    name = called(state, id)
+    Enum.any?(state.config.tools, &match?(%{"name" => ^name, "class" => "read"}, &1))
   end
 
+  # The calls of a model reply, or of a hook, as the callbacks see them.
   defp request(%{"id" => id, "name" => name, "args" => args}),
     do: %{id: id, name: name, args: args}
+
+  # A `context/3` only reads, so a call that it fails has had no effects.
+  defp with_context(_executor, request, nil, _opts), do: {:ok, request}
+
+  defp with_context(executor, request, messages, opts) do
+    {:ok, Map.put(request, :context, executor.context(request, messages, opts))}
+  catch
+    kind, reason ->
+      # Only the kind of the error is logged: its message can hold what the session holds.
+      cause =
+        if kind == :error,
+          do: inspect(Exception.normalize(:error, reason, __STACKTRACE__).__struct__),
+          else: Atom.to_string(kind)
+
+      Logger.warning("session #{request.session}: the context of a call failed: #{cause}")
+      :error
+  end
 
   # A row of the core. Content is not written again: the journal already has an input's from when
   # it was accepted and a result's from when its call answered. A reply's text goes with its row.
@@ -486,31 +730,49 @@ defmodule Wanda.Session do
   defp start_task(state, kind, meta, work) do
     task = Task.async(work)
 
-    case Map.fetch!(state.config.deadlines, kind) do
-      :infinity -> :ok
-      ms -> Process.send_after(self(), {:expired, task.ref}, ms)
-    end
-
+    time_limit(task, Map.fetch!(state.config.timeouts, kind))
     %{state | tasks: Map.put(state.tasks, task.ref, {kind, meta, task})}
   end
+
+  defp time_limit(_task, :infinity), do: :ok
+
+  # A timer that outlives its task finds no task and is ignored.
+  defp time_limit(task, within) do
+    _timer = Process.send_after(self(), {:task_timeout, task.ref}, within)
+    :ok
+  end
+
+  defp late(_state, :model, _meta), do: "the provider did not answer in time"
+
+  defp late(state, :tool, id) do
+    if reading?(state, id),
+      do: "the call did not finish in time",
+      else: "the call did not finish in time, and may have had effects"
+  end
+
+  defp late(_state, _approval_or_hook, _meta), do: "no answer came in time"
 
   defp finished(state, ref, result) do
     {{kind, meta, _task}, tasks} = Map.pop!(state.tasks, ref)
     finished(kind, meta, result, %{state | tasks: tasks})
   end
 
-  # Recorded, so that the turn in which it happened ends held.
-  defp expire(state, kind, meta) do
-    entry = %{"kind" => "expired", "of" => Atom.to_string(kind)}
-    entry = if is_binary(meta), do: Map.put(entry, "id", meta), else: entry
-    finished(kind, meta, late(kind), commit(state, [entry]))
-  end
+  # The summary of a cut, which has what it replaces as its `meta`.
+  defp finished(:model, %{} = cut, result, state), do: summarised(state, cut, result)
 
-  defp late(:model), do: {:error, "no reply in time"}
-  defp late(:approval), do: false
-  defp late(:hook), do: :stop
-  defp late(:question), do: {:error, "there was no answer in time"}
-  defp late(:tool), do: {:error, "no answer in time, and the call may have had effects"}
+  # The request is made once more, smaller, if anything can be made smaller.
+  defp finished(
+         :model,
+         _meta,
+         {:error, :context_overflow},
+         %{config: %{window: window}, asking: %{retried: false} = asking} = state
+       )
+       when window != nil do
+    case compact(%{state | asking: %{asking | retried: true}}, true) do
+      {:changed, state} -> state
+      {:unchanged, state} -> model_failed(state, :context_overflow)
+    end
+  end
 
   defp finished(:model, _meta, {:ok, reply}, state) do
     case model_done(reply, state) do
@@ -549,7 +811,7 @@ defmodule Wanda.Session do
     drive(state, [{"approval.answer", %{"id" => id, "approved" => approved}}])
   end
 
-  defp finished(:hook, point, answer, state) do
+  defp finished(:hook, {point, id}, answer, state) do
     body =
       case answer do
         :cont ->
@@ -564,6 +826,8 @@ defmodule Wanda.Session do
           %{"stop" => true}
       end
 
+    # The core takes an answer about a call only under that call's id.
+    body = if id, do: Map.put(body, "id", id), else: body
     drive(state, [{"hook.result", body}])
   end
 
@@ -578,7 +842,7 @@ defmodule Wanda.Session do
       case result do
         {:ok, content} -> {true, content}
         {:error, content} -> {false, content}
-        _crashed -> {false, "the executor failed, and the call may have had effects"}
+        _crashed -> {false, failed(state, id)}
       end
 
     {ok, content} =
@@ -590,10 +854,24 @@ defmodule Wanda.Session do
     {commit(state, [%{"kind" => "outcome", "id" => id, "ok" => ok, "content" => content}]), ok}
   end
 
+  # What the model is told of a call whose task died. Only a tool that may write can have had
+  # effects.
+  defp failed(state, id) do
+    cond do
+      called(state, id) == @clarify -> "the question could not be put to the operator"
+      reading?(state, id) -> "the tool failed"
+      true -> "the executor failed, and the call may have had effects"
+    end
+  end
+
   defp model_failed(state, message) do
     Logger.warning("session #{state.id}: no reply from the model: #{inspect(message)}")
     drive(state, [{"model.error", %{}}])
   end
+
+  # As the journal gives it back, so that a live session reads what a restarted one would.
+  defp plain(content) when is_binary(content), do: content
+  defp plain(content), do: content |> JSON.encode!() |> JSON.decode!()
 
   # What the journal keeps of a content, if it takes it: it has a JSON form, of a bounded size,
   # and the session has room.
@@ -602,15 +880,11 @@ defmodule Wanda.Session do
     size = byte_size(json)
 
     if size <= @max_kept and state.journal.size + size <= state.config.max_journal_bytes,
-      do: {:ok, plain(content, json)},
+      do: {:ok, if(is_binary(content), do: content, else: JSON.decode!(json))},
       else: :error
   rescue
     _no_json_form -> :error
   end
-
-  # As a journal gives it back, so that a live session reads what a restarted one would.
-  defp plain(content, _json) when is_binary(content), do: content
-  defp plain(_content, json), do: JSON.decode!(json)
 
   # A call that is cut here may have had effects, which the core's row says. One that had already
   # answered keeps what it answered, such as the name of the job that it started.

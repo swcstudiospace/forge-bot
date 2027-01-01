@@ -7,6 +7,7 @@ go_library(
         "exec.go",
         "frame.go",
         "fs.go",
+        "guest.go",
         "jobs.go",
         "search.go",
         "server.go",
@@ -17,9 +18,11 @@ go_library(
 
 go_test(
     name = "executor_test",
-    size = "small",
+    size = "medium",
     srcs = [
+        "exec_test.go",
         "format_test.go",
+        "guest_test.go",
         "server_test.go",
         "tools_test.go",
     ],
@@ -32,6 +35,8 @@ go_test(
     name = "executor_race_test",
     size = "medium",
     srcs = [
+        "exec_test.go",
+        "guest_test.go",
         "server_test.go",
         "tools_test.go",
     ],

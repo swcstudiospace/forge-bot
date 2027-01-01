@@ -1,0 +1,8 @@
+# SPEC 7 and 8: a tool that ends the turn had succeeded, and a later call of its batch waited for
+# an approval. The turn ends as it would have: no one is asked, and the model is not either.
+{"in":{"type":"open","body":{"tools":[{"name":"finish","class":"read","decision":"allow","ends_turn":true},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]}],"max_model_calls":8,"unfinished":[{"id":"f1","name":"finish","started":true,"ok":true},{"id":"c1","name":"shell","started":false,"args":{"cmd":"ls"}}],"resume":true}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"result","id":"f1","name":"finish","status":"ok"},{"row":"result","id":"c1","name":"shell","status":"not_executed","why":"skipped"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"journal.append","body":{"n":1,"rows":[{"row":"note","reason":"text_response"}]}}}
+{"in":{"type":"journal.ack","body":{"n":1}}}
+{"out":{"type":"turn.end","body":{"reason":"text_response","completed":true,"unadmitted":[]}}}

@@ -1,0 +1,10 @@
+# SPEC 5.1 (3): a stop from the model hook ends the turn before the model is asked.
+{"in":{"type":"open","body":{"tools":[{"name":"read","class":"read","decision":"allow","interruptible":true,"required":["path"]},{"name":"peek","class":"read","decision":"allow"},{"name":"write","class":"write","decision":"allow","required":["path"]},{"name":"shell","class":"execute","decision":"ask","required":["cmd"]},{"name":"send","class":"external"},{"name":"finish","class":"read","decision":"allow","ends_turn":true}],"max_model_calls":8,"hooks":["before_model"]}}}
+{"in":{"type":"input","body":{"id":"u1","lane":"steering","source":"operator","content":"text of u1"}}}
+{"out":{"type":"journal.append","body":{"n":0,"rows":[{"row":"input","id":"u1","lane":"steering","source":"operator"}]}}}
+{"in":{"type":"journal.ack","body":{"n":0}}}
+{"out":{"type":"hook.invoke","body":{"point":"before_model"}}}
+{"in":{"type":"hook.result","body":{"id":"u1","stop":true}}}
+{"out":{"type":"error","body":{"reason":"unknown_call"}}}
+{"in":{"type":"hook.result","body":{"stop":true}}}
+{"out":{"type":"turn.end","body":{"reason":"stopped_by_hook","completed":false,"unadmitted":[]}}}

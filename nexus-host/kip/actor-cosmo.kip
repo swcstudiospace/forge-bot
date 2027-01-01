@@ -1,0 +1,4 @@
+// Origin: wanda
+MUTATE {
+  CREATE CONCEPT ?cosmo {TYPE "Organization" NAME "Cosmo (Super Intelligence)"}
+}

@@ -1,0 +1,3 @@
+# Origin: wanda
+# Scripts and sources break with CRLF, so every checkout gets LF.
+* text=auto eol=lf

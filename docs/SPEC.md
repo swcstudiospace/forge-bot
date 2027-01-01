@@ -1,6 +1,6 @@
 # Wanda specification
 
-- **Status:** draft for owner review, written 22 December 2026 (Sydney). No Wanda code exists yet.
+- **Status:** draft for owner review, written 22 December 2026 (Sydney). Phases 1 and 3 to 9 of the roadmap are built; [README.md](../README.md) says where it stands.
 - **Plan:** [`.planning/ROADMAP.md`](../.planning/ROADMAP.md). **Requirements:** [`.planning/REQUIREMENTS.md`](../.planning/REQUIREMENTS.md).
 - **Evidence:** claims about source code come from reading it, not from running it.
 
@@ -10,7 +10,7 @@ Wanda is one bot: a ground-up rebuild of Omega Prime that merges the agent logic
 
 ### 1.1 In scope
 
-The logic that makes an agent run: the turn loop, input queues, tools, edit engine, policy and approvals, context and compaction, sessions and recovery, skills and memory, subagents, goals and schedules, the plugin harness, the guest machine, the adapter to the Session Provider, and the Phoenix surface the Space connects to.
+The logic that makes an agent run: the turn loop, input queues, tools, edit engine, policy and approvals, context and compaction, sessions and recovery, skills and memory, subagents, goals and schedules, the plugin harness, the guest machine, the MCP server that serves them to Claude Duet (section 13), and the Phoenix surface the Space connects to.
 
 ### 1.2 Out of scope
 
@@ -27,19 +27,19 @@ Model provider implementations, terminal and web product UIs, chat channels (Tel
 | Evot | `cebe8a5e` | **No licence file** | **Ideas only.** Re-implement behaviour in our own words. Its engine derives from yoagent (MIT); copy from yoagent if code is wanted. |
 | Rattle | `3237c1496` | per its repository | Toolchain and `std`. |
 
-Wanda is proposed as AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
+Wanda is AGPL-3.0, because it ports Omega Prime code. A licence gate in CI rejects any file without a recorded origin when it was ported.
 
 Much of Omega Prime's earlier "three agent port" is not wired into its live loop (21 modules are imported only by tests). Treat those as a behaviour catalogue and port from the MIT originals.
 
 ## 3. Architecture
 
 ```
- KanbanOS ──► Omega Prime Space (React) ──► Session Provider bridge (Muse)
+ KanbanOS ──► Omega Prime Space (React) ──► Claude Duet (drives the loop, over MCP)
                        │                              │
                        ▼                              ▼
  ┌──────────────────────── Wanda host (Elixir / OTP) ──────────────────────────┐
  │ Phoenix API + Channels   Session supervisors   Journal   Timers   Plugins   │
- │ SessionProvider adapter  Policy enforcement    Mailboxes Jobs     Secrets   │
+ │ MCP tool server          Policy enforcement    Mailboxes Jobs     Secrets   │
  └──────┬───────────────────────────┬───────────────────────────┬──────────────┘
         │ port, length-framed       │ vsock / exec, framed      │ port, MCP, HTTP
         ▼                           ▼                           ▼
@@ -55,7 +55,7 @@ Much of Omega Prime's earlier "three agent port" is not wired into its live loop
 | **Core** | Rattle | Turn state machine, call/result pairing, batch planning, guards, budgets, compaction planning, edit matching, policy decisions | Open a socket to a model, hold a secret, start a process, keep the only copy of state |
 | **Host** | Elixir on Erlang/OTP | Sessions, supervision, the journal, timers, queues, subagent trees, plugin processes, secrets, network | Run a tool command |
 | **Guest** | A small static executor, in Go ([EXECUTOR.md](EXECUTOR.md)) | Shell, files, search, language tools, background jobs | Hold a credential |
-| **Adapters** | Elixir | Session Provider, Space API, plugin transports | Contain agent logic |
+| **Adapters** | Elixir | MCP server, Space API, plugin transports | Contain agent logic |
 
 Why this split: Rattle has no TLS, JSON or way to start a process, a panic kills the process, and it is an unmaintained research preview. So the core is small, pure and crash-only, and everything it needs from the world is a message. OTP supplies restarts but not durable recovery rules, so those are Wanda's own (section 8).
 
@@ -68,7 +68,7 @@ Rattle emits x86-64-v3 code. On a host whose CPU has no AVX2 a Rattle binary can
 The core is a deterministic function: **events in, effects out**. Given the same snapshot and event sequence it produces the same effects, which is what makes replay and testing possible.
 
 - **Transport:** Erlang port over stdio, 4-byte big-endian length prefix (`packet: 4`), one JSON object per frame, at most 1 MiB. Larger content goes by reference to a spill file.
-- **Envelope:** `{v, seq, type, run_id, body}`. `v` is checked on the first frame; an unknown version ends the process with a reason.
+- **Envelope:** `{v, seq, type, run_id, body}`. `v` is checked on every frame; an unknown version ends the process with a reason.
 - **NIFs are not used.** A fault in native code would take down the whole BEAM.
 
 | Events (host to core) | Effects (core to host) |
@@ -78,13 +78,15 @@ The core is a deterministic function: **events in, effects out**. Given the same
 | `model.delta`, `model.done`, `model.error` | `journal.append` (must be acknowledged before the next effect that depends on it) |
 | `tool.update`, `tool.result` | `event.emit` |
 | `approval.answer`, `hook.result` | `approval.request`, `hook.invoke` |
-| `timer.fired`, `cancel`, `pause`, `resume` | `child.spawn`, `timer.set`, `compact.request` |
+| `timer.fired`, `cancel`, `pause`, `resume` | `child.spawn`, `timer.set` |
 | | `tool.interrupt` (end an interruptible wait) |
 | | `turn.end` (one reason from a closed set) |
 
+Some questions to the core are answered in any state and are no part of the turn: `edit.check`, and `compact.plan`, which the host asks before a model request and which sees only the kinds and sizes of the messages (section 9).
+
 **Turn end reasons** are a closed enum: `text_response` (the only one that counts as completed), `interrupted`, `stopped_by_hook`, `budget_exhausted`, `iteration_limit`, `output_limit`, `incomplete_response`, `policy_refused`, `approval_refused`, `provider_failed`, `goal_completed`, `goal_paused`, `goal_budget_exhausted`, `goal_stale`.
 
-The JSON parser is total: every input gives a value or an error, never a panic. It is the first property to prove.
+The JSON parser is total: every input gives a value or an error, never a panic. Building it proves that. Whether it accepts exactly the right inputs is tested, not proved.
 
 ## 5. The turn loop
 
@@ -102,7 +104,7 @@ The JSON parser is total: every input gives a value or an error, never a panic. 
 
 ### 5.2 Invariants
 
-Each gets a conformance test; the pure ones are proof targets.
+Each gets a conformance test. None of them is proved: the proofs show only that the core does not panic and that each of its functions ends (section 14).
 
 1. Every tool call has exactly one result row, in call order, including calls that were skipped, denied, cancelled or truncated.
 2. "Not executed" and "failed" are different states. A call that started and was cut is marked "may have had effects".
@@ -111,10 +113,10 @@ Each gets a conformance test; the pure ones are proof targets.
 5. The assistant call row is durable **before** the first tool starts.
 6. An assistant call row is never separated from its results, by compaction or anything else.
 7. A turn never ends on a tool row.
-8. Arguments are validated against the schema after any hook rewrote them; history, approval and execution see the same arguments.
+8. Arguments are validated after any hook rewrote them; history, approval and execution see the same arguments. The core's validation is a presence check: an object with every name the tool requires. Types and ranges are checked by the executor, so an operator can be asked about a call that it then refuses.
 9. Queued steering never kills a tool that has side effects; only pure waits are interruptible.
 10. A message leaves its queue only when it is admitted. An abort strands no input.
-11. A closed or slow event consumer never aborts a run.
+11. A closed or slow event consumer never aborts a run. The transcript checks the core's half, that nothing waits for an answer to an event. The host's half has no test.
 12. A recovered call of unknown outcome is reported as unknown and never replayed automatically.
 
 ### 5.3 Input lanes
@@ -122,7 +124,7 @@ Each gets a conformance test; the pure ones are proof targets.
 | Lane | Delivered | Effect |
 |---|---|---|
 | Steering | Next batch boundary | Ends interruptible waits |
-| Aside | Step boundary | Ends interruptible waits; may drop itself if stale |
+| Aside | Step boundary | Ends interruptible waits. Meant to drop itself if stale; today the core treats it exactly as steering and drops nothing |
 | Follow-up | When the agent would stop | None |
 | Continuation | After follow-up | Produced by goals and autonomy |
 
@@ -202,7 +204,7 @@ One server gives restart recovery, not high availability. High availability need
 ## 9. Context, memory, skills and learning
 
 - **Stable prefix:** the system row, tool definitions and memory snapshot are frozen at session start and byte-stable, so providers can cache them. Changes are announced in later messages.
-- **Compaction ladder** at a threshold of the window: drop bodies of old or `useless` results → prune → summarise the middle → deterministic fallback. It stops when a step makes no progress, cuts only between rounds, never touches the system row, and allows one recovery retry on a context overflow.
+- **Compaction ladder** at a threshold of the window: drop bodies of old or `useless` results → prune → summarise the middle → deterministic fallback. A step that would not shrink is left out. It cuts only between rounds, never touches the system row, and allows one recovery retry on a context overflow. The core plans it (`compact.plan`) and the host carries it out. The journal keeps everything, and `history_search` reads it. Only a session with a window is compacted: a bridged one (section 13.3) has none.
 - **Memory:** two small curated stores (operator profile, environment facts) with hard size limits, plus full-text search over past sessions.
 - **Skills:** `SKILL.md` folders; a name and short description in the prompt, full text on demand, never paginated.
 - **Learning review:** after a delivered reply, a restricted fork (memory, skill and read-only tools only) may patch or create a skill or memory entry. The operator's next message cancels it.
@@ -217,9 +219,9 @@ A subagent is a full supervised session with its own core process, journal and b
 
 - **Target:** Asterinas as the guest kernel in a Kata container. The `asterinas/kata-containers` project publishes dated releases with that kernel. A pinned release boots on the target server (Phase 3, run in a privileged container).
 - **Fallback:** the same Kata setup with its Linux guest kernel, by configuration. Then plain QEMU. The executor protocol depends on neither.
-- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, and lacks some system calls. Limit resources at the virtual machine.
-- **Network:** guests have none by default. The host drives them over vsock or exec. A task that needs network gets an isolated per-guest network and an allow-list.
-- **Work tree:** one per session, snapshottable, discarded on request.
+- **Known limits:** Asterinas 0.19.0 cannot create a named pipe on virtio-fs, fixes the guest IPv4 address, has only placeholder CPU cgroups, fails a write to `memory.max`, does not enforce a process limit, has no `/proc/net`, and lacks some system calls. Limit resources at the virtual machine. The guest job sets no hard CPU limit, so a guest has one virtual CPU, which bounds it whatever its kernel enforces.
+- **Network:** guests have none by default. The host drives them over exec (`nomad alloc exec`, [GUESTS.md](GUESTS.md)). A task that needs network gets an isolated per-guest network and an allow-list.
+- **Work tree:** one per session, snapshottable, discarded on request. Snapshots are not built yet.
 
 ### 11.1 Executor protocol v1
 
@@ -253,47 +255,41 @@ Plugins attach to the **host**, never to the core. They run as their own OS proc
 
 A shim loads existing Claude Code style hook files. A conformance suite runs every plugin against a fake host before it may attach to a live one.
 
-## 13. Session Provider, the Space and KanbanOS
+## 13. Claude Duet, the Space and KanbanOS
 
-### 13.1 The Session Provider
+### 13.1 Who drives
 
-The owner runs a Session Provider: a service on the Muse virtual machine that provides sessions, runs their seats on the Muse app pool and dials out to KanbanOS. KanbanOS asks, and the provider answers where it lives. Its ledger (Databend) and event flow (NATS JetStream) are on the KanbanOS side, reached through tunnels. It reports its link up and traffic flowing, with reply latency still well above its one-second budget.
-
-This comes from the provider's own description, relayed by the owner on 22 December 2026. Its source is not in any repository reviewed for this specification, so its protocol is **not verified**. Phase 2 starts by reading that source and putting it under version control.
-
-The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.agent.spawnTask` and `ctx.inference.complete`, which it does not use.
-
-### 13.2 The seam
-
-```
-behaviour Wanda.SessionProvider
-  open(session_ref, meta)         -> {:ok, provider_session}
-  turn(provider_session, request) -> stream of delta | tool_calls | done | error
-  cancel(provider_session, turn)
-  resume(provider_session, after_seq)
-```
-
-One versioned envelope: `{v, type, session_id, turn_id, seq, idempotency_key, sent_at, payload}`. Persist before acknowledging. State lives outside the socket, because the link can drop. Adapters: a scripted fake (tests), the Session Provider, and a Space action path.
-
-### 13.3 Two modes
+The owner decided on 24 December 2026 that **Claude Duet drives** the turn loop and Wanda serves its tools to it over MCP. Wanda therefore needs no model provider, and Phase 2, a round trip through a Session Provider, is dropped.
 
 | Mode | Who runs the loop | What Wanda uses |
 |---|---|---|
-| **Wanda drives** (the goal) | Wanda's core; Muse answers one model step at a time | Every part of this specification |
-| **Muse drives** (fallback) | A Muse seat; Wanda serves tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
+| **Claude Duet drives** (chosen) | Claude Duet, calling Wanda's tools over MCP | Guest, tools, policy, memory, skills, plugins; not the turn loop |
+| Wanda drives | Wanda's core; a `Wanda.Provider` answers one model step at a time | Every part of this specification |
 
-The provider is described as running whole seats on Muse, which is the second mode. "Wanda drives" needs a single-step request that it is not yet known to offer. Phase 2 settles this. If only the second mode works, this section and Phases 5 and 11 change.
+The core loop (section 5) and its `Wanda.Provider` seam stay: tests drive them with a scripted model, and a provider can be added without changing them.
 
-### 13.4 Phoenix surface
+The earlier plan asked a Session Provider on the Muse virtual machine for model work. Its source was never read, so its protocol was never verified. The one attempt to send a prompt through the Muse bridge, on 24 December 2026, was queued after about four minutes and never claimed; the bridge takes three requests in flight and ten an hour.
 
-Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 2. Every event is authorised on the server.
+The Omega Prime Space tracks work and does not start agents. Its SDK has `ctx.agent.spawnTask` and `ctx.inference.complete`, which it does not use.
+
+### 13.2 Phoenix surface
+
+Phoenix serves an HTTP API and Channels for the Space and KanbanOS, plus a small LiveView status page (sessions, approvals, events). Until then the connector of 13.3 takes their tasks and the owner's approvals. LiveView cannot render inside the Space's React page: React "server actions" there call Wanda's API. Whether the Space may call outside hosts, open a WebSocket or frame a page is unknown and is tested in Phase 22. Every event is authorised on the server.
+
+### 13.3 The tool server
+
+The [Claude connector](../connector/README.md) is Wanda's MCP server for Claude Duet. The loop is the model's; each tool call is one input of one session, decided by the core's policy and journalled before it runs.
+
+- **Call ids.** A call with a `call_id` is answered once: the same id again gets the recorded answer without running it, and a dropped connection does not stop it. A call that a restart cut is reported, never run again.
+- **Approvals.** A call that the policy marks `ask` waits until the owner approves it, on a page of the connector, with the password and an authenticator code; unanswered, it is refused. The wait comes out of the call's time.
+- **Tasks.** KanbanOS and the Space create tasks over HTTP with a token of their own. Claude Duet takes one, makes its calls under it (journalled in the task's own session) and reports; the creator reads the report back.
 
 ## 14. Build, quality and merge gates
 
 - **Bazel 9 (bzlmod)** builds the Rattle core, the executor and images. The Phoenix release is one sealed `mix release` action with vendored dependencies; finer-grained Elixir rules are trialled on a small app first.
 - **Pinned everything:** toolchains, sources, images by digest, a committed lockfile.
 - **Tests:** conformance transcripts run against the core with a scripted model; parity transcripts against Omega Prime's live loop with its external engine routing off; property and fuzz tests for the parser, edit matcher and protocol; fault injection (kill the core, host or guest at each journal boundary).
-- **Proofs:** JSON parser totality, call/result pairing, batch planning, path containment in the edit matcher. Unproved builds are labelled as such.
+- **Proofs:** proved today is totality (no panic, every function ends) of the parser and protocol, the turn loop and the edit check. Call/result pairing, batch planning and path containment in the edit matcher are targets, checked only by tests. Unproved builds are labelled as such.
 - **Merge rule:** work on a branch, open a pull request, merge to `main` only with every check green and a Muse review score of 5 out of 5. The score never replaces the tests.
 - **Supply chain:** dependency licence check, secret scan, SBOM and build provenance.
 
@@ -320,7 +316,6 @@ The guest has no public address. A separate public address, where one is used, i
 
 | Risk | Answer |
 |---|---|
-| Muse cannot be asked for single steps | Phase 2 first; "Muse drives" fallback |
 | Boundary and Waypoint are unpatched | Private network only, pinned, replaceable |
 | Asterinas fails on this CPU or workload | Phase 3 first; Linux guest by configuration |
 | Rattle is unmaintained and needs AVX2 | Small core, pinned revision, language-neutral protocol, user-mode QEMU |
@@ -330,7 +325,6 @@ The guest has no public address. A separate public address, where one is used, i
 
 ## 17. Open decisions for the owner
 
-1. **Session Provider:** access to its source on the Muse machine.
-2. **Licence:** AGPL-3.0 as proposed.
-3. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
-4. **Host install:** permission to install Kata and Nomad on the server, which needs root.
+1. **Licence:** AGPL-3.0 (see [LICENSE](../LICENSE)).
+2. **Omega Prime's other roles:** whether Wanda replaces its tool host or runs beside it.
+3. **Host install:** permission to install Kata and Nomad on the server, which needs root.

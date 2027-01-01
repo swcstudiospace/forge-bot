@@ -1,0 +1,20 @@
+# Origin: wanda
+[Unit]
+Description=Nomad, for Wanda's guests
+After=network-online.target docker.service
+RequiresMountsFor=/var/lib/wanda-nomad/alloc
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+# The whole folder: connector/deploy/guest.sh adds the connector's work tree to it.
+ExecStart=/usr/local/bin/nomad agent -config /etc/nomad.d
+Restart=on-failure
+RestartSec=2
+# Guests keep running while Nomad restarts.
+KillMode=process
+LimitNOFILE=65536
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

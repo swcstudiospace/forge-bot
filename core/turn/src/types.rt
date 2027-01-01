@@ -110,8 +110,6 @@ pub struct Counted {
     pub repeats: u32,
     /// The last batch that was asked for.
     pub previous: Vec<Asked>,
-    /// The last row is a result.
-    pub on_result: bool,
 }
 
 impl Counted {
@@ -122,7 +120,6 @@ impl Counted {
             nudges: 0,
             repeats: 0,
             previous: Vec::new(),
-            on_result: false,
         }
     }
 }
@@ -149,12 +146,14 @@ pub struct Input {
 #[derive(Drop)]
 pub enum Event {
     /// `queued` is what the host still holds for the session, `resume` says that the model has not
-    /// yet answered the last rows and `counted` is where the guards of the turn stand.
+    /// yet answered the last rows, `on_result` that the last of them is a result, and `counted` is
+    /// where the guards of the turn stand.
     Open {
         config: Config,
         unfinished: Vec<Unfinished>,
         queued: Vec<Input>,
         resume: bool,
+        on_result: bool,
         counted: Counted,
     },
     Input(Input),
@@ -164,7 +163,7 @@ pub enum Event {
     ToolResult { id: Vec<u8>, ok: bool },
     JournalAck { n: u64 },
     Approval { id: Vec<u8>, approved: bool },
-    HookResult { stop: bool, args: Option<Args> },
+    HookResult { id: Option<Vec<u8>>, stop: bool, args: Option<Args> },
     /// The operator changed the mode. It holds for every call that has not started.
     Mode { mode: Mode },
     Cancel,

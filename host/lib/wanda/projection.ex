@@ -7,12 +7,23 @@ defmodule Wanda.Projection do
   them at boot and a test see the same state.
   """
 
+  alias Wanda.Compaction
   alias Wanda.Journal
+
+  require Logger
+
+  # The kinds of entry that this version reads.
+  @kinds ~w(accepted turn_started input assistant started outcome result note turn_ended busy rest
+            stable gave_up revived mode suspended resumed prefix notice compacted
+            model_request empty_reply approval_requested approval_answered)
 
   defstruct queue: [],
             turn: nil,
             turns: 0,
+            admitted: MapSet.new(),
             messages: [],
+            prefix: nil,
+            announced: nil,
             held: false,
             mode: "work",
             suspended: false,
@@ -35,18 +46,24 @@ defmodule Wanda.Projection do
           outcomes: %{optional(String.t()) => {boolean(), term()}},
           asked: %{optional(String.t()) => :open | :refused},
           requests: non_neg_integer(),
+          requested: boolean(),
           cuts: non_neg_integer(),
           nudges: non_neg_integer(),
           repeats: non_neg_integer(),
-          previous: [map()],
-          expired: boolean()
+          previous: [map()]
         }
+
+  @typedoc "The system prompt and the tool definitions, as the journal holds them."
+  @type definitions :: %{required(String.t()) => term()}
 
   @type t :: %__MODULE__{
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
+          admitted: MapSet.t(String.t()),
           messages: [map()],
+          prefix: definitions() | nil,
+          announced: definitions() | nil,
           held: boolean(),
           mode: String.t(),
           suspended: boolean(),
@@ -70,36 +87,38 @@ defmodule Wanda.Projection do
   def load(commits) do
     {:ok, build(commits)}
   rescue
-    _no_session -> {:error, :corrupt}
+    # Only the kind of the error is logged: its message can hold what the session holds.
+    error ->
+      Logger.error("a journal does not add up to a session: #{inspect(error.__struct__)}")
+      {:error, :corrupt}
   end
 
   @spec apply_commit(t(), Journal.commit()) :: t()
   def apply_commit(%__MODULE__{} = state, %{at: at, entries: entries}),
     do: Enum.reduce(entries, %{state | updated_at: at}, &entry(&2, &1))
 
-  @doc "The model's context, oldest first."
+  @doc "Whether the turn's last row is a result, which a turn may not end on."
+  @spec on_result?(t()) :: boolean()
+  def on_result?(%__MODULE__{turn: %{last: :result}}), do: true
+  def on_result?(%__MODULE__{}), do: false
+
+  @doc "The model's context, oldest first, led by the system row once there is a frozen prefix."
   @spec context(t()) :: [map()]
-  def context(%__MODULE__{messages: messages}), do: Enum.reverse(messages)
+  def context(%__MODULE__{prefix: nil, messages: messages}), do: Enum.reverse(messages)
 
-  @doc "The calls of the open turn that are held until an approval is answered, in order."
-  @spec gated(t()) :: [map()]
-  def gated(%__MODULE__{turn: nil}), do: []
-
-  def gated(%__MODULE__{turn: turn}) do
-    for %{"id" => id} = call <- turn.batch, held?(turn, id), do: call
+  def context(%__MODULE__{prefix: %{"system" => system, "tools" => tools}, messages: messages}) do
+    row = %{"role" => "system", "content" => system, "tools" => tools}
+    [row | Enum.reverse(messages)]
   end
 
   @doc "Where the guards of a turn stand, as the core takes them when the turn is taken up again."
   @spec counted(turn()) :: map()
   def counted(turn) do
     %{
-      # A journal from before requests were recorded still has the replies.
-      "model_calls" => max(turn.requests, turn.replies),
+      "model_calls" => turn.requests,
       "cuts" => turn.cuts,
       "nudges" => turn.nudges,
-      "repeats" => turn.repeats,
-      "previous" => turn.previous,
-      "on_result" => turn.last == :result
+      "repeats" => turn.repeats
     }
   end
 
@@ -117,35 +136,26 @@ defmodule Wanda.Projection do
   def next(%__MODULE__{turn: nil} = state, _ends_turn),
     do: if(startable?(state), do: {:open, false, []}, else: :idle)
 
-  def next(%__MODULE__{turn: turn}, ends_turn) do
-    case turn.last do
-      nil ->
-        {:open, false, []}
+  def next(%__MODULE__{turn: turn}, ends_turn), do: after_row(turn.last, turn, ends_turn)
 
-      :input ->
-        {:open, true, []}
+  defp after_row(nil, _turn, _ends_turn), do: {:open, false, []}
+  defp after_row(:input, _turn, _ends_turn), do: {:open, true, []}
+  defp after_row({:note, reason}, _turn, _ends_turn), do: {:close, reason}
 
-      {:note, reason} ->
-        {:close, reason}
+  defp after_row(:assistant, %{batch: []} = turn, _ends_turn),
+    do: {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
 
-      :assistant when turn.batch == [] ->
-        {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
+  defp after_row(:assistant, turn, _ends_turn), do: {:open, true, unfinished(turn)}
 
-      :assistant ->
-        {:open, true, unfinished(turn)}
-
-      :result ->
-        case unfinished(turn) do
-          [] ->
-            if ended_by_tool?(turn, ends_turn),
-              do: {:close, "text_response"},
-              else: {:open, true, []}
-
-          calls ->
-            {:open, true, calls}
-        end
+  defp after_row(:result, turn, ends_turn) do
+    case unfinished(turn) do
+      [] -> after_results(ended_by_tool?(turn, ends_turn))
+      calls -> {:open, true, calls}
     end
   end
+
+  defp after_results(true = _ended_by_tool), do: {:close, "text_response"}
+  defp after_results(false), do: {:open, true, []}
 
   defp startable?(%__MODULE__{queue: queue, held: held, suspended: suspended}),
     do: queue != [] and not held and not suspended
@@ -201,11 +211,11 @@ defmodule Wanda.Projection do
       outcomes: %{},
       asked: %{},
       requests: 0,
+      requested: false,
       cuts: 0,
       nudges: 0,
       repeats: 0,
-      previous: [],
-      expired: false
+      previous: []
     }
 
     %{state | turn: turn, turns: state.turns + 1}
@@ -224,7 +234,13 @@ defmodule Wanda.Projection do
     # The operator has spoken: a batch that they ask for again is not a loop.
     turn = if row["source"] == "operator", do: forget_batches(turn), else: turn
 
-    %{state | queue: without(state.queue, id), messages: [message | state.messages], turn: turn}
+    %{
+      state
+      | queue: without(state.queue, id),
+        admitted: MapSet.put(state.admitted, id),
+        messages: [message | state.messages],
+        turn: turn
+    }
   end
 
   defp entry(state, %{"kind" => "assistant", "calls" => calls} = row) do
@@ -243,16 +259,17 @@ defmodule Wanda.Projection do
         nudges: 0
     }
 
-    %{state | messages: [message | state.messages], turn: guarded(turn, calls, row["stop"])}
+    turn = turn |> replied() |> guarded(calls, row["stop"])
+    %{state | messages: [message | state.messages], turn: turn}
   end
 
   # A request is counted when it is made, whether or not a reply ever comes.
   defp entry(state, %{"kind" => "model_request"}),
-    do: %{state | turn: %{state.turn | requests: state.turn.requests + 1}}
+    do: %{state | turn: %{state.turn | requests: state.turn.requests + 1, requested: true}}
 
   # A reply with neither text nor calls has no row of its own.
   defp entry(state, %{"kind" => "empty_reply"}),
-    do: %{state | turn: %{state.turn | nudges: state.turn.nudges + 1}}
+    do: %{state | turn: replied(%{state.turn | nudges: state.turn.nudges + 1})}
 
   defp entry(state, %{"kind" => "approval_requested", "id" => id}),
     do: %{state | turn: %{state.turn | asked: Map.put(state.turn.asked, id, :open)}}
@@ -262,9 +279,6 @@ defmodule Wanda.Projection do
 
   defp entry(state, %{"kind" => "approval_answered", "id" => id}),
     do: %{state | turn: %{state.turn | asked: Map.put(state.turn.asked, id, :refused)}}
-
-  defp entry(state, %{"kind" => "expired"}),
-    do: %{state | turn: %{state.turn | expired: true}}
 
   defp entry(state, %{"kind" => "started", "id" => id}),
     do: %{state | turn: %{state.turn | started: MapSet.put(state.turn.started, id)}}
@@ -295,11 +309,8 @@ defmodule Wanda.Projection do
 
   # A turn that did not finish leaves the queue waiting for the next input, so that a failing
   # request is not made again and again.
-  # So does one in which something ran out of time.
-  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}) do
-    held = reason != "text_response" or match?(%{expired: true}, state.turn)
-    %{state | turn: nil, last_end: reason, held: held}
-  end
+  defp entry(state, %{"kind" => "turn_ended", "reason" => reason}),
+    do: %{state | turn: nil, last_end: reason, held: reason != "text_response"}
 
   # A process records `busy` before it works and `rest` when it is done. Each `busy` that is never
   # matched is a failure, until a stable run forgets them.
@@ -321,6 +332,23 @@ defmodule Wanda.Projection do
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
 
+  defp entry(state, %{"kind" => "prefix", "system" => system, "tools" => tools}),
+    do: %{state | prefix: %{"system" => system, "tools" => tools}}
+
+  defp entry(state, %{"kind" => "notice", "content" => content} = row) do
+    %{"system" => system, "tools" => tools} = row
+    message = %{"role" => "notice", "content" => content}
+    announced = %{"system" => system, "tools" => tools}
+    %{state | messages: [message | state.messages], announced: announced}
+  end
+
+  defp entry(state, %{"kind" => "compacted"} = row),
+    do: %{state | messages: Compaction.rewrite(state.messages, row)}
+
+  # A kind that this version does not know, such as one a newer host wrote before it was rolled
+  # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.
+  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
+
   # The counts of the core's guards, kept as it keeps them.
   defp guarded(turn, [], "length"), do: turn
   defp guarded(turn, [], _stop), do: forget_batches(%{turn | cuts: 0})
@@ -336,6 +364,10 @@ defmodule Wanda.Projection do
   end
 
   defp forget_batches(turn), do: %{turn | previous: [], repeats: 0}
+
+  # A reply to a request that was not recorded, as by a version that did not, counts for both.
+  defp replied(%{requested: true} = turn), do: %{turn | requested: false}
+  defp replied(turn), do: %{turn | requests: turn.requests + 1}
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end
