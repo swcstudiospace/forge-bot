@@ -17,8 +17,11 @@ defmodule Wanda.Warden do
 
   require Logger
 
-  # The least time between two tries to journal that the session was given up.
+  # The time between two tries to journal that the session was given up is the longest delay of the
+  # backoff, within these. Until one succeeds a restart of the host forgets it, and each try reads
+  # the journal.
   @least_retry_ms 100
+  @most_retry_ms 5_000
 
   @doc false
   def start_link({%Config{} = config, id}),
@@ -75,7 +78,7 @@ defmodule Wanda.Warden do
 
   # A revival since then has cleared `unrecorded`, and with it what this timer is for.
   def handle_info({:timeout, timer, :give_up}, %{unrecorded: {timer, seen}} = state),
-    do: {:noreply, give_up(%{state | unrecorded: nil}, seen)}
+    do: {:noreply, give_up(state, seen)}
 
   def handle_info({:stable, session}, %{session: session} = state),
     do: {:noreply, %{state | attempts: 0}}
@@ -166,16 +169,17 @@ defmodule Wanda.Warden do
   defp give_up(state, seen) do
     case record(state, &gave_up(&1, seen)) do
       :ok ->
-        %{state | down: :gave_up}
+        %{state | down: :gave_up, unrecorded: nil}
 
       {:error, :corrupt} ->
         Logger.error("session #{state.id}: giving up was not journalled: the journal is damaged")
-        %{state | down: :corrupt}
+        %{state | down: :corrupt, unrecorded: nil}
 
       {:error, reason} ->
         Logger.error("session #{state.id}: giving up is not journalled yet: #{inspect(reason)}")
         {_first, last} = state.config.backoff
-        timer = :erlang.start_timer(max(last, @least_retry_ms), self(), :give_up)
+        within = last |> max(@least_retry_ms) |> min(@most_retry_ms)
+        timer = :erlang.start_timer(within, self(), :give_up)
         %{state | down: :crashed, unrecorded: {timer, seen}}
     end
   end

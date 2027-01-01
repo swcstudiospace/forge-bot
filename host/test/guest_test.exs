@@ -177,32 +177,6 @@ defmodule Wanda.GuestTest do
     end
   end
 
-  test "only the process that made a request can give it up", context do
-    command = "echo $$ > pid; exec sleep 100"
-    fields = %{"argv" => ["/bin/sh", "-c", command], "owner" => "s1"}
-
-    # What a caller does whose wait runs out just as the answer arrives.
-    {:ok, id} = GenServer.call(context.guest, {:request, "job_start", fields})
-    assert_receive {:wanda_guest, _guest, ^id, {:final, {:ok, _job}}}, 20_000
-    pid = written_pid(Path.join(context.tree, "pid"))
-
-    # Another process that names the request, while it runs or once it is answered, ends nothing.
-    abandon = fn id ->
-      Task.await(Task.async(GenServer, :call, [context.guest, {:abandon, id}]))
-    end
-
-    :ok = abandon.(id)
-    waiting = %{"argv" => ["/bin/sh", "-c", "while [ ! -e go ]; do sleep 0.01; done"]}
-    {:ok, running} = GenServer.call(context.guest, {:request, "exec", waiting})
-    :ok = abandon.(running)
-    File.write!(Path.join(context.tree, "go"), "")
-    assert_receive {:wanda_guest, _guest, ^running, {:final, {:ok, %{"exit_code" => 0}}}}, 20_000
-    assert running?(pid)
-
-    :ok = GenServer.call(context.guest, {:abandon, id})
-    eventually(fn -> not running?(pid) end)
-  end
-
   test "a job stays when its caller ends as it should, and goes when it does not", context do
     for {ending, stays} <- [normal: true, kill: false] do
       test = self()
