@@ -1,0 +1,3 @@
+# Origin: wanda
+# Named explicitly by the gate, so that a contributor's own ~/.shellcheckrc changes nothing.
+shell=bash

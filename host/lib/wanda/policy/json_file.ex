@@ -2,8 +2,9 @@
 defmodule Wanda.Policy.JsonFile do
   @moduledoc """
   Rules kept in a file, such as `{"tools": {"shell": "allow", "write": "ask"}}`. Its option is the
-  path. A file that is missing, too large, of any other shape or with a name twice cannot be read,
-  which denies every tool (`Wanda.Policy`).
+  path, which must be absolute: a relative one would name another file from another working
+  directory. A file that is missing, too large, of any other shape or with a name twice cannot be
+  read, which denies every tool (`Wanda.Policy`).
   """
 
   @behaviour Wanda.Policy
@@ -12,13 +13,26 @@ defmodule Wanda.Policy.JsonFile do
 
   @impl true
   def rules(path) do
-    with {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_bytes <- File.stat(path),
-         {:ok, text} <- File.read(path),
+    with :absolute <- Path.type(path),
+         {:ok, %File.Stat{type: :regular}} <- File.stat(path),
+         {:ok, text} <- read(path),
          {:ok, %{"tools" => rules} = policy} when map_size(policy) == 1 <- decode(text) do
       {:ok, rules}
     else
+      type when type in [:relative, :volumerelative] -> {:error, :relative_path}
       {:error, reason} -> {:error, reason}
       _other -> {:error, :malformed}
+    end
+  end
+
+  # The cap holds for the bytes that are read: a file may grow after any look at its size.
+  defp read(path) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, @max_bytes + 1)) do
+      {:ok, text} when is_binary(text) and byte_size(text) > @max_bytes -> {:error, :too_large}
+      {:ok, text} when is_binary(text) -> {:ok, text}
+      {:ok, :eof} -> {:ok, ""}
+      {:ok, {:error, reason}} -> {:error, reason}
+      {:error, reason} -> {:error, reason}
     end
   end
 

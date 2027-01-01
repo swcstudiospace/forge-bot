@@ -1,0 +1,5 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "formatter": { "useEditorconfig": true, "lineWidth": 120 },
+  "javascript": { "formatter": { "quoteStyle": "single" } }
+}

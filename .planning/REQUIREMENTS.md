@@ -13,7 +13,7 @@
 
 ### Risk spikes
 
-- [ ] **SPK-01**: One prompt reaches Muse through the Session Provider path and its reply returns to a program the owner controls, with the steps recorded
+- [x] **SPK-01**: Dropped on 24 December 2026: Claude Duet drives the loop, so no reply through a Session Provider is needed
 - [x] **SPK-02**: An Asterinas guest boots under Kata on the target server and runs shell, Git and Python, with a Linux guest as the control
 
 ### Core
@@ -34,8 +34,8 @@
 
 - [x] **EXEC-01**: The executor answers every request with exactly one final frame and streams output as it arrives
 - [x] **EXEC-02**: No request reads or writes outside its work tree, including through links
-- [ ] **EXEC-03**: Each session's tools run in its own guest with no network unless granted
-- [ ] **EXEC-04**: The guest kernel is selected by configuration (Asterinas or Linux) with no code change
+- [x] **EXEC-03**: Each session's tools run in its own guest with no network unless granted
+- [x] **EXEC-04**: The guest kernel is selected by configuration (Asterinas or Linux) with no code change
 
 ### Tools and policy
 
@@ -48,14 +48,14 @@
 ### Session Provider and Space
 
 - [ ] **SP-01**: A session created from KanbanOS or the Space runs in Wanda and reports back to it
-- [ ] **SP-02**: A dropped connection resumes without a lost or doubled turn
+- [x] **SP-02**: A dropped connection resumes without a lost or doubled turn
 - [ ] **SP-03**: The Space shows a Wanda session's progress and can answer an approval, authorised on the server
 - [ ] **SP-04**: Wanda takes over the Space's work from Omega Prime with a tested way back
 
 ### Context, memory and skills
 
-- [ ] **CTX-01**: A session longer than the model's window continues through compaction without splitting a call from its result
-- [ ] **CTX-02**: The prompt prefix stays byte-identical between turns
+- [x] **CTX-01**: A session longer than the model's window continues through compaction without splitting a call from its result
+- [x] **CTX-02**: The prompt prefix stays byte-identical between turns
 - [ ] **SKL-01**: Curated memory stays within its limits and past sessions are searchable
 - [ ] **SKL-02**: Skills load on demand, and agent-written changes are locked, scanned and can be rolled back
 - [ ] **SKL-03**: A restricted review after a reply can improve a skill and is cancelled by the next operator message
@@ -94,7 +94,7 @@
 
 | Feature | Reason |
 |---|---|
-| Model provider implementations | The Session Provider supplies model work |
+| Model provider implementations | Claude Duet drives the loop and supplies the model work |
 | Product UI, TUI | The Space and KanbanOS are the interfaces |
 | Telegram, Discord, X | Not agent logic |
 | Evot source code | No licence file |
@@ -104,7 +104,7 @@
 | Requirement | Phase | Status |
 |---|---|---|
 | FND-01, FND-02, FND-03 | 1 | Pending |
-| SPK-01 | 2 | Pending |
+| SPK-01 | 2 | Dropped |
 | SPK-02 | 3 | Done |
 | CORE-01 | 4 | Done |
 | CORE-02, CORE-03, CORE-04 | 5 | Done |
@@ -112,9 +112,10 @@
 | EXEC-01, EXEC-02 | 7 | Done |
 | TOOL-01, TOOL-02, TOOL-03 | 8 | Complete |
 | TOOL-04, TOOL-05 | 9 | Complete |
-| EXEC-03, EXEC-04 | 10 | Pending |
-| SP-01, SP-02 | 11 | Pending |
-| CTX-01, CTX-02 | 12 | Pending |
+| EXEC-03, EXEC-04 | 10 | Complete |
+| SP-01 | 11 | Pending |
+| SP-02 | 11 | Complete |
+| CTX-01, CTX-02 | 12 | Complete |
 | SKL-01, SKL-02 | 13 | Pending |
 | SKL-03 | 14 | Pending |
 | AGT-01 | 15 | Pending |

@@ -11,12 +11,13 @@ defmodule Wanda.Warden do
 
   use GenServer, restart: :temporary
 
+  alias Wanda.Host.Config
   alias Wanda.{Journal, Lease, Session}
 
   require Logger
 
   @doc false
-  def start_link({config, id}),
+  def start_link({%Config{} = config, id}),
     do: GenServer.start_link(__MODULE__, {config, id}, name: name(config, id))
 
   @doc false
@@ -112,9 +113,14 @@ defmodule Wanda.Warden do
 
   defp start(state) do
     case Session.start_link({state.config, state.id, self()}) do
-      {:ok, session} -> %{state | session: session}
-      {:error, reason} when reason in [:gave_up, :corrupt, :locked] -> %{state | down: reason}
-      {:error, _reason} -> retry(state)
+      {:ok, session} ->
+        %{state | session: session}
+
+      {:error, reason} when reason in [:gave_up, :corrupt, :locked, :no_proc] ->
+        %{state | down: reason}
+
+      {:error, _reason} ->
+        retry(state)
     end
   end
 

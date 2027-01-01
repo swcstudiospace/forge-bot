@@ -7,12 +7,22 @@ defmodule Wanda.Projection do
   them at boot and a test see the same state.
   """
 
+  alias Wanda.Compaction
   alias Wanda.Journal
+
+  require Logger
+
+  # The kinds of entry that this version reads.
+  @kinds ~w(accepted turn_started input assistant started outcome result note turn_ended busy rest
+            stable gave_up revived mode suspended resumed prefix notice compacted)
 
   defstruct queue: [],
             turn: nil,
             turns: 0,
+            admitted: MapSet.new(),
             messages: [],
+            prefix: nil,
+            announced: nil,
             held: false,
             mode: "work",
             suspended: false,
@@ -35,11 +45,17 @@ defmodule Wanda.Projection do
           outcomes: %{optional(String.t()) => {boolean(), term()}}
         }
 
+  @typedoc "The system prompt and the tool definitions, as the journal holds them."
+  @type definitions :: %{required(String.t()) => term()}
+
   @type t :: %__MODULE__{
           queue: [input()],
           turn: turn() | nil,
           turns: non_neg_integer(),
+          admitted: MapSet.t(String.t()),
           messages: [map()],
+          prefix: definitions() | nil,
+          announced: definitions() | nil,
           held: boolean(),
           mode: String.t(),
           suspended: boolean(),
@@ -63,16 +79,29 @@ defmodule Wanda.Projection do
   def load(commits) do
     {:ok, build(commits)}
   rescue
-    _no_session -> {:error, :corrupt}
+    # Only the kind of the error is logged: its message can hold what the session holds.
+    error ->
+      Logger.error("a journal does not add up to a session: #{inspect(error.__struct__)}")
+      {:error, :corrupt}
   end
 
   @spec apply_commit(t(), Journal.commit()) :: t()
   def apply_commit(%__MODULE__{} = state, %{at: at, entries: entries}),
     do: Enum.reduce(entries, %{state | updated_at: at}, &entry(&2, &1))
 
-  @doc "The model's context, oldest first."
+  @doc "Whether the turn's last row is a result, which a turn may not end on."
+  @spec on_result?(t()) :: boolean()
+  def on_result?(%__MODULE__{turn: %{last: :result}}), do: true
+  def on_result?(%__MODULE__{}), do: false
+
+  @doc "The model's context, oldest first, led by the system row once there is a frozen prefix."
   @spec context(t()) :: [map()]
-  def context(%__MODULE__{messages: messages}), do: Enum.reverse(messages)
+  def context(%__MODULE__{prefix: nil, messages: messages}), do: Enum.reverse(messages)
+
+  def context(%__MODULE__{prefix: %{"system" => system, "tools" => tools}, messages: messages}) do
+    row = %{"role" => "system", "content" => system, "tools" => tools}
+    [row | Enum.reverse(messages)]
+  end
 
   @doc "Whether the journal holds work that a session would take up now."
   @spec pending?(t()) :: boolean()
@@ -88,35 +117,26 @@ defmodule Wanda.Projection do
   def next(%__MODULE__{turn: nil} = state, _ends_turn),
     do: if(startable?(state), do: {:open, false, []}, else: :idle)
 
-  def next(%__MODULE__{turn: turn}, ends_turn) do
-    case turn.last do
-      nil ->
-        {:open, false, []}
+  def next(%__MODULE__{turn: turn}, ends_turn), do: after_row(turn.last, turn, ends_turn)
 
-      :input ->
-        {:open, true, []}
+  defp after_row(nil, _turn, _ends_turn), do: {:open, false, []}
+  defp after_row(:input, _turn, _ends_turn), do: {:open, true, []}
+  defp after_row({:note, reason}, _turn, _ends_turn), do: {:close, reason}
 
-      {:note, reason} ->
-        {:close, reason}
+  defp after_row(:assistant, %{batch: []} = turn, _ends_turn),
+    do: {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
 
-      :assistant when turn.batch == [] ->
-        {:close, if(turn.stop == "length", do: "output_limit", else: "text_response")}
+  defp after_row(:assistant, turn, _ends_turn), do: {:open, true, unfinished(turn)}
 
-      :assistant ->
-        {:open, true, unfinished(turn)}
-
-      :result ->
-        case unfinished(turn) do
-          [] ->
-            if ended_by_tool?(turn, ends_turn),
-              do: {:close, "text_response"},
-              else: {:open, true, []}
-
-          calls ->
-            {:open, true, calls}
-        end
+  defp after_row(:result, turn, ends_turn) do
+    case unfinished(turn) do
+      [] -> after_results(ended_by_tool?(turn, ends_turn))
+      calls -> {:open, true, calls}
     end
   end
+
+  defp after_results(true = _ended_by_tool), do: {:close, "text_response"}
+  defp after_results(false), do: {:open, true, []}
 
   defp startable?(%__MODULE__{queue: queue, held: held, suspended: suspended}),
     do: queue != [] and not held and not suspended
@@ -172,6 +192,7 @@ defmodule Wanda.Projection do
     %{
       state
       | queue: without(state.queue, id),
+        admitted: MapSet.put(state.admitted, id),
         messages: [message | state.messages],
         turn: %{state.turn | last: :input}
     }
@@ -241,6 +262,23 @@ defmodule Wanda.Projection do
 
   defp entry(state, %{"kind" => "suspended"}), do: %{state | suspended: true}
   defp entry(state, %{"kind" => "resumed"}), do: %{state | suspended: false}
+
+  defp entry(state, %{"kind" => "prefix", "system" => system, "tools" => tools}),
+    do: %{state | prefix: %{"system" => system, "tools" => tools}}
+
+  defp entry(state, %{"kind" => "notice", "content" => content} = row) do
+    %{"system" => system, "tools" => tools} = row
+    message = %{"role" => "notice", "content" => content}
+    announced = %{"system" => system, "tools" => tools}
+    %{state | messages: [message | state.messages], announced: announced}
+  end
+
+  defp entry(state, %{"kind" => "compacted"} = row),
+    do: %{state | messages: Compaction.rewrite(state.messages, row)}
+
+  # A kind that this version does not know, such as one a newer host wrote before it was rolled
+  # back, changes nothing. A known kind in a wrong shape still fails, which `load/1` reports.
+  defp entry(state, %{"kind" => kind}) when is_binary(kind) and kind not in @kinds, do: state
 
   defp without(queue, id), do: Enum.reject(queue, &(&1["id"] == id))
 end

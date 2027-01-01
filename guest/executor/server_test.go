@@ -41,6 +41,8 @@ type host struct {
 	in      *io.PipeWriter
 	replies chan reply
 	served  chan error
+	// Closed when the server has ended.
+	over chan struct{}
 }
 
 func start(t *testing.T) *host {
@@ -52,9 +54,10 @@ func start(t *testing.T) *host {
 	}
 	requests, in := io.Pipe()
 	out, answers := io.Pipe()
-	h := &host{t: t, dir: dir, in: in, replies: make(chan reply, 1024), served: make(chan error, 1)}
+	h := &host{t: t, dir: dir, in: in, replies: make(chan reply, 1024), served: make(chan error, 1), over: make(chan struct{})}
 	go func() {
 		h.served <- server.Serve(context.Background(), requests, answers)
+		close(h.over)
 		answers.Close()
 		requests.Close()
 	}()
@@ -80,7 +83,7 @@ func start(t *testing.T) *host {
 	t.Cleanup(func() {
 		in.Close()
 		select {
-		case <-h.served:
+		case <-h.over:
 		case <-time.After(20 * time.Second):
 			t.Error("the server did not end")
 		}
@@ -216,7 +219,6 @@ func TestAHostWithTheWrongTokenOrVersionIsRefused(t *testing.T) {
 		if err := <-h.served; err == nil {
 			t.Fatalf("%s: served on", name)
 		}
-		h.served <- nil
 	}
 }
 
@@ -507,7 +509,6 @@ func TestAHostThatGoesAwayTakesTheCommandsWithIt(t *testing.T) {
 	if err := <-h.served; err != nil {
 		t.Fatal(err)
 	}
-	h.served <- nil
 }
 
 func TestARequestThatCannotBeTakenIsAnsweredOrEndsTheConnection(t *testing.T) {
@@ -524,6 +525,8 @@ func TestARequestThatCannotBeTakenIsAnsweredOrEndsTheConnection(t *testing.T) {
 		{"op": "exec", "argv": []string{"true"}, "env": map[string]string{"A=B": "c"}},
 		{"op": "exec", "argv": []string{"true"}, "timeout_ms": -1},
 		{"op": "kill"},
+		{"op": "stat", "Path": "."},
+		{"op": "kill", "Target": "x"},
 	} {
 		id := "bad" + strconv.Itoa(i)
 		request["id"] = id
@@ -537,7 +540,6 @@ func TestARequestThatCannotBeTakenIsAnsweredOrEndsTheConnection(t *testing.T) {
 	if err := <-h.served; err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("served on: %v", err)
 	}
-	h.served <- nil
 }
 
 func TestRequestsPastThoseThatRunWaitTheirTurn(t *testing.T) {
@@ -606,7 +608,6 @@ func TestAnIdThatIsInUseEndsTheConnection(t *testing.T) {
 		if err == nil {
 			t.Fatal("no error")
 		}
-		h.served <- nil
 	case <-time.After(20 * time.Second):
 		t.Fatal("served on")
 	}
@@ -620,5 +621,235 @@ func TestAFrameThatIsTooLongEndsTheConnection(t *testing.T) {
 	if err := <-h.served; !errors.Is(err, errFrameTooLarge) {
 		t.Fatalf("%v", err)
 	}
-	h.served <- nil
+}
+
+func TestAStalledHostDoesNotHoldUpAKillOrAShutdown(t *testing.T) {
+	dir := t.TempDir()
+	server, err := New(dir, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.patience = 100 * time.Millisecond
+	requests, in := io.Pipe()
+	out, answers := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ctx, requests, answers) }()
+	defer func() {
+		// Lets go of what is still writing.
+		out.Close()
+		in.Close()
+		server.work.Wait()
+	}()
+
+	send := func(payload string) {
+		t.Helper()
+		sent := make(chan error, 1)
+		go func() {
+			frame := binary.BigEndian.AppendUint32(nil, uint32(len(payload)))
+			_, err := in.Write(append(frame, payload...))
+			sent <- err
+		}()
+		select {
+		case err := <-sent:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no longer reading: %s", payload)
+		}
+	}
+	started := func(name string) int {
+		t.Helper()
+		for range 1000 {
+			if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil && bytes.HasSuffix(data, []byte("\n")) {
+				return pids(t, string(data))[0]
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s did not start", name)
+		return 0
+	}
+	sleeper := func(id string) string {
+		return `{"id":"` + id + `","op":"exec","argv":["/bin/sh","-c","echo $$ >` + id + `; exec sleep 100"]}`
+	}
+
+	send(`{"type":"hello","v":1,"token":"` + token + `"}`)
+	var length [4]byte
+	if _, err := io.ReadFull(out, length[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(io.Discard, out, int64(binary.BigEndian.Uint32(length[:]))); err != nil {
+		t.Fatal(err)
+	}
+	send(sleeper("killed"))
+	send(sleeper("left"))
+	killed, left := started("killed"), started("left")
+
+	// The start of an answer is read and no more, so its write stays where it is.
+	send(`{"id":"stuck","op":"stat","path":"."}`)
+	if _, err := io.ReadFull(out, length[:]); err != nil {
+		t.Fatal(err)
+	}
+	send(`{"id":"nothing","op":"kill","target":"gone"}`)
+	send(`{"id":"more","op":"stat","path":"."}`)
+	send(`{"id":"kill","op":"kill","target":"killed"}`)
+	gone(t, killed)
+
+	cancel()
+	select {
+	case err := <-served:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("did not shut down")
+	}
+	gone(t, left)
+}
+
+// fill takes every place of the requests that run with a command that waits for the file go.
+func (h *host) fill() {
+	h.t.Helper()
+	for i := range maxRunning {
+		h.send(map[string]any{"id": "busy" + strconv.Itoa(i), "op": "exec", "argv": []string{
+			"/bin/sh", "-c", "echo up; while [ ! -e go ]; do sleep 0.01; done",
+		}})
+	}
+	for range maxRunning {
+		if r := h.next(); r.Type != "stdout" {
+			h.t.Fatalf("%+v", r)
+		}
+	}
+}
+
+// release lets the commands of fill end and gives the answers to them and to as many others.
+func (h *host) release(others int) map[string]reply {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.dir, "go"), nil, 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	answered := map[string]reply{}
+	for len(answered) < maxRunning+others {
+		r := h.next()
+		answered[r.ID] = r
+	}
+	return answered
+}
+
+func TestARequestPastThoseThatAreHeldIsRefusedAsBusy(t *testing.T) {
+	h := greeted(t)
+	h.fill()
+	for i := range maxHeld - maxRunning {
+		h.send(map[string]any{"id": "waits" + strconv.Itoa(i), "op": "stat", "path": "."})
+	}
+	r, _, _ := h.ask("over", "stat", map[string]any{"path": "."})
+	if code(r) != "busy" {
+		t.Fatalf("%+v", r)
+	}
+	r, _, _ = h.ask("kill", "kill", map[string]any{"target": "over"})
+	if done := result[map[string]bool](t, r); done["killed"] {
+		t.Fatalf("%v", done)
+	}
+	for id, r := range h.release(maxHeld - maxRunning) {
+		if !r.OK {
+			t.Fatalf("%s: %+v", id, r)
+		}
+	}
+}
+
+func TestHeldFramesAreBoundedInBytes(t *testing.T) {
+	h := greeted(t)
+	h.fill()
+	// Nine of these fit beside the commands, and ten do not.
+	large := strings.Repeat("a", 7<<20)
+	for i := range 9 {
+		h.send(map[string]any{"id": "large" + strconv.Itoa(i), "op": "stat", "path": large})
+	}
+	r, _, _ := h.ask("over", "stat", map[string]any{"path": large})
+	if code(r) != "busy" {
+		t.Fatalf("%+v", r.Error)
+	}
+	answered := h.release(9)
+	for i := range 9 {
+		if r := answered["large"+strconv.Itoa(i)]; code(r) != "bad_request" {
+			t.Fatalf("%d: %+v", i, r.Error)
+		}
+	}
+	// What was held is let go.
+	for i := range 10 {
+		if r, _, _ := h.ask("after"+strconv.Itoa(i), "stat", map[string]any{"path": large}); code(r) != "bad_request" {
+			t.Fatalf("%+v", r.Error)
+		}
+	}
+}
+
+func TestAnIdIsFreeOnceItsAnswerIsSeen(t *testing.T) {
+	h := greeted(t)
+	for range 200 {
+		if r, _, _ := h.ask("same", "stat", map[string]any{"path": "."}); !r.OK {
+			t.Fatalf("%+v", r.Error)
+		}
+	}
+}
+
+func TestAHelloMaySayMore(t *testing.T) {
+	h := start(t)
+	h.send(map[string]any{"type": "hello", "v": Version, "token": token, "client": "later"})
+	if r := h.next(); r.Type != "hello" || r.V != Version {
+		t.Fatalf("no hello: %+v", r)
+	}
+}
+
+func TestARequestsIdAndOpAreFoundAmongItsOtherFields(t *testing.T) {
+	h := greeted(t)
+	h.raw([]byte(` {"argv":["/bin/sh","-c",":","a\"}]\\"] , "env":{"A":"{\\","id":"}"},"timeout_ms":5000,"id":"n","op":"exec"} `))
+	if r, _, _ := h.final("n"); !r.OK {
+		t.Fatalf("%+v", r.Error)
+	}
+	// One that names itself but cannot be parsed is told so.
+	h.raw([]byte(`{"id":"b","op":"stat","path":tru}`))
+	if r, _, _ := h.final("b"); code(r) != "bad_request" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAFrameThatIsNoRequestEndsTheConnection(t *testing.T) {
+	for _, frame := range []string{
+		"", "[]", "{", `{"id":"1"`, `{"id":"1","op":}`, `{"id":"1"} {}`, `{"id":"1",}`, `{"ID":"1","op":"stat"}`,
+		`{"id":1,"op":"stat"}`, `{"id":"1","path":"`,
+	} {
+		h := greeted(t)
+		h.raw([]byte(frame))
+		select {
+		case err := <-h.served:
+			if err == nil {
+				t.Fatalf("%q: no error", frame)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%q: served on", frame)
+		}
+	}
+}
+
+func TestAFrameThatIsCutShortEndsTheConnection(t *testing.T) {
+	h := greeted(t)
+	if _, err := h.in.Write(append(binary.BigEndian.AppendUint32(nil, 10), "abc"...)); err != nil {
+		t.Fatal(err)
+	}
+	h.in.Close()
+	if err := <-h.served; !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestTheExecutorNeedsProc(t *testing.T) {
+	if err := checkProc(t.TempDir()); err == nil {
+		t.Fatal("a directory without /proc's files was taken")
+	}
+	if err := checkProc("/proc"); err != nil {
+		t.Fatal(err)
+	}
 }

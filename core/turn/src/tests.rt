@@ -5,7 +5,9 @@
 
 use crate::machine::Machine;
 use crate::policy::resolve;
-use crate::types::{Class, Config, Decision, Effect, Event, Input, Lane, Mode, Source};
+use crate::types::{
+    Args, Call, Class, Config, Decision, Effect, Event, Input, Lane, Mode, Source, Tool,
+};
 
 fn open(max_model_calls: u32) -> Event {
     let config = Config {
@@ -16,7 +18,13 @@ fn open(max_model_calls: u32) -> Event {
         max_model_calls,
         mode: Mode::Work,
     };
-    Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: false }
+    Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: false,
+        on_result: false,
+    }
 }
 
 fn steering() -> Event {
@@ -36,6 +44,53 @@ fn an_input_is_journalled_before_the_model_is_asked()
     assert!(admitted.len() == 1);
     let asked = machine.step(Event::JournalAck { n: 0 });
     assert!(matches!(asked.first(), Some(Effect::ModelRequest { .. })));
+}
+
+#[test]
+fn a_call_id_given_twice_runs_once()
+    panics_only_if { ⊤ }
+{
+    let mut name = Vec::new();
+    name.extend_from_slice(b"read");
+    let mut tools = Vec::new();
+    tools.push(Tool {
+        name: name.clone(),
+        class: Class::Read,
+        decision: None,
+        interruptible: false,
+        ends_turn: false,
+        required: Vec::new(),
+    });
+    let config = Config {
+        tools,
+        before_model: false,
+        before_tool: false,
+        before_stop: false,
+        max_model_calls: 4,
+        mode: Mode::Work,
+    };
+    let mut machine = Machine::new();
+    let _ = machine.step(Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: true,
+        on_result: false,
+    });
+    let mut calls = Vec::new();
+    for _call in 0u8..2u8 {
+        let mut id = Vec::new();
+        id.extend_from_slice(b"c1");
+        let mut json = Vec::new();
+        json.extend_from_slice(b"{}");
+        calls.push(Call { id, name: name.clone(), args: Args { json, keys: Some(Vec::new()) } });
+    }
+    let _ = machine.step(Event::ModelDone { cut: false, empty_text: true, calls });
+    let effects = machine.step(Event::JournalAck { n: 0 });
+    assert!(matches!(
+        effects.first(),
+        Some(Effect::ToolExecute { calls }) if calls.len() == 1
+    ));
 }
 
 #[test]
@@ -72,8 +127,13 @@ fn a_resumed_turn_asks_the_model_at_once()
         mode: Mode::Work,
     };
     let mut machine = Machine::new();
-    let effects = machine
-        .step(Event::Open { config, unfinished: Vec::new(), queued: Vec::new(), resume: true });
+    let effects = machine.step(Event::Open {
+        config,
+        unfinished: Vec::new(),
+        queued: Vec::new(),
+        resume: true,
+        on_result: false,
+    });
     assert!(matches!(effects.first(), Some(Effect::ModelRequest { .. })));
 }
 

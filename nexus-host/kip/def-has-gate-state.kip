@@ -1,0 +1,6 @@
+// Origin: wanda
+DEFINE PREDICATE "has_gate_state" {
+  description: "The subject (a branch, gate or check) is in the object state. Forge x ICP pilot.",
+  subject: {concept_types: ["Topic", "Organization"]},
+  object: {concept_types: ["Topic"]}
+}

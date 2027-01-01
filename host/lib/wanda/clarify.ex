@@ -73,6 +73,8 @@ defmodule Wanda.Clarify do
        "give a question of at most #{@max_question} bytes, and at most #{@max_options} options " <>
          "of at most #{@max_option} bytes each"}
 
+  defp answered(""), do: {:error, "the operator gave an empty answer"}
+
   defp answered(answer) do
     if text?(answer, @max_answer),
       do: {:ok, %{"answer" => answer}},

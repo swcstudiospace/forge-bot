@@ -1,0 +1,10 @@
+// Origin: wanda
+MUTATE {
+  CREATE EVIDENCE ?e {
+    SET FIELDS { evidence_class: "observation", payload: "Forge review of swcstudiospace/Cosmo PR #246 (2026-12-24): major finding - canonical_order is not a total order, breaking the deterministic-rebuild guarantee. Score 2/5, changes requested.", observed_at: "2026-12-24T11:56:00.000Z" }
+  }
+  CREATE CONCEPT ?s {TYPE "Topic" NAME "canonical_order (Cosmo trading data layer)"}
+  CREATE CONCEPT ?o {TYPE "Topic" NAME "total order (deterministic rebuild guarantee)"}
+  ASSERT ?a (?s, "must_satisfy", ?o) {by: :actor, mode: "stated", confidence: 0.95, evidence: ?e}
+  ASSERT ?b (?s, "classified_as", :cls) {by: :actor, mode: "stated", evidence: ?e}
+}

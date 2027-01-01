@@ -101,9 +101,15 @@ pub struct Input {
 
 #[derive(Drop)]
 pub enum Event {
-    /// `queued` is what the host still holds for the session, and `resume` says that the model
-    /// has not yet answered the last rows.
-    Open { config: Config, unfinished: Vec<Unfinished>, queued: Vec<Input>, resume: bool },
+    /// `queued` is what the host still holds for the session, `resume` says that the model has not
+    /// yet answered the last rows, and `on_result` that the last of them is a result.
+    Open {
+        config: Config,
+        unfinished: Vec<Unfinished>,
+        queued: Vec<Input>,
+        resume: bool,
+        on_result: bool,
+    },
     Input(Input),
     ModelDelta,
     ModelDone { cut: bool, empty_text: bool, calls: Vec<Call> },
@@ -111,7 +117,7 @@ pub enum Event {
     ToolResult { id: Vec<u8>, ok: bool },
     JournalAck { n: u64 },
     Approval { id: Vec<u8>, approved: bool },
-    HookResult { stop: bool, args: Option<Args> },
+    HookResult { id: Option<Vec<u8>>, stop: bool, args: Option<Args> },
     /// The operator changed the mode. It holds for every call that has not started.
     Mode { mode: Mode },
     Cancel,

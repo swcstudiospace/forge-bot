@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["canister", "outbox"]
+
+# The canister member builds for wasm32-unknown-unknown; the outbox member is a
+# host binary. Build them per-package (see build-canister.sh and README.md).

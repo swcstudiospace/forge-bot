@@ -5,7 +5,7 @@ defmodule Wanda.CorePortTest do
   alias Wanda.{CorePort, Envelope}
 
   # `cat` writes back the bytes it reads, so it answers every frame with the same frame. It stands
-  # in for a core, which CI cannot build. core/echo tests the real one.
+  # in for a core, so this test needs no Rattle compiler. core/echo tests the real one.
   defp stand_in do
     {:ok, port} = CorePort.open(System.find_executable("cat"))
     port
@@ -46,6 +46,8 @@ defmodule Wanda.CorePortTest do
 
   test "a program that cannot be started is an error" do
     assert {:error, _reason} = CorePort.open("/nonexistent/wanda_core")
+    # What `Wanda.Core.command/1` gives where QEMU is needed and missing.
+    assert CorePort.open(nil, []) == {:error, :no_qemu}
   end
 
   test "an envelope survives a round trip" do

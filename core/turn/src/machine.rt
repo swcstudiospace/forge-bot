@@ -89,11 +89,7 @@ fn belongs(lane: Lane, wave: Wave) -> bool {
     }
 }
 
-fn same(left: &[u8], right: &[u8]) -> bool {
-    left == right
-}
-
-fn copy(bytes: &[u8]) -> Vec<u8> {
+pub fn copy(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(bytes);
     out
@@ -132,7 +128,7 @@ fn same_batch(left: &[Asked], right: &[Asked]) -> bool {
     for one in left {
         match right.get(at) {
             Some(other) => {
-                if !same(&one.name, &other.name) || !same(&one.args, &other.args) {
+                if one.name != other.name || one.args != other.args {
                     return false;
                 }
             }
@@ -152,7 +148,7 @@ fn fits(tool: &Tool, args: &Args) -> bool {
     for wanted in &tool.required {
         let mut found = false;
         for key in keys {
-            if same(key, wanted) {
+            if key == wanted {
                 found = true;
             }
         }
@@ -265,8 +261,8 @@ impl Machine {
     fn on(&mut self, phase: Phase, event: Event) -> Phase {
         match phase {
             Phase::New => match event {
-                Event::Open { config, unfinished, queued, resume } => {
-                    self.open(config, unfinished, queued, resume)
+                Event::Open { config, unfinished, queued, resume, on_result } => {
+                    self.open(config, unfinished, queued, resume, on_result)
                 }
                 _ => self.refuse(Refusal::NotOpen, Phase::New),
             },
@@ -299,7 +295,7 @@ impl Machine {
                     Phase::Model => self.end(Reason::ProviderFailed),
                     other => self.refuse(Refusal::Unexpected, other),
                 },
-                Event::HookResult { stop, args } => self.hook(phase, stop, args),
+                Event::HookResult { id, stop, args } => self.hook(phase, id, stop, args),
                 Event::Approval { id, approved } => self.approval(phase, id, approved),
                 Event::ToolResult { id, ok } => self.result(phase, id, ok),
             },
@@ -317,10 +313,14 @@ impl Machine {
         unfinished: Vec<Unfinished>,
         queued: Vec<Input>,
         resume: bool,
+        on_result: bool,
     ) -> Phase {
         self.config = config;
+        // An earlier process may have journalled the results and no more. If this turn ends before
+        // the model answers them, it still has to write the closing note.
+        self.on_result = on_result;
         // The queue is whole before anything is admitted, so that each input waits for its lane.
-        // Inputs past the limit stay with the host, which holds every one of them.
+        // The protocol takes at most MAX_QUEUE, each id once, so none is refused here.
         for input in queued {
             let _ = self.enqueue(input);
         }
@@ -379,7 +379,7 @@ impl Machine {
         // before the queue is touched, so every queued input keeps its place.
         let mut held = false;
         for other in &self.queue {
-            if same(&other.id, &input.id) {
+            if other.id == input.id {
                 held = true;
             }
         }
@@ -388,7 +388,7 @@ impl Machine {
         }
         let queued = std::mem::replace(&mut self.queue, Vec::new());
         for other in queued {
-            if !same(&other.id, &input.id) {
+            if other.id != input.id {
                 self.queue.push(other);
             }
         }
@@ -535,20 +535,22 @@ impl Machine {
 
     fn tool(&self, name: &[u8]) -> Option<&Tool> {
         for tool in &self.config.tools {
-            if same(&tool.name, name) {
+            if tool.name == name {
                 return Some(tool);
             }
         }
         None
-    }
+    } // `open` settles which tools there are, so `plan` and the steps after it agree.
 
     /// Makes one slot for each call, and settles the ones that can never run.
     fn plan(&self, calls: Vec<Call>, cut: bool) -> Vec<Slot> {
         let mut slots: Vec<Slot> = Vec::new();
         for call in calls {
+            // The protocol refuses a reply that names a call twice. A caller that builds the event
+            // itself does not get two runs under one id either.
             let mut duplicate = false;
             for slot in &slots {
-                if same(&slot.call.id, &call.id) {
+                if slot.call.id == call.id {
                     duplicate = true;
                 }
             }
@@ -588,17 +590,15 @@ impl Machine {
         let repeated = self.repeated(&slots);
         for slot in slots.iter_mut() {
             if matches!(slot.state, State::Waiting) {
-                match self.tool(&slot.call.name) {
-                    Some(tool) => {
-                        if repeated {
-                            slot.state = State::Done(Status::NotExecuted(Why::Repeated));
-                        } else if !fits(tool, &slot.call.args) {
-                            slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
-                        } else if matches!(self.verdict(tool), Decision::Deny) {
-                            slot.state = State::Done(Status::NotExecuted(Why::Denied));
-                        }
+                // `plan` settled every call of a tool that is not configured.
+                if let Some(tool) = self.tool(&slot.call.name) {
+                    if repeated {
+                        slot.state = State::Done(Status::NotExecuted(Why::Repeated));
+                    } else if !fits(tool, &slot.call.args) {
+                        slot.state = State::Done(Status::NotExecuted(Why::BadArguments));
+                    } else if matches!(self.verdict(tool), Decision::Deny) {
+                        slot.state = State::Done(Status::NotExecuted(Why::Denied));
                     }
-                    None => slot.state = State::Done(Status::NotExecuted(Why::UnknownTool)),
                 }
             }
         }
@@ -670,37 +670,32 @@ impl Machine {
         let mut closed = false;
         for slot in slots.iter_mut() {
             if !closed && matches!(slot.state, State::Waiting) {
-                let (read, ask, denied, unknown, ends) = match self.tool(&slot.call.name) {
+                // `plan` settled every call of a tool that is not configured.
+                let judged = match self.tool(&slot.call.name) {
                     Some(tool) => {
-                        let verdict = self.verdict(tool);
-                        (
-                            matches!(tool.class, Class::Read),
-                            matches!(verdict, Decision::Ask),
-                            matches!(verdict, Decision::Deny),
-                            false,
-                            tool.ends_turn,
-                        )
+                        let read = matches!(tool.class, Class::Read);
+                        Some((read, self.verdict(tool), tool.ends_turn))
                     }
-                    None => (false, false, false, true, false),
+                    None => None,
                 };
-                if unknown {
-                    slot.state = State::Done(Status::NotExecuted(Why::UnknownTool));
-                } else if denied {
-                    // The mode changed after the batch was judged.
-                    slot.state = State::Done(Status::NotExecuted(Why::Denied));
-                } else if started && !read {
-                    closed = true;
-                } else {
-                    if ask {
-                        slot.state = State::Asking;
-                        self.effects.push(Effect::ApprovalRequest { call: slot.call.clone() });
+                if let Some((read, verdict, ends)) = judged {
+                    if matches!(verdict, Decision::Deny) {
+                        // The mode changed after the batch was judged.
+                        slot.state = State::Done(Status::NotExecuted(Why::Denied));
+                    } else if started && !read {
+                        closed = true;
                     } else {
-                        slot.state = State::Ready;
+                        if matches!(verdict, Decision::Ask) {
+                            slot.state = State::Asking;
+                            self.effects.push(Effect::ApprovalRequest { call: slot.call.clone() });
+                        } else {
+                            slot.state = State::Ready;
+                        }
+                        started = true;
+                        // A call that may end the turn closes its segment, so that what follows
+                        // it can still be skipped.
+                        closed = !read || ends;
                     }
-                    started = true;
-                    // A call that may end the turn closes its segment, so that what follows it
-                    // can still be skipped.
-                    closed = !read || ends;
                 }
             }
         }
@@ -782,7 +777,7 @@ impl Machine {
             Phase::Tools(mut slots) => {
                 let mut known = false;
                 for slot in slots.iter_mut() {
-                    if !known && matches!(slot.state, State::Asking) && same(&slot.call.id, &id) {
+                    if !known && matches!(slot.state, State::Asking) && slot.call.id == id {
                         // An approval does not outlive the mode that it was asked in.
                         let still = match self.tool(&slot.call.name) {
                             Some(tool) => !matches!(self.verdict(tool), Decision::Deny),
@@ -812,7 +807,7 @@ impl Machine {
                 for slot in slots.iter_mut() {
                     if !known
                         && matches!(slot.state, State::Running | State::Interrupting)
-                        && same(&slot.call.id, &id)
+                        && slot.call.id == id
                     {
                         slot.state = State::Done(if ok { Status::Ok } else { Status::Failed });
                         known = true;
@@ -843,23 +838,36 @@ impl Machine {
         }
     }
 
-    fn hook(&mut self, phase: Phase, stop: bool, args: Option<Args>) -> Phase {
+    /// `id` names the call that a `before_tool` answer is for, so that an answer sent twice or late
+    /// is not applied to the next call. The other hooks are about no call.
+    fn hook(&mut self, phase: Phase, id: Option<Vec<u8>>, stop: bool, args: Option<Args>) -> Phase {
         match phase {
             Phase::ModelHook => {
-                if stop {
+                if id.is_some() {
+                    self.refuse(Refusal::UnknownCall, Phase::ModelHook)
+                } else if stop {
                     self.end(Reason::StoppedByHook)
                 } else {
                     self.request()
                 }
             }
             Phase::StopHook { calls } => {
-                if stop {
+                if id.is_some() {
+                    self.refuse(Refusal::UnknownCall, Phase::StopHook { calls })
+                } else if stop {
                     self.end(Reason::StoppedByHook)
                 } else {
                     self.continue_after(calls)
                 }
             }
             Phase::Preparing { mut slots, at } => {
+                let asked = match (slots.get(at), &id) {
+                    (Some(slot), Some(id)) => &slot.call.id == id,
+                    _ => false,
+                };
+                if !asked {
+                    return self.refuse(Refusal::UnknownCall, Phase::Preparing { slots, at });
+                }
                 let total = args_bytes(&slots);
                 if let Some(slot) = slots.get_mut(at) {
                     if let Some(args) = args {

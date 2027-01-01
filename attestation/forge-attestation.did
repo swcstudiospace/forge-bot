@@ -1,0 +1,48 @@
+// Origin: wanda
+type Attestation = record {
+  log_index : nat64;
+  repo : text;
+  pr : nat64;
+  commit_sha : text;
+  reviewer_principal : text;
+  score : text;
+  verdict : text;
+  findings_hash : text;
+  ci_run_id : text;
+  timestamp : nat64;
+  attested_by : text;
+  prev_hash : text;
+  entry_hash : text;
+};
+type AttestationInput = record {
+  repo : text;
+  pr : nat64;
+  commit_sha : text;
+  reviewer_principal : text;
+  score : text;
+  verdict : text;
+  findings_hash : text;
+  ci_run_id : text;
+};
+type AttestError = variant {
+  CallerMismatch;
+  NotAllowlisted;
+  InvalidInput : text;
+  LogFull;
+};
+type AttestResult = variant { Ok : nat64; Err : AttestError };
+type AdminResult = variant { Ok; Err : text };
+// init: the app-level controllers.
+service : (vec principal) -> {
+  attest : (AttestationInput) -> (AttestResult);
+  set_reviewer_allowed : (text, bool) -> (AdminResult);
+  set_controller : (text, bool) -> (AdminResult);
+  is_reviewer_allowed : (text) -> (bool) query;
+  count : () -> (nat64) query;
+  log_root : () -> (text) query;
+  get_attestation : (nat64) -> (opt Attestation) query;
+  // Third argument: log_index to continue after. At most 100 entries, in log order.
+  find_by_pr : (text, nat64, opt nat64) -> (vec Attestation) query;
+  // An update call, so the answer is consensus-certified.
+  verify_attestation : (nat64, text) -> (bool);
+}

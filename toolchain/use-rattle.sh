@@ -5,7 +5,9 @@
 # It must be built from the commit in toolchain/RATTLE_COMMIT. Writes local/ and user.bazelrc.
 set -euo pipefail
 compiler="$(realpath "${1:?usage: toolchain/use-rattle.sh /path/to/rattle}")"
-[[ -x "$compiler" ]] || { echo "$compiler is not an executable" >&2; exit 1; }
+[[ -x "$compiler" ]] || {
+	echo "$compiler is not an executable" >&2; exit 1
+}
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 mkdir -p local
