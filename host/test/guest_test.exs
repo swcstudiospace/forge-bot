@@ -355,6 +355,31 @@ defmodule Wanda.GuestTest do
     end)
   end
 
+  test "only the process that made a request can interrupt it or give it up", context do
+    guest = context.guest
+    test = self()
+
+    caller =
+      spawn(fn ->
+        fields = %{"argv" => ["/bin/sh", "-c", "sleep 1; echo whole"]}
+        send(test, {:ran, Guest.request(guest, "exec", fields)})
+        send(test, {:job, Guest.request(guest, "job_start", %{"argv" => ["/bin/sleep", "100"]})})
+        Process.sleep(:infinity)
+      end)
+
+    on_exit(fn -> Process.exit(caller, :kill) end)
+    [id] = eventually(fn -> with [] <- Map.keys(:sys.get_state(guest).pending), do: false end)
+    assert :ok = GenServer.call(guest, {:interrupt, id})
+    assert :ok = GenServer.call(guest, {:abandon, id})
+    assert_receive {:ran, {:ok, %{"exit_code" => 0}}}, 20_000
+
+    # Nor can another process end the job that a request has started.
+    assert_receive {:job, {:ok, %{"job" => job}}}, 20_000
+    [{^job, _owner, {id, ^caller}}] = Map.values(:sys.get_state(guest).started)
+    assert :ok = GenServer.call(guest, {:abandon, id})
+    assert map_size(:sys.get_state(guest).started) == 1
+  end
+
   test "output for a job that nobody waits for is dropped", context do
     executor =
       fake(context, """

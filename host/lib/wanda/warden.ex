@@ -14,6 +14,8 @@ defmodule Wanda.Warden do
   alias Wanda.Host.Config
   alias Wanda.{Journal, Lease, Session}
 
+  require Logger
+
   @doc false
   def start_link({%Config{} = config, id}),
     do: GenServer.start_link(__MODULE__, {config, id}, name: name(config, id))
@@ -45,7 +47,7 @@ defmodule Wanda.Warden do
   def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
 
   def handle_call(:revive, _from, %{down: :gave_up} = state) do
-    case record_revival(Path.join(state.config.root, state.id)) do
+    case record(state, "revived") do
       :ok -> {:reply, :ok, start(%{state | down: nil, attempts: 0})}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -88,12 +90,15 @@ defmodule Wanda.Warden do
     :exit, _already_gone -> :ok
   end
 
-  # The warden lives on, so the lease is given up however this ends.
-  defp record_revival(dir) do
+  # Journals one entry of this kind for a session that is down. The warden lives on, so the lease
+  # is given up however this ends.
+  defp record(state, kind) do
+    dir = Path.join(state.config.root, state.id)
+
     with {:ok, lease} <- Lease.acquire(dir) do
       try do
         with {:ok, journal, _commits} <- Journal.open(dir, lease) do
-          result = Journal.commit(journal, [%{"kind" => "revived"}])
+          result = Journal.commit(journal, [%{"kind" => kind}])
           Journal.close(journal)
 
           case result do
@@ -120,13 +125,27 @@ defmodule Wanda.Warden do
     end
   end
 
+  # The session is down whatever comes of this, and only `revive` starts it again under this warden.
+  # What cannot be journalled is not tried again: a later warden cannot start the session either
+  # until its lease can be taken and its journal read, and then it has the same bounded attempts.
+  defp give_up(state) do
+    case record(state, "gave_up") do
+      :ok ->
+        :gave_up
+
+      {:error, reason} ->
+        Logger.error("session #{state.id}: giving up was not journalled: #{inspect(reason)}")
+        :crashed
+    end
+  end
+
   # A session that keeps dying while at rest never reaches the count in its journal, so there is
   # also a count here.
   defp retry(state) do
     attempts = state.attempts + 1
 
     if attempts > state.config.max_failures + 1 do
-      %{state | attempts: attempts, down: :crashed}
+      %{state | attempts: attempts, down: give_up(state)}
     else
       {first, last} = state.config.backoff
       delay = min(first * Integer.pow(2, attempts - 1), last)

@@ -272,10 +272,21 @@ defmodule Wanda.Guest do
     end
   end
 
-  def handle_call({:abandon, id}, _from, state), do: {:reply, :ok, abandon(state, id)}
+  # A request is given up or interrupted by the process that made it, and by no other: the numbers
+  # of requests are easy to guess.
+  def handle_call({:abandon, id}, {caller, _tag}, state) do
+    state =
+      case state.pending[id] do
+        %{caller: ^caller} -> abandon(state, id)
+        nil -> end_unread(state, id, caller)
+        _of_another -> state
+      end
 
-  def handle_call({:interrupt, id}, _from, state) do
-    state = if is_map_key(state.pending, id), do: kill(state, id), else: state
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:interrupt, id}, {caller, _tag}, state) do
+    state = if match?(%{caller: ^caller}, state.pending[id]), do: kill(state, id), else: state
     {:reply, :ok, state}
   end
 
@@ -302,7 +313,7 @@ defmodule Wanda.Guest do
 
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state)
       when is_map_key(state.started, monitor) do
-    {{job, owner, _id}, started} = Map.pop(state.started, monitor)
+    {{job, owner, _request}, started} = Map.pop(state.started, monitor)
     state = %{state | started: started}
 
     if reason == :normal,
@@ -361,7 +372,10 @@ defmodule Wanda.Guest do
   # A caller that has its job's id still has to hand it on. It is watched until it ends: one that
   # is killed or crashes, before or after this answer, has not, and its job is ended.
   defp answered(state, id, %{op: "job_start"} = entry, {:ok, %{"job" => job}}),
-    do: %{state | started: Map.put(state.started, entry.monitor, {job, entry.owner, id})}
+    do: %{
+      state
+      | started: Map.put(state.started, entry.monitor, {job, entry.owner, {id, entry.caller}})
+    }
 
   defp answered(state, _id, entry, answer) do
     Process.demonitor(entry.monitor, [:flush])
@@ -376,7 +390,7 @@ defmodule Wanda.Guest do
 
   # A caller that lives long would otherwise be watched once for every job it ever started.
   defp forget(state, job, owner) do
-    case Enum.find(state.started, &match?({_monitor, {^job, ^owner, _id}}, &1)) do
+    case Enum.find(state.started, &match?({_monitor, {^job, ^owner, _request}}, &1)) do
       {monitor, _started} ->
         Process.demonitor(monitor, [:flush])
         %{state | started: Map.delete(state.started, monitor)}
@@ -386,11 +400,13 @@ defmodule Wanda.Guest do
     end
   end
 
-  # The caller of request `id` gave up with the answer on its way: it never read the id of the job
-  # that the answer named.
-  defp end_unread(state, id) do
-    case Enum.find(state.started, &match?({_monitor, {_job, _owner, ^id}}, &1)) do
-      {monitor, {job, owner, ^id}} ->
+  # The process that made request `id` gave up with the answer on its way: it never read the id of
+  # the job that the answer named.
+  defp end_unread(state, id, caller) do
+    request = {id, caller}
+
+    case Enum.find(state.started, &match?({_monitor, {_job, _owner, ^request}}, &1)) do
+      {monitor, {job, owner, ^request}} ->
         Process.demonitor(monitor, [:flush])
         end_job(%{state | started: Map.delete(state.started, monitor)}, job, owner)
 
@@ -418,12 +434,6 @@ defmodule Wanda.Guest do
   # answer to a `job_start` is waited for, since a job outlives its request.
   defp abandon(state, id) do
     case state.pending[id] do
-      nil ->
-        end_unread(state, id)
-
-      %{caller: nil} ->
-        state
-
       %{op: "job_start"} = entry ->
         Process.demonitor(entry.monitor, [:flush])
         state = put_in(state.pending[id], %{entry | caller: nil, monitor: nil})

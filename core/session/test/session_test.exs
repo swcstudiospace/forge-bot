@@ -438,6 +438,130 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
+  # Its journal holds the end of a turn, so its deaths are not counted there.
+  defp at_rest(context, opts) do
+    {host, pid} = host(context, opts)
+    :ok = input(host, "u1")
+    eventually(fn -> of_kind(context, "rest") != [] end)
+    [{warden, _value}] = Registry.lookup(Module.concat(host, Registry), @session)
+    {host, pid, warden}
+  end
+
+  # A session of the warden that lives, which is a new one after each death.
+  defp running(warden) do
+    eventually(fn ->
+      case GenServer.call(warden, :session) do
+        {:ok, session} -> Process.alive?(session) && session
+        _not_running -> false
+      end
+    end)
+  end
+
+  defp kill(session) do
+    monitor = Process.monitor(session)
+    Process.exit(session, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^session, _reason}
+  end
+
+  # Puts a link to a directory in the journal's place, so that it can be neither read nor written,
+  # and gives what puts the journal back.
+  defp break_journal(context) do
+    journal = Journal.path(Path.join(context.root, @session))
+    kept = journal <> ".kept"
+    File.rename!(journal, kept)
+    File.ln_s!(".", journal)
+    fn -> File.rename!(kept, journal) end
+  end
+
+  test "a session that keeps dying at rest is given up in its journal", context do
+    {host, pid, warden} = at_rest(context, max_failures: 0)
+    for _death <- 1..2, do: warden |> running() |> kill()
+
+    eventually(fn -> of_kind(context, "gave_up") != [] end)
+    assert input(host, "u2") == {:error, :gave_up}
+    stop(pid)
+
+    {host, _pid} = host(context)
+    assert input(host, "u2") == {:error, :gave_up}
+
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u2") == :ok
+    settled(host)
+    assert_sound(context)
+  end
+
+  @tag :capture_log
+  test "a session whose giving up cannot be journalled stays down until it is revived", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
+    warden |> running() |> kill()
+    session = running(warden)
+    mend = break_journal(context)
+    kill(session)
+
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+    mend.()
+    # Past the time in which a dead session is started again.
+    Process.sleep(500)
+    assert input(host, "u2") == {:error, :crashed}
+    assert of_kind(context, "gave_up") == []
+
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u2") == :ok
+    settled(host)
+    assert_sound(context)
+  end
+
+  @tag :capture_log
+  test "giving up leaves alone a session whose lease another process holds", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
+    warden |> running() |> kill()
+    session = running(warden)
+    # The warden sees the death only once the lease is taken.
+    :sys.suspend(warden)
+    kill(session)
+    {:ok, lease} = Lease.acquire(Path.join(context.root, @session))
+    :sys.resume(warden)
+
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+    assert of_kind(context, "gave_up") == []
+    assert Host.revive(host, @session) == {:error, :locked}
+
+    Lease.release(lease)
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u2") == :ok
+  end
+
+  test "giving up is journalled behind a write that was cut short", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
+    warden |> running() |> kill()
+    session = running(warden)
+    journal = Journal.path(Path.join(context.root, @session))
+    whole = File.read!(journal)
+    # What a commit leaves that a crash or a full disk cut.
+    File.write!(journal, binary_part(whole, 0, 20), [:append])
+    kill(session)
+
+    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
+    assert String.starts_with?(File.read!(journal), whole)
+    assert length(of_kind(context, "gave_up")) == 1
+  end
+
+  @tag :capture_log
+  test "giving up leaves a damaged journal as it is", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
+    warden |> running() |> kill()
+    session = running(warden)
+    journal = Journal.path(Path.join(context.root, @session))
+    File.write!(journal, "damaged" <> File.read!(journal))
+    damaged = File.read!(journal)
+    kill(session)
+
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+    assert Host.revive(host, @session) == {:error, :corrupt}
+    assert input(host, "u2") == {:error, :corrupt}
+    assert File.read!(journal) == damaged
+  end
+
   test "a cancel stops what runs and holds the queue until the next input", context do
     {host, _pid} =
       host(context, executor: {Executor, runs: context.runs, mode: :block, report: self()})
