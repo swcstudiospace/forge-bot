@@ -490,66 +490,43 @@ defmodule Wanda.SessionTest do
     assert_sound(context)
   end
 
-  test "giving up is journalled once the journal can be written again", context do
-    {host, pid, warden} = at_rest(context, max_failures: 0)
+  @tag :capture_log
+  test "a session whose giving up cannot be journalled stays down until it is revived", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
     warden |> running() |> kill()
     session = running(warden)
     mend = break_journal(context)
     kill(session)
 
     eventually(fn -> input(host, "u2") == {:error, :crashed} end)
-    # Several tries later it is still down, and was not started again.
+    mend.()
+    # Past the time in which a dead session is started again.
     Process.sleep(500)
     assert input(host, "u2") == {:error, :crashed}
+    assert of_kind(context, "gave_up") == []
 
-    mend.()
-    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
-    assert length(of_kind(context, "gave_up")) == 1
-    stop(pid)
-
-    {host, _pid} = host(context)
-    assert input(host, "u2") == {:error, :gave_up}
+    assert Host.revive(host, @session) == :ok
+    assert input(host, "u2") == :ok
+    settled(host)
+    assert_sound(context)
   end
 
-  test "giving up waits for a lease that another process holds", context do
-    {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 500})
+  @tag :capture_log
+  test "giving up leaves alone a session whose lease another process holds", context do
+    {host, _pid, warden} = at_rest(context, max_failures: 0)
     warden |> running() |> kill()
     session = running(warden)
-    mend = break_journal(context)
+    # The warden sees the death only once the lease is taken.
+    :sys.suspend(warden)
     kill(session)
-    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
-
     {:ok, lease} = Lease.acquire(Path.join(context.root, @session))
-    mend.()
-    # Past the time of the next tries.
-    Process.sleep(1_500)
-    assert of_kind(context, "gave_up") == []
-    assert input(host, "u2") == {:error, :crashed}
+    :sys.resume(warden)
 
-    Lease.release(lease)
-    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
-    assert length(of_kind(context, "gave_up")) == 1
-  end
-
-  test "what another process did with the session since stands", context do
-    {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 3_000})
-    warden |> running() |> kill()
-    session = running(warden)
-    dir = Path.join(context.root, @session)
-    # No lease can be taken in it, while the journal can still be read.
-    File.chmod!(dir, 0o500)
-    kill(session)
     eventually(fn -> input(host, "u2") == {:error, :crashed} end)
-
-    File.chmod!(dir, 0o700)
-    {:ok, lease} = Lease.acquire(dir)
-    {:ok, journal, _commits} = Journal.open(dir, lease)
-    {:ok, journal, _commit} = Journal.commit(journal, [%{"kind" => "stable"}])
-    Journal.close(journal)
-    Lease.release(lease)
-
-    eventually(fn -> input(host, "u2") == {:error, :gave_up} end)
     assert of_kind(context, "gave_up") == []
+    assert Host.revive(host, @session) == {:error, :locked}
+
+    Lease.release(lease)
     assert Host.revive(host, @session) == :ok
     assert input(host, "u2") == :ok
   end
@@ -569,25 +546,8 @@ defmodule Wanda.SessionTest do
     assert length(of_kind(context, "gave_up")) == 1
   end
 
-  test "a session revived before its giving up was journalled is not given up later", context do
-    {host, _pid, warden} = at_rest(context, max_failures: 0, backoff: {10, 3_000})
-    warden |> running() |> kill()
-    session = running(warden)
-    mend = break_journal(context)
-    kill(session)
-    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
-    mend.()
-
-    assert Host.revive(host, @session) == :ok
-    assert input(host, "u2") == :ok
-    settled(host)
-    # Past the time of the next try.
-    Process.sleep(3_500)
-    assert of_kind(context, "gave_up") == []
-    assert_sound(context)
-  end
-
-  test "a session given up over a damaged journal is down as corrupt", context do
+  @tag :capture_log
+  test "giving up leaves a damaged journal as it is", context do
     {host, _pid, warden} = at_rest(context, max_failures: 0)
     warden |> running() |> kill()
     session = running(warden)
@@ -596,7 +556,9 @@ defmodule Wanda.SessionTest do
     damaged = File.read!(journal)
     kill(session)
 
-    eventually(fn -> input(host, "u2") == {:error, :corrupt} end)
+    eventually(fn -> input(host, "u2") == {:error, :crashed} end)
+    assert Host.revive(host, @session) == {:error, :corrupt}
+    assert input(host, "u2") == {:error, :corrupt}
     assert File.read!(journal) == damaged
   end
 

@@ -6,8 +6,7 @@ defmodule Wanda.Warden do
   A session that dies is started again after a delay that doubles from the first to the last bound.
   The count that gives a session up is in its journal, so a restart of the host does not forget it
   and a session that was given up stays down. A session whose journal cannot be trusted is not
-  started at all. Should the journal not take that a session was given up, as on a full disk, the
-  session is `:crashed` and the warden keeps trying to write it.
+  started at all.
   """
 
   use GenServer, restart: :temporary
@@ -16,12 +15,6 @@ defmodule Wanda.Warden do
   alias Wanda.{Journal, Lease, Session}
 
   require Logger
-
-  # The time between two tries to journal that the session was given up is the longest delay of the
-  # backoff, within these. Until one succeeds a restart of the host forgets it, and each try reads
-  # the journal.
-  @least_retry_ms 100
-  @most_retry_ms 5_000
 
   @doc false
   def start_link({%Config{} = config, id}),
@@ -34,10 +27,7 @@ defmodule Wanda.Warden do
   def init({config, id}) do
     Process.flag(:trap_exit, true)
 
-    # `unrecorded` is the timer of the next try to journal that the session was given up, and how
-    # many commits the journal had then.
-    state = %{config: config, id: id, session: nil, down: nil, attempts: 0, unrecorded: nil}
-    {:ok, state, {:continue, :start}}
+    {:ok, %{config: config, id: id, session: nil, down: nil, attempts: 0}, {:continue, :start}}
   end
 
   @impl true
@@ -57,7 +47,7 @@ defmodule Wanda.Warden do
   def handle_call(:revive, _from, %{down: nil} = state), do: {:reply, :ok, state}
 
   def handle_call(:revive, _from, %{down: :gave_up} = state) do
-    case record(state, &revived/1) do
+    case record(state, "revived") do
       :ok -> {:reply, :ok, start(%{state | down: nil, attempts: 0})}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -65,7 +55,7 @@ defmodule Wanda.Warden do
 
   # Whatever kept it from starting may be gone. If not, it goes down again for the same reason.
   def handle_call(:revive, _from, state) do
-    state = start(%{state | down: nil, attempts: 0, unrecorded: nil})
+    state = start(%{state | down: nil, attempts: 0})
 
     case state.down do
       nil -> {:reply, :ok, state}
@@ -75,10 +65,6 @@ defmodule Wanda.Warden do
 
   @impl true
   def handle_info(:start, %{session: nil, down: nil} = state), do: {:noreply, start(state)}
-
-  # A revival since then has cleared `unrecorded`, and with it what this timer is for.
-  def handle_info({:timeout, timer, :give_up}, %{unrecorded: {timer, seen}} = state),
-    do: {:noreply, give_up(state, seen)}
 
   def handle_info({:stable, session}, %{session: session} = state),
     do: {:noreply, %{state | attempts: 0}}
@@ -104,40 +90,26 @@ defmodule Wanda.Warden do
     :exit, _already_gone -> :ok
   end
 
-  defp dir(state), do: Path.join(state.config.root, state.id)
-
-  # Journals what `entries` makes of the commits that are there, if anything. The warden lives on,
-  # so the lease is given up however this ends.
-  defp record(state, entries) do
-    dir = dir(state)
+  # Journals one entry of this kind for a session that is down. The warden lives on, so the lease
+  # is given up however this ends.
+  defp record(state, kind) do
+    dir = Path.join(state.config.root, state.id)
 
     with {:ok, lease} <- Lease.acquire(dir) do
       try do
-        with {:ok, journal, commits} <- Journal.open(dir, lease) do
-          result = write(journal, entries.(commits))
+        with {:ok, journal, _commits} <- Journal.open(dir, lease) do
+          result = Journal.commit(journal, [%{"kind" => kind}])
           Journal.close(journal)
-          result
+
+          case result do
+            {:ok, _journal, _commit} -> :ok
+            {:error, reason} -> {:error, reason}
+          end
         end
       after
         Lease.release(lease)
       end
     end
-  end
-
-  defp write(_journal, []), do: :ok
-
-  defp write(journal, entries) do
-    with {:ok, _journal, _commit} <- Journal.commit(journal, entries), do: :ok
-  end
-
-  defp revived(_commits), do: [%{"kind" => "revived"}]
-
-  # With more commits than were seen, the last try was written after all though it failed, or
-  # another process has had the session since. What it did with it then stands.
-  defp gave_up(commits, seen) do
-    if seen == :unknown or length(commits) == seen,
-      do: [%{"kind" => "gave_up"}],
-      else: []
   end
 
   defp start(state) do
@@ -153,34 +125,17 @@ defmodule Wanda.Warden do
     end
   end
 
+  # The session is down whatever comes of this, and only `revive` starts it again under this warden.
+  # What cannot be journalled is not tried again: a later warden cannot start the session either
+  # until its lease can be taken and its journal read, and then it has the same bounded attempts.
   defp give_up(state) do
-    seen =
-      case Journal.read(dir(state)) do
-        {:ok, commits} -> length(commits)
-        {:error, _reason} -> :unknown
-      end
-
-    give_up(state, seen)
-  end
-
-  # The session is down whatever comes of this. Until it is journalled, a restart of the host would
-  # forget it, so it is tried until it succeeds. Only a damaged journal is left: no session starts
-  # from that one either.
-  defp give_up(state, seen) do
-    case record(state, &gave_up(&1, seen)) do
+    case record(state, "gave_up") do
       :ok ->
-        %{state | down: :gave_up, unrecorded: nil}
-
-      {:error, :corrupt} ->
-        Logger.error("session #{state.id}: giving up was not journalled: the journal is damaged")
-        %{state | down: :corrupt, unrecorded: nil}
+        :gave_up
 
       {:error, reason} ->
-        Logger.error("session #{state.id}: giving up is not journalled yet: #{inspect(reason)}")
-        {_first, last} = state.config.backoff
-        within = last |> max(@least_retry_ms) |> min(@most_retry_ms)
-        timer = :erlang.start_timer(within, self(), :give_up)
-        %{state | down: :crashed, unrecorded: {timer, seen}}
+        Logger.error("session #{state.id}: giving up was not journalled: #{inspect(reason)}")
+        :crashed
     end
   end
 
@@ -190,7 +145,7 @@ defmodule Wanda.Warden do
     attempts = state.attempts + 1
 
     if attempts > state.config.max_failures + 1 do
-      give_up(%{state | attempts: attempts})
+      %{state | attempts: attempts, down: give_up(state)}
     else
       {first, last} = state.config.backoff
       delay = min(first * Integer.pow(2, attempts - 1), last)

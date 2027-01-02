@@ -95,7 +95,7 @@ A call that started is never run again. It is reported `unknown`, or `ok` or `fa
 
 ## Restarts
 
-A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Wanda.Host.revive/2` does. While the journal cannot be written, as on a full disk, the session is down as `crashed` and the host keeps trying to write it, at least every 5 s. Should the host be restarted before it is written, the session gets its attempts anew. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused, and a session that was never made is `unknown_session`.
+A warden starts a dead session again after 250 ms, doubling to 30 s. A session is given up after more than five attempts in a row that did not come to rest or last 30 s. That is written to the journal, so a restart of the host does not revive it; only `Wanda.Host.revive/2` does. If it cannot be written, as on a full disk, that is logged and the session is down as `crashed` until `revive/2`; a restart of the host then gives it its attempts anew. `revive/2` also tries again to start a session that is down for another reason, such as a held lease. A damaged journal stays refused, and a session that was never made is `unknown_session`.
 
 If no core can be started as a turn opens, the turn ends `incomplete_response` and the queue waits for the next input; this is not counted towards giving the session up. A turn that has calls without a result is retried instead, since only a core can settle them.
 
